@@ -1,9 +1,11 @@
 """每次解析使用独立 HTTP 会话，不保存账号 Cookie 和临时地址。"""
+
 import asyncio
 import ipaddress
 import json
 import re
 import socket
+import sqlite3
 from http.cookies import SimpleCookie
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -12,6 +14,7 @@ import httpx
 from p115cipher import rsa_decrypt, rsa_encrypt
 
 from .settings import Failure
+from .storage import digest
 
 
 async def _json(client, method, url, **kwargs):
@@ -38,8 +41,13 @@ async def _authorize(client, source):
         raise Failure(503, "token_unavailable") from None
     if not token or not re.fullmatch(r"[\x21-\x7e]+", token):
         raise Failure(503, "invalid_token_file")
-    obj = await _json(client, "POST", source.base_url + "/api/115/openapi-cookie",
-                      headers={"Authorization": "Bearer " + token}, json={})
+    obj = await _json(
+        client,
+        "POST",
+        source.base_url + "/api/115/openapi-cookie",
+        headers={"Authorization": "Bearer " + token},
+        json={},
+    )
     for key in source.cookie_field.split("."):
         obj = obj.get(key) if isinstance(obj, dict) else None
     if not isinstance(obj, str) or not re.fullmatch(r"[\x20-\x7e]+", obj):
@@ -56,10 +64,21 @@ async def _authorize(client, source):
 async def _find(client, parent, name, file):
     offset, total, match = 0, None, None
     for _ in range(40):
-        page = await _json(client, "GET", "https://webapi.115.com/files", params={
-            "cid": parent, "offset": offset, "limit": 500, "show_dir": 1,
-            "cur": 1, "o": "file_name", "asc": 1, "record_open_time": 0,
-        })
+        page = await _json(
+            client,
+            "GET",
+            "https://webapi.115.com/files",
+            params={
+                "cid": parent,
+                "offset": offset,
+                "limit": 500,
+                "show_dir": 1,
+                "cur": 1,
+                "o": "file_name",
+                "asc": 1,
+                "record_open_time": 0,
+            },
+        )
         if not page.get("state"):
             if any(str(page.get(k)) == "990001" for k in ("errno", "errNo")):
                 raise Failure(503, "session_expired")
@@ -96,8 +115,12 @@ async def _sign(client, row, size, uid):
     if str(row.get("s")) != str(size) or not row.get("pc"):
         raise Failure(409, "file_mismatch")
     payload = json.dumps({"pickcode": row["pc"], "user_id": uid}).encode()
-    resp = await _json(client, "POST", "https://proapi.115.com/app/chrome/downurl",
-                       data={"data": rsa_encrypt(payload).decode("ascii")})
+    resp = await _json(
+        client,
+        "POST",
+        "https://proapi.115.com/app/chrome/downurl",
+        data={"data": rsa_encrypt(payload).decode("ascii")},
+    )
     if not resp.get("state") or not resp.get("data"):
         raise Failure(502, "sign_failed")
     try:
@@ -107,36 +130,121 @@ async def _sign(client, row, size, uid):
     if not isinstance(records, dict):
         raise Failure(502, "sign_decode_failed")
     entry = records.get(str(row["fid"]))
-    if (len(records) != 1 or not isinstance(entry, dict) or entry.get("file_name") != row["n"]
-            or str(entry.get("file_size")) != str(size) or entry.get("pick_code") != row["pc"]):
+    if (
+        len(records) != 1
+        or not isinstance(entry, dict)
+        or entry.get("file_name") != row["n"]
+        or str(entry.get("file_size")) != str(size)
+        or entry.get("pick_code") != row["pc"]
+    ):
         raise Failure(409, "signed_file_mismatch")
-    return entry["url"]["url"]
+    link = entry.get("url")
+    if not isinstance(link, dict) or not link.get("url"):
+        raise Failure(502, "sign_failed")
+    return link["url"]
 
 
-async def resolve(config, path, size, ua, transport=None):
+async def _locate(drive, path, size, store, namespace, ttl, fresh):
+    parent = 0
+    for depth, name in enumerate(path[:-1], 1):
+        prefix = path[:depth]
+        key = digest(namespace, "dir", prefix, parent)
+        cached = store.get(key) if store and ttl and not fresh else None
+        if cached:
+            parent = int(cached["fid"])
+            continue
+        parent = int((await _find(drive, parent, name, False))["cid"])
+        if parent <= 0:
+            raise Failure(409, "invalid_directory")
+        if store and ttl:
+            store.put(key, "dir", prefix, 0, parent, None, ttl)
+    return await _find(drive, parent, path[-1], True)
+
+
+async def _cached_sign(drive, cfg, path, size, uid, store, details, locks):
+    ns = digest(
+        uid,
+        cfg.tgtodrive.base_url,
+        cfg.cache.model_dump(),
+        [m.model_dump() for m in cfg.mappings],
+    )
+    key = digest(ns, path, size)
+    # Striped locks bound memory and coalesce cold lookups for an identical file.
+    async with locks[int(key[:4], 16) % len(locks)]:
+        cached = store.get(key)
+        details["hit"] = int(bool(cached))
+        if cached:
+            row = dict(fid=cached["fid"], pc=cached["pc"], n=path[-1], s=size)
+            try:
+                return await _sign(drive, row, size, uid)
+            except Failure as exc:
+                if exc.code not in ("sign_failed", "signed_file_mismatch"):
+                    raise
+                store.clear(key)
+                details["hit"] = 0
+        ttl = cfg.cache.directory_ttl_seconds
+        try:
+            row = await _locate(drive, path, size, store, ns, ttl, bool(cached))
+        except Failure as exc:
+            if cached or not ttl or exc.code not in ("directory_changed", "not_found"):
+                raise
+            row = await _locate(drive, path, size, store, ns, ttl, True)
+        url = await _sign(drive, row, size, uid)
+        store.put(
+            key,
+            "file",
+            path,
+            size,
+            row["fid"],
+            row["pc"],
+            cfg.cache.file_id_ttl_seconds,
+        )
+        return url
+
+
+async def resolve(
+    config, path, size, ua, transport=None, *, store=None, details=None, locks=None
+):
     """用本轮授权按目录定位唯一文件，再申请原始客户端的临时地址。"""
-    opts = dict(timeout=config.server.timeout_seconds, trust_env=False,
-                follow_redirects=False, transport=transport)
+    opts = dict(
+        timeout=config.server.timeout_seconds,
+        trust_env=False,
+        follow_redirects=False,
+        transport=transport,
+    )
     async with httpx.AsyncClient(**opts) as auth:
         cookie, uid = await _authorize(auth, config.tgtodrive)
-    async with httpx.AsyncClient(headers={"Cookie": cookie, "User-Agent": ua}, **opts) as drive:
-        parent = 0
-        for name in path[:-1]:
-            parent = int((await _find(drive, parent, name, False))["cid"])
-            if parent <= 0:
-                raise Failure(409, "invalid_directory")
-        row = await _find(drive, parent, path[-1], True)
+    async with httpx.AsyncClient(
+        headers={"Cookie": cookie, "User-Agent": ua}, **opts
+    ) as drive:
+        if store and config.cache.file_id_ttl_seconds:
+            try:
+                return await _cached_sign(
+                    drive, config, path, size, uid, store, details, locks
+                )
+            except sqlite3.Error:
+                raise Failure(503, "cache_error") from None
+        row = await _locate(drive, path, size, None, None, 0, True)
         return await _sign(drive, row, size, uid)
 
 
 def hostname(url):
     """仅解析 HTTPS 主机，不记录签名或跟随跳转。"""
-    if not isinstance(url, str) or not re.fullmatch(r"[\x21-\x7e]+", url) or "\\" in url:
+    if (
+        not isinstance(url, str)
+        or not re.fullmatch(r"[\x21-\x7e]+", url)
+        or "\\" in url
+    ):
         raise Failure(502, "invalid_url")
     u = urlsplit(url)
-    if (u.scheme != "https" or not u.hostname or u.port not in (None, 443)
-            or u.username is not None or u.fragment
-            or not re.fullmatch(r"(?:[a-z0-9][a-z0-9-]*\.)+[a-z]{2,}", u.hostname)):
+    if (
+        u.scheme != "https"
+        or not u.hostname
+        or u.port not in (None, 443)
+        or u.username is not None
+        or u.fragment
+        or not re.fullmatch(r"(?:[a-z0-9][a-z0-9-]*\.)+[a-z]{2,}", u.hostname)
+    ):
         raise Failure(502, "invalid_target")
     return u.hostname
 
@@ -146,7 +254,9 @@ async def validate(url, hosts):
     host = hostname(url)
     if host not in hosts:
         raise Failure(502, "unapproved_host")
-    records = await asyncio.get_running_loop().getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    records = await asyncio.get_running_loop().getaddrinfo(
+        host, 443, type=socket.SOCK_STREAM
+    )
     if not records:
         raise Failure(502, "dns_empty")
     for record in records:

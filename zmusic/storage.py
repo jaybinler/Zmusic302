@@ -1,0 +1,176 @@
+"""单事件循环下的 SQLite 状态。连接只在创建线程使用。"""
+
+import hashlib
+import json
+import logging
+import sqlite3
+import time
+from pathlib import Path
+
+
+def digest(*values):
+    """以不可歧义的 JSON 序列生成缓存键。"""
+    return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
+
+
+class Store:
+    """维护文件定位缓存和脱敏记录，禁止保存授权及签名 URL。"""
+
+    def __init__(self, folder):
+        self.path = Path(folder) / "zmusic.db"
+        self.db = sqlite3.connect(self.path, timeout=0.05, isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
+        if self.db.execute("PRAGMA user_version").fetchone()[0] > 1:
+            raise ValueError("database_too_new")
+        self.db.executescript("""
+            BEGIN;
+            CREATE TABLE IF NOT EXISTS files(
+              key TEXT PRIMARY KEY, kind TEXT, path TEXT, size INTEGER,
+              fid TEXT, pc TEXT, expires INTEGER);
+            CREATE INDEX IF NOT EXISTS expiry ON files(expires);
+            CREATE TABLE IF NOT EXISTS events(
+              seq INTEGER PRIMARY KEY, ts INTEGER, rid TEXT, route TEXT, media INTEGER,
+              song TEXT, title TEXT, status INTEGER, code TEXT, ms INTEGER, hit INTEGER);
+            CREATE INDEX IF NOT EXISTS by_time ON events(ts);
+            CREATE TABLE IF NOT EXISTS hosts(host TEXT PRIMARY KEY, seen INTEGER);
+            CREATE TABLE IF NOT EXISTS admin(id INTEGER PRIMARY KEY CHECK(id=1),
+              username TEXT, salt BLOB, verifier BLOB);
+            PRAGMA user_version=1;
+            COMMIT;
+        """)
+        self.next_cleanup = 0
+        self.revision = 0
+        self.checks = {}
+
+    def get(self, key):
+        """仅返回有效条目。"""
+        return self.db.execute(
+            "SELECT * FROM files WHERE key=? AND expires>?", (key, time.time())
+        ).fetchone()
+
+    def put(self, key, kind, path, size, fid, pc, ttl):
+        """覆盖单条定位结果。"""
+        if ttl:
+            self.db.execute(
+                "INSERT OR REPLACE INTO files VALUES(?,?,?,?,?,?,?)",
+                (
+                    key,
+                    kind,
+                    "/" + "/".join(path),
+                    size,
+                    str(fid),
+                    pc,
+                    int(time.time()) + ttl,
+                ),
+            )
+
+    def clear(self, key):
+        """按键、过期状态或全部清除。"""
+        if key == "all":
+            self.db.execute("DELETE FROM files")
+        elif key == "expired":
+            self.db.execute("DELETE FROM files WHERE expires<=?", (time.time(),))
+        else:
+            self.db.execute("DELETE FROM files WHERE key=?", (key,))
+
+    def files(self, query, offset):
+        """只返回管理界面所需的字段，不返回 PickCode。"""
+        args = (query, query)
+        where = " FROM files WHERE instr(path,?) OR instr(key,?)"
+        count = self.db.execute("SELECT count(*)" + where, args).fetchone()[0]
+        rows = self.db.execute(
+            "SELECT key,kind,path,size,expires"
+            + where
+            + " ORDER BY expires DESC LIMIT 50 OFFSET ?",
+            (*args, offset),
+        )
+        return dict(total=count, entries=list(map(dict, rows)))
+
+    def discover(self, host):
+        """仅登记候选主机名，不自动信任。"""
+        self.db.execute(
+            "INSERT OR REPLACE INTO hosts VALUES(?,?)", (host, int(time.time()))
+        )
+
+    def cleanup(self, days):
+        """按配置进行周期性保留清理。"""
+        now = int(time.time())
+        if now >= self.next_cleanup:
+            self.clear("expired")
+            for table, column in (("events", "ts"), ("hosts", "seen")):
+                self.db.execute(
+                    f"DELETE FROM {table} WHERE {column}<?", (now - days * 86400,)
+                )
+            self.next_cleanup = now + 3600
+
+    def record(self, cfg, rid, route, media, details, status, code, ms):
+        """审计故障不能改变已生成的播放响应。"""
+        try:
+            self.cleanup(cfg.log_days)
+            self.db.execute(
+                """INSERT INTO events(ts,rid,route,media,song,title,status,code,ms,hit)
+                              VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    int(time.time()),
+                    rid,
+                    route,
+                    media,
+                    details.get("song"),
+                    details.get("title") if cfg.log_titles else None,
+                    status,
+                    code,
+                    ms,
+                    details.get("hit"),
+                ),
+            )
+            self.revision += 1
+        except sqlite3.Error:
+            logging.warning("audit_unavailable")
+
+    def logs(self, kind="", query="", status=0, since=0, offset=0):
+        """参数化筛选脱敏记录。"""
+        conditions = {
+            "media": "media=1",
+            "error": "status>=400",
+            "redirect": "status=302",
+            "cdn": "code IN ('unapproved_host','non_public_target','invalid_target')",
+            "auth": "code IN ('session_expired','authorization_unavailable','song_denied')",
+            "cache": "code='cache_error' OR hit=0",
+        }
+        clause = conditions.get(kind, "1")
+        rows = self.db.execute(
+            f"""SELECT * FROM events WHERE {clause} AND ts>=?
+            AND (?=0 OR status=?) AND (instr(rid,?) OR instr(code,?) OR instr(route,?) OR instr(song,?) OR instr(title,?))
+            ORDER BY seq DESC LIMIT 50 OFFSET ?""",
+            (since, status, status, *([query] * 5), offset),
+        )
+        return list(map(dict, rows))
+
+    def stats(self):
+        """汇总最近 24 小时媒体请求，按整点分桶。"""
+        now = int(time.time())
+        hourly = self.db.execute(
+            """SELECT ts/3600 AS hour, count(*) AS total, sum(status=302) AS ok,
+            sum(ms) AS duration, sum(hit) AS hits, count(hit) AS attempts FROM events
+            WHERE ts>=? AND media=1 GROUP BY hour ORDER BY hour""",
+            (now - 86400,),
+        )
+        return dict(
+            hourly=list(map(dict, hourly)),
+            now=now,
+            checks=self.checks,
+            count=self.db.execute("SELECT count(*) FROM files").fetchone()[0],
+            bytes=sum(
+                p.stat().st_size
+                for p in self.path.parent.glob("zmusic.db*")
+                if p.is_file()
+            ),
+            hosts=list(
+                map(
+                    dict,
+                    self.db.execute("SELECT * FROM hosts ORDER BY seen DESC LIMIT 100"),
+                )
+            ),
+        )

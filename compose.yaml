@@ -9,8 +9,9 @@ services:
     security_opt:
       - no-new-privileges:true
     volumes:
-      - ./config:/config:ro
-      - ./secrets/tgtodrive_token:/run/secrets/tgtodrive_token:ro
+      - ./config:/config:rw
+      - ./data:/data:rw
+      - ./secrets:/run/secrets:ro
     logging:
       driver: json-file
       options:

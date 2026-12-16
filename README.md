@@ -1,22 +1,55 @@
-# ZMusic-302 0.1.1 · 单曲验证版
+# ZMusic-302 0.2.0 · 极音乐助手
 
-适用于极空间 Z4Pro+ Linux Docker。保留极音乐和原生挂载，音流连新入口。网关用同一用户的 getSong 结果定位 115 文件，仅返回短时 HTTPS 跳转或错误。无需挂载音乐盘、Docker 套接字，也不修改旧 18025 服务。
+保留极音乐媒体库和极空间原生挂载，音流通过播放端口访问 Subsonic。网关用当前用户的 getSong 鉴权，匹配 115 文件，仅返回短时 HTTPS 直链或错误。播放首跳 302 不代表完整播放。无需挂载音乐盘、Docker 套接字或运行额外数据库。
 
-**本版未通过真实 5G 发布验收。** 未确认本机 TgtoDrive 的响应结构、115 账号接口兼容性或跨 IP 签名限制。先在可信内网测试。管理 UI、SQLite 缓存、元数据补全及表单 POST 尚未交付。验证版固定关闭缓存，每次重新鉴权并定位。HTTP 302 只证明首跳成功。
+## 从 0.1.1 升级
+
+1. 保留当前 Compose、原始 config/config.yaml 和镜像标签。不要用示例覆盖原有配置。已有播放端口、TgtoDrive 字段、映射和 CDN 名单均沿用。未配置管理端口时使用 18026，若旧播放端口已是 18026，则管理端口使用 18027。先确认端口空闲。
+2. 将 Compose 中的配置目录改为读写，新增 data 读写目录，保留原有只读令牌挂载。目录位置相对于 Compose 项目根目录。只给 UID 10001 配置与数据目录的读写权限，确保令牌可读。可以在极空间文件管理器设置 ACL。
+3. 拉取并重建容器，现有 HTTPS 只继续代理播放端口。打开 `http://NAS内网IP:18026`。若后台不可用，请查 management_disabled 日志。数据目录无法写入时保留基础播放，后台和持久化功能不可用。管理端口被占用时仅停用后台。
+4. 从 data/bootstrap.txt 读取一次性初始化码，创建独立账号和至少 12 位密码。初始化前重启会更换初始化码，初始化后文件自动删除。也可以在受信任的容器终端执行 `cat /data/bootstrap.txt`。不要截图或分享该值。会话限当前标签页，8 小时后失效；重启或更改密码会注销旧会话。
+5. 访问文件缓存页面。若旧版本写有 file_id_ttl_seconds 为 0，升级会保留关闭状态，按需点击「启用 24 小时缓存」并保存。测试同一首歌连续播放两次，在日志比较命中情况、耗时和 302 状态。若切换文件或目录，先清空旧缓存。之后再测 Wi-Fi 与 5G、拖动及上行流量。
+
+```yaml
+volumes:
+  - ./config:/config:rw
+  - ./data:/data:rw
+  - ./secrets:/run/secrets:ro
+```
+
+```sh
+mkdir -p data
+chown 10001:10001 data config
+chmod 700 data
+docker compose pull
+docker compose up -d --no-build --force-recreate
+```
+
+**管理入口与播放入口分离。** 管理端限内网 IP 或 localhost 直接访问，拒绝公网源、代理头和跨站请求。Host 网络监听所有 IPv4 接口，请用 NAS 防火墙只允许可信管理设备。管理端为 HTTP，不应暴露公网。远程管理可通过受信任的加密隧道访问。会话只在管理页面标签页内保存。不要把 secrets 目录用作其他密钥的存储位置。
+
+## 管理功能
+
+- 运行概览显示近 24 小时播放与下载请求、解析成功率、缓存命中率和耗时。服务检测按需发起，最近结果在重启或配置修改后清空。播放与元数据分别限制为 4、16 并发，队列上限 8、32，最长等候 1.5 秒。
+- 目录映射可预览路径、验证已保存的远端目录。单曲诊断使用独立媒体账号按名称搜索或按 ID 解析，不保存密码、不下载音频。诊断结果只显示候选主机，不包含签名 URL。
+- CDN 域名精确匹配。未批准的目标记录在待审核列表中，不返回给客户端。公网 DNS 校验不证明域名归属，人工核实后批准并保存。
+- 修改配置会原子替换 YAML，保留最近 10 份备份在 config/backups，注释和排版不会保留。管理页只能在同一主机修改服务端口或升级 HTTPS。更换主机、令牌路径请在 NAS 编辑文件并重启。监听端口在重启后生效，其他网页设置保存后生效。外部修改 YAML 后应重启。
+- SQLite 在 data/zmusic.db，包含密码校验值、缓存和事件。默认日志保留 7 天，不记录歌名。定位缓存包含网盘路径、文件 ID 与 PickCode，保护好数据目录。禁用缓存可减少文件路径留存。每次播放重新鉴权、取链并核对文件 ID、名称、大小和 PickCode。目录移动、同路径替换或重复文件在缓存过期前可能无法及时发现。旧签名身份失配会清理并重新查找一次。登录 Cookie、完整 URL、音频均不写入数据库。
+- 回滚时恢复升级前的 YAML 和 Compose，将 image 固定为 `ghcr.io/jaybinler/zmusic302:sha-f386544f4e3a8f8c71c1701ac274b62faa7fe937` 后重新拉取和创建。旧版不能读取新增字段。保留 data 便于重新升级。
 
 ## 1. NAS 上准备
 
 解压后进入包含 compose.yaml 的目录。需要 Linux Docker Engine、Compose v2、可拉取 Python 3.11 基础镜像和 Python 依赖的网络。压缩包是可构建项目，不含镜像。仅首次初始化时执行以下命令，已有配置或密钥请保留。
 
 ```sh
-mkdir -p config secrets
+mkdir -p config secrets data
 test -f config/config.yaml || cp config.example.yaml config/config.yaml
 test -e secrets/tgtodrive_token || touch secrets/tgtodrive_token
 chmod 700 secrets
-chown 10001:10001 secrets/tgtodrive_token
+chown 10001:10001 config data secrets secrets/tgtodrive_token
 chmod 400 secrets/tgtodrive_token
-chmod 755 config
-chmod 644 config/config.yaml
+chmod 700 config data
+chown 10001:10001 config/config.yaml
+chmod 600 config/config.yaml
 ```
 
 使用具有相应文件管理权限的 NAS 账户操作。容器以 UID 10001 运行，需要能读取挂载文件。若 NAS 有 ACL，单独授予该 UID 读取权限。令牌未获授权前保持空文件。**不要把令牌、Cookie、认证查询串或完整直链发到聊天或工单中。**
@@ -24,10 +57,10 @@ chmod 644 config/config.yaml
 在 NAS 本地编辑 config/config.yaml，示例值均须核实。nas.example.invalid 和 EXAMPLE_DISK 是不可直接使用的占位符。
 
 - server.upstream 填极音乐根地址，示例 8025，不能指向新网关或旧反代。tgtodrive.base_url 填可信管理服务根地址。不要带尾部斜线。优先 HTTPS 或同机受保护网络。明文 HTTP 示例仅供受信隔离环境。
-- server.proxy_port 示例 18026。Compose 使用 Linux host 网络，监听所有接口，启动前确认端口空闲，使用 NAS 防火墙限制访问。只需要改 YAML 并重启。host 网络与宿主共享网络命名空间，避免授予其他容器权限。不要直接将此 HTTP 端口开放到公网。
+- server.proxy_port 示例 18025，server.admin_port 示例 18026。Compose 使用 Linux host 网络，监听所有接口，启动前确认端口空闲，使用 NAS 防火墙限制访问。只需要改 YAML 并重启。host 网络与宿主共享网络命名空间，避免授予其他容器权限。不要直接将此 HTTP 端口开放到公网。
 - mappings[].mount_115_dir 必须和极音乐返回的绝对路径前缀一致。remote_115_dir 是 115 内真实目录，禁止全盘根。目录不要写尾斜杠。启用 local_enabled 后需填写 nas_local_dir，纯本地组的 mount_115_dir 可设为 null。完整目录段最长匹配，拒绝冲突、越界及缺失大小。
-- playback.cdn_hosts 初始为空，播放鉴权成功后返回 503 cdn_not_configured。核实域名后逐个填入完整小写主机名，不要写协议、路径、通配符或 IP。只允许经过独立验证且不指向本服务的 115 CDN。
-- cache.file_id_ttl_seconds 本版只接受 0，禁止缓存签名地址。禁止打开中转及转码。所有配置变更先备份，再重启。配置冲突或不安全配置会拒绝启动。
+- playback.cdn_hosts 初始为空，有数据目录时会发现并拦截未经批准的主机。核实域名后逐个填入完整小写主机名，不要写协议、路径、通配符或 IP。只允许经过独立验证且不指向本服务的 115 CDN。
+- cache.file_id_ttl_seconds 默认 86400 秒，目录默认 43200 秒，文件有效期 0 表示暂停全部缓存，禁止缓存签名地址。禁止打开中转及转码。手工编辑后重启。配置冲突或不安全配置会拒绝启动。
 
 ## 2. 拉取镜像或本地构建
 
@@ -102,13 +135,18 @@ first 顺序发起八次请求，分别覆盖 stream、stream.view、download、
 | list_failed / provider_response | 115 服务、账号状态及接口兼容性 |
 | ambiguous / file_mismatch / signed_file_mismatch | 同名文件、大小和签名文件身份 |
 | invalid_target / unapproved_host / non_public_target | HTTPS、精确白名单及 DNS，使用真实公网解析 |
-| timeout / busy | 目录规模、上游延迟、总超时及最多四个并发请求 |
+| timeout / busy | 目录规模、上游延迟、总超时及播放与元数据队列 |
 | upstream_error | 网络、JSON 结构或签名解码异常。网关不打印敏感原文 |
 
-Python 3.11 本地测试使用独立虚拟环境。requirements.txt 为 Linux amd64 解析的版本锁定清单。解析器使用 HTTPX 和 p115cipher，不加载完整 p115client。第三方协议可能变化。测试中模拟授权、文件列表及签名响应，实际启动本地 HTTP 服务检查健康状态和脱敏。测试不访问真实 NAS。
+Python 3.11 本地测试使用独立虚拟环境。前端使用 Node 24，交互测试需要 Windows Edge 或 Linux Chrome。requirements.txt 为 Linux amd64 解析的版本锁定清单。解析器使用 HTTPX 和 p115cipher，不加载完整 p115client。第三方协议可能变化。测试中模拟授权、文件列表及签名响应，实际启动本地 HTTP 服务检查健康状态和脱敏。测试不访问真实 NAS。
 
 ```sh
 python -m pip install -r requirements.txt pytest
 python -m pytest -q
+cd web
+npm ci
+npm run build
+npm test
+cd ..
 python -m zmusic config.example.yaml
 ```

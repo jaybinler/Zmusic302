@@ -1,0 +1,131 @@
+export type Mapping = {
+  name: string;
+  enabled: boolean;
+  local_enabled: boolean;
+  nas_local_dir: string | null;
+  mount_115_dir: string | null;
+  remote_115_dir: string;
+};
+export type Config = {
+  server: {
+    proxy_port: number;
+    admin_port: number;
+    upstream: string;
+    timeout_seconds: number;
+  };
+  tgtodrive: { base_url: string; token_file: string; cookie_field: string };
+  cache: { file_id_ttl_seconds: number; directory_ttl_seconds: number };
+  log_days: number;
+  log_titles: boolean;
+  playback: { cdn_hosts: string[] };
+  mappings: Mapping[];
+};
+export type Snapshot = {
+  config: Config;
+  revision: string;
+  ports: number[];
+  version: string;
+  started: number;
+  token_present: boolean;
+};
+export type Entry = {
+  seq: number;
+  ts: number;
+  rid: string;
+  route: string;
+  media: number;
+  song: string;
+  title: string;
+  status: number;
+  code: string;
+  ms: number;
+  hit: number | null;
+};
+export type Stats = {
+  hourly: {
+    hour: number;
+    total: number;
+    ok: number;
+    hits: number;
+    attempts: number;
+    duration: number;
+  }[];
+  now: number;
+  checks: Record<string, { ts: number; code: string }>;
+  count: number;
+  bytes: number;
+  hosts: { host: string; seen: number }[];
+};
+export const messages: Record<string, string> = {
+  ok: "成功",
+  session_expired: "115 会话过期，请检查 TgtoDrive 登录",
+  login_failed: "账号、密码或初始化码有误",
+  short_password: "密码至少 12 位",
+  login_required: "会话已过期",
+  slow_down: "尝试过于频繁，请稍后再试",
+  invalid_input: "请检查必填项及输入长度",
+  lan_only: "请使用 NAS 内网 IP 直连",
+  unapproved_host: "CDN 域名尚未批准",
+  non_public_target: "目标没有解析到公网地址",
+  file_mismatch: "网盘副本大小不一致",
+  signed_file_mismatch: "签名文件身份不符",
+  not_found: "网盘中未找到目标",
+  unmapped: "未匹配启用的目录",
+  sign_decode_failed: "无法解密签名响应",
+  timeout: "上游超时",
+  config_changed: "配置已变更，请刷新页面",
+  port_in_use: "端口已占用",
+  config_invalid: "配置校验失败",
+  storage_error: "检查配置目录和数据目录的写权限",
+  edit_host_offline: "更换主机请直接修改 NAS 上的 YAML 并重启，以保护凭据",
+  https_required: "不能降级 HTTPS",
+  token_unavailable: "检查令牌文件和权限",
+  cookie_field: "检查 Cookie 字段路径",
+  song_denied: "极音乐鉴权失败或无权限",
+  busy: "请求繁忙",
+  upstream_error: "请检查网络和上游响应",
+  missing_auth: "请填写媒体库账号、密码和查询内容",
+  sign_failed: "签发直链失败",
+  list_failed: "115 目录读取失败",
+  cache_error: "缓存数据库不可用",
+  invalid_target: "无效的 CDN 主机",
+  invalid_cover: "封面格式异常",
+  metadata_status: "极音乐接口响应异常",
+  ambiguous: "存在多个同名文件",
+  authorization_unavailable: "授权服务不可用",
+  invalid_token_file: "令牌文件为空或格式错误",
+  invalid_path: "路径必须为绝对路径，不可含点段或尾斜杠",
+};
+/** 仅向本端口的管理接口发送当前标签页的短期会话。 */
+export function headers() {
+  return { Authorization: "Bearer " + (sessionStorage.token || "") };
+}
+/** 统一错误处理，禁止把请求正文写入 URL。 */
+export async function api<T = any>(path: string, body?: unknown): Promise<T> {
+  const r = await fetch("/api/" + path, {
+    headers: { ...headers(), "Content-Type": "application/json" },
+    method: body ? "POST" : "GET",
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const d = await r.json();
+  if (!r.ok) {
+    if (d.error === "login_required")
+      window.dispatchEvent(new Event("expired"));
+    throw Error(
+      [messages[d.error] || d.error, d.field, d.reason]
+        .filter(Boolean)
+        .join(" · "),
+    );
+  }
+  return d;
+}
+/** 将事件时间转换为本地时区。 */
+export function when(t: number) {
+  return new Date(t * 1000).toLocaleString("zh-CN", { hour12: false });
+}
+/** 格式化文件字节数。 */
+export function size(n: number) {
+  return n > 1048576
+    ? (n / 1048576).toFixed(1) + " MB"
+    : Math.ceil(n / 1024) + " KB";
+}

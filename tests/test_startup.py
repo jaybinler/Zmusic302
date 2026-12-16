@@ -14,12 +14,20 @@ def test_startup(tmp_path):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     cfg["server"]["proxy_port"] = port
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        cfg["server"]["admin_port"] = sock.getsockname()[1]
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(cfg), encoding="utf8")
-    proc = subprocess.Popen([sys.executable, "-m", "zmusic", str(path)],
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "zmusic", str(path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
     try:
-        with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False) as client:
+        with httpx.Client(
+            base_url=f"http://127.0.0.1:{port}", trust_env=False
+        ) as client:
             for _ in range(40):
                 try:
                     response = client.get("/healthz")

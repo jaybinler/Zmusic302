@@ -4,3 +4,12 @@
 !zmusic/*.py
 zmusic/__pycache__
 zmusic/**/*.pyc
+!web/
+web/*
+!web/package.json
+!web/package-lock.json
+!web/tsconfig.json
+!web/index.html
+!web/vite.config.ts
+!web/src/
+!web/src/**

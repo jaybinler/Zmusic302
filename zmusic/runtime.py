@@ -1,0 +1,105 @@
+"""共享运行状态与原子配置替换。"""
+
+import asyncio
+import os
+import socket
+import tempfile
+import time
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import yaml
+
+from .settings import Failure, Settings, load
+from .storage import Store, digest
+
+
+def _replace(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        except OSError:
+            f.close()
+            tmp.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+class Runtime:
+    """两个监听器共享状态，每个请求只取一份配置快照。"""
+
+    def __init__(self, path, folder):
+        self.path = Path(path)
+        self.cfg = load(self.path)
+        self.running = self.cfg.server
+        self.start = time.time()
+        self.store = Store(folder)
+        self.store.cleanup(self.cfg.log_days)
+        self.locks = [asyncio.Lock() for _ in range(32)]
+        self.generation = digest(self.path.read_bytes().hex())
+        self.diagnostics = asyncio.Semaphore(2)
+
+    def snapshot(self):
+        """返回无凭据的管理配置和重启提示。"""
+        return dict(
+            config=self.cfg.model_dump(),
+            revision=self.generation,
+            started=self.start,
+            ports=[self.running.proxy_port, self.running.admin_port],
+            version="0.2.0",
+            token_present=Path(self.cfg.tgtodrive.token_file).is_file(),
+        )
+
+    def save(self, payload, revision):
+        """乐观锁避免覆盖其他管理员或手工编辑，端口变更需重启。"""
+        raw = self.path.read_bytes()
+        if revision != self.generation or digest(raw.hex()) != revision:
+            raise Failure(409, "config_changed")
+        new = Settings.model_validate(payload)
+        if new.tgtodrive.token_file != self.cfg.tgtodrive.token_file:
+            raise Failure(400, "immutable_token_path")
+        # Do not let a web session redirect administrator credentials to another machine.
+        for now, old in [
+            (new.tgtodrive.base_url, self.cfg.tgtodrive.base_url),
+            (new.server.upstream, self.cfg.server.upstream),
+        ]:
+            if urlsplit(now).hostname != urlsplit(old).hostname:
+                raise Failure(400, "edit_host_offline")
+            if old.startswith("https:") and not now.startswith("https:"):
+                raise Failure(400, "https_required")
+        for port, active in (
+            (new.server.proxy_port, self.running.proxy_port),
+            (new.server.admin_port, self.running.admin_port),
+        ):
+            if port != active:
+                try:
+                    with socket.socket() as sock:
+                        sock.bind(("0.0.0.0", port))
+                except OSError:
+                    raise Failure(409, "port_in_use") from None
+        backup = self.path.parent / "backups"
+        backup.mkdir(exist_ok=True)
+        _replace(backup / f"{time.time_ns()}.yaml", raw)
+        for old in sorted(backup.glob("*.yaml"))[:-10]:
+            old.unlink()
+        data = yaml.safe_dump(
+            new.model_dump(), allow_unicode=True, sort_keys=False
+        ).encode()
+        if (new.mappings, new.cache, new.tgtodrive) != (
+            self.cfg.mappings,
+            self.cfg.cache,
+            self.cfg.tgtodrive,
+        ):
+            self.store.clear("all")
+        _replace(self.path, data)
+        self.cfg = new
+        self.store.next_cleanup = 0
+        self.generation = digest(data.hex())
+        self.store.checks.clear()
+        return self.snapshot()

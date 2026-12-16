@@ -1,0 +1,281 @@
+"""管理端独立 ASGI 应用。内网来源检查不信任代理转发头。"""
+
+import asyncio
+import ipaddress
+import sqlite3
+import time
+from pathlib import Path
+from typing import Literal
+from urllib.parse import urlsplit
+
+import httpx
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import Field, ValidationError
+
+from .auth import Auth
+from .cloud import validate
+from .diagnostics import diagnose
+from .settings import Failure, Model, Settings
+
+NETWORKS = tuple(
+    ipaddress.ip_network(n)
+    for n in (
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "127.0.0.0/8",
+        "::1/128",
+        "fc00::/7",
+    )
+)
+
+
+class Login(Model):
+    """仅通过 POST 接受登录信息。"""
+
+    user: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=256)
+    code: str = Field(default="", max_length=128)
+    change: str | None = Field(default=None, max_length=256)
+
+
+class Probe(Model):
+    """受限诊断参数，不接受任意上游 URL。"""
+
+    action: Literal["music", "tgtodrive", "drive", "song", "search", "directory"]
+    user: str = Field(default="", max_length=128)
+    password: str = Field(default="", max_length=256)
+    query: str = Field(default="", max_length=1024)
+    ua: str = Field(default="ZMusic302", pattern=r"^[ -~]{1,512}$")
+
+
+def _lan(value):
+    try:
+        ip = ipaddress.ip_address(value)
+        return any(ip in net for net in NETWORKS)
+    except ValueError:
+        return False
+
+
+def _allowed(request):
+    host = request.headers.get("host", "")
+    try:
+        name = urlsplit("//" + host).hostname
+    except ValueError:
+        return False
+    origin = request.headers.get("origin")
+    return (
+        request.client
+        and _lan(request.client.host)
+        and (name == "localhost" or _lan(name))
+        and (not origin or origin == request.url.scheme + "://" + host)
+        and request.headers.get("sec-fetch-site") not in ("cross-site", "same-site")
+        and not any(
+            k in request.headers for k in ("forwarded", "x-forwarded-for", "x-real-ip")
+        )
+    )
+
+
+def _err(code, status):
+    return JSONResponse({"error": code}, status)
+
+
+def admin_app(runtime, static=None):
+    """装配管理员接口和静态资源，完全不注册播放路由。"""
+    app = FastAPI(
+        docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False
+    )
+    store = runtime.store
+    auth = Auth(store)
+    assets = Path(static or Path(__file__).parent.parent / "web" / "dist")
+    public = {"/api/session", "/api/login"}
+
+    @app.middleware("http")
+    async def guard(request: Request, call_next):
+        if not _allowed(request):
+            return _err("lan_only", 403)
+        path = request.url.path
+        authorization = request.headers.get("authorization", "")
+        token = authorization[7:] if authorization.startswith("Bearer ") else ""
+        request.state.token = token
+        if path.startswith("/api/") and path not in public and not auth.valid(token):
+            return _err("login_required", 401)
+        if request.method == "POST":
+            if (
+                request.headers.get("content-type", "").split(";")[0]
+                != "application/json"
+            ):
+                return _err("json_only", 415)
+            length = request.headers.get("content-length", "")
+            if (
+                not length.isdigit()
+                or len(length) > 6
+                or int(length) > 131072
+                or "transfer-encoding" in request.headers
+            ):
+                return _err("body_limit", 413)
+        try:
+            response = await call_next(request)
+        except Exception:
+            return _err("management_error", 500)
+        response.headers.update(
+            {
+                "Cache-Control": "no-store",
+                "X-Frame-Options": "DENY",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+                "Content-Security-Policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'",
+            }
+        )
+        return response
+
+    @app.exception_handler(Failure)
+    async def failure(request, exc):
+        return _err(exc.code, exc.status)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid(request, exc):
+        return _err("invalid_input", 400)
+
+    @app.exception_handler(ValidationError)
+    async def config_problem(request, exc):
+        first = exc.errors(include_input=False)[0]
+        return JSONResponse(
+            dict(
+                error="config_invalid",
+                field=".".join(map(str, first["loc"])),
+                reason=first["msg"][:100],
+            ),
+            400,
+        )
+
+    @app.exception_handler(OSError)
+    @app.exception_handler(sqlite3.Error)
+    async def unavailable(request, exc):
+        return _err("storage_error", 503)
+
+    @app.get("/api/session")
+    async def session(request: Request):
+        return dict(setup=auth.pending(), authenticated=auth.valid(request.state.token))
+
+    @app.post("/api/login")
+    async def login(data: Login):
+        if data.change is not None:
+            raise Failure(400, "invalid_input")
+        return await auth.login(data.user, data.password, data.code)
+
+    @app.post("/api/password")
+    async def password(data: Login):
+        if data.change is None:
+            raise Failure(400, "invalid_input")
+        return await auth.login(data.user, data.password, change=data.change)
+
+    @app.post("/api/logout")
+    async def logout(request: Request):
+        auth.sessions.pop(request.state.token, None)
+        return {}
+
+    @app.get("/api/config")
+    async def config():
+        return runtime.snapshot()
+
+    @app.post("/api/config")
+    async def save(data: dict):
+        return runtime.save(data.get("config"), data.get("revision"))
+
+    @app.post("/api/preview")
+    async def preview(data: dict):
+        cfg = Settings.model_validate(data.get("config"))
+        return dict(path="/" + "/".join(cfg.remote(data.get("path"))))
+
+    @app.get("/api/stats")
+    async def stats():
+        store.cleanup(runtime.cfg.log_days)
+        return store.stats()
+
+    @app.get("/api/logs")
+    async def logs(
+        kind: str = "",
+        query: str = "",
+        status: int = 0,
+        since: int = 0,
+        offset: int = 0,
+    ):
+        return store.logs(kind, query[:128], status, since, max(offset, 0))
+
+    @app.get("/api/events")
+    async def events(request: Request):
+        async def stream():
+            last = -1
+            while (
+                auth.valid(request.state.token) and not await request.is_disconnected()
+            ):
+                if store.revision != last:
+                    last = store.revision
+                    yield f"data: {last}\n\n"
+                else:
+                    yield ": alive\n\n"
+                await asyncio.sleep(3)
+
+        return StreamingResponse(stream(), media_type="text/event-stream")
+
+    @app.get("/api/cache")
+    async def cache(query: str = "", offset: int = 0):
+        return store.files(query[:256], max(0, offset))
+
+    @app.post("/api/cache")
+    async def clear(data: dict):
+        key = data.get("key")
+        if not isinstance(key, str) or not key:
+            raise Failure(400, "missing_id")
+        store.clear(key)
+        return {}
+
+    @app.post("/api/host")
+    async def host(data: dict):
+        name = data.get("host", "")
+        if not isinstance(name, str) or not name:
+            raise Failure(400, "invalid_target")
+        if data.get("forget"):
+            store.db.execute("DELETE FROM hosts WHERE host=?", (name,))
+        else:
+            try:
+                await asyncio.wait_for(validate("https://" + name + "/", [name]), 5)
+            except (ValueError, OSError):
+                raise Failure(502, "invalid_target") from None
+        return {}
+
+    @app.post("/api/probe")
+    async def probe(data: Probe):
+        if runtime.diagnostics.locked():
+            raise Failure(503, "busy")
+        result = "ok"
+        try:
+            async with (
+                runtime.diagnostics,
+                asyncio.timeout(runtime.cfg.server.timeout_seconds),
+            ):
+                return await diagnose(runtime, data)
+        except Failure as exc:
+            result = exc.code
+            raise
+        except (TimeoutError, httpx.TimeoutException):
+            result = "timeout"
+        except Exception:
+            result = "upstream_error"
+        finally:
+            if data.action in ("music", "drive", "tgtodrive"):
+                store.checks[data.action] = dict(ts=int(time.time()), code=result)
+        raise Failure(502, result)
+
+    if (assets / "index.html").is_file():
+
+        @app.get("/")
+        async def index():
+            return FileResponse(assets / "index.html")
+
+        app.mount("/assets", StaticFiles(directory=assets / "assets"))
+    return app

@@ -22,3 +22,9 @@ tgtodrive_token
 *cookie*.txt
 *cookie*.json
 /ZMusic-302_*.md
+data/
+node_modules/
+dist/
+test-results/
+playwright-report/
+bootstrap.txt

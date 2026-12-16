@@ -1,0 +1,600 @@
+import { useEffect, useState } from "react";
+import { Plus, Search, Save, Trash2, ShieldCheck } from "lucide-react";
+import { api, when, size, type Stats, type Snapshot, type Config } from "./api";
+import { Panel, Button, Field, Toggle, notify } from "./ui";
+import { Pages, Checks } from "./monitor";
+
+type Props = {
+  snap: Snapshot;
+  stats: Stats;
+  update: (v: Snapshot) => void;
+  refresh: () => void;
+  page: string;
+};
+type Song = { title: string; artist: string; id: string; size: number };
+type Result = {
+  host: string;
+  approved: boolean;
+  title: string;
+  path: string;
+  size: number;
+  steps: { step: string; ms: number }[];
+};
+
+/** 按名称搜索或按 ID 诊断，只在组件生命周期内保留输入。 */
+export function Diagnostic({ refresh }: { refresh: () => void }) {
+  const [user, U] = useState(""),
+    [password, P] = useState(""),
+    [query, Q] = useState(""),
+    [ua, A] = useState(navigator.userAgent),
+    [songs, S] = useState<Song[]>([]),
+    [result, R] = useState<Result>(),
+    [err, E] = useState("");
+  async function run(action: string, id = query) {
+    E("");
+    R(undefined);
+    try {
+      const data = await api("probe", {
+        action,
+        query: id,
+        user,
+        password,
+        ua,
+      });
+      if (action === "search") {
+        S(data.songs);
+        if (!data.songs.length) E("没有匹配歌曲");
+      } else R(data);
+    } catch (e) {
+      E(String(e));
+    } finally {
+      refresh();
+    }
+  }
+  return (
+    <>
+      <Panel title="查找歌曲">
+        <p>
+          仅在可信网络使用独立极音乐账号。凭据只用于本次请求，离开页面后清除。诊断不会下载音乐。
+        </p>
+        <div className="fields">
+          <Field label="极音乐账号" value={user} set={U} />
+          <Field label="极音乐密码" type="password" value={password} set={P} />
+          <Field label="播放器 User-Agent" value={ua} set={A} />
+          <Field label="歌名或歌曲 ID" value={query} set={Q} />
+        </div>
+        <div className="actions">
+          <Button variant="outline" job={() => run("song")}>
+            按 ID 诊断
+          </Button>
+          <Button job={() => run("search")}>
+            <Search />
+            搜索歌曲
+          </Button>
+        </div>
+        {songs.map((s) => (
+          <div className="check" key={s.id}>
+            <div>
+              {s.title}
+              <small>
+                {s.artist} · {size(s.size)}
+              </small>
+            </div>
+            <Button variant="outline" job={() => run("song", String(s.id))}>
+              开始诊断
+            </Button>
+          </div>
+        ))}
+        {err && <p role="alert">{err}</p>}
+      </Panel>
+      {result && (
+        <Panel title={result.title || "诊断结果"}>
+          <p>
+            {result.path} · {size(result.size)}
+          </p>
+          {result.steps.map((s) => (
+            <div className="check" key={s.step}>
+              <span>✓ {s.step}</span>
+              <b>{s.ms} ms</b>
+            </div>
+          ))}
+          <p>
+            CDN · {result.host} ·{" "}
+            {result.approved
+              ? "已批准，可进行播放验证"
+              : "待审核，请前往 CDN 域名页"}
+          </p>
+        </Panel>
+      )}
+    </>
+  );
+}
+
+type CacheRow = {
+  key: string;
+  path: string;
+  kind: string;
+  expires: number;
+  size: number;
+};
+
+function Cache({ stats, refresh }: Pick<Props, "stats" | "refresh">) {
+  const [rows, R] = useState<CacheRow[]>([]),
+    [query, Q] = useState(""),
+    [offset, O] = useState(0),
+    [total, T] = useState(0),
+    [rev, V] = useState(0);
+  useEffect(() => {
+    let active = true;
+    const timer = setTimeout(
+      () =>
+        api("cache?" + new URLSearchParams({ query, offset: String(offset) }))
+          .then((d) => {
+            if (active) {
+              R(d.entries);
+              T(d.total);
+            }
+          })
+          .catch((e) => notify(e.message)),
+      200,
+    );
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [query, offset, rev, stats.count]);
+  async function clear(key: string) {
+    if (!confirm("确认清除选中的缓存？不会删除音乐文件。")) return;
+    await api("cache", { key });
+    O(0);
+    V((x) => x + 1);
+    refresh();
+  }
+  return (
+    <Panel
+      title={"定位缓存 · " + stats.count + " 条"}
+      action={<span>数据库 {size(stats.bytes)}</span>}
+    >
+      <Field
+        label="搜索目录或文件"
+        value={query}
+        set={(v) => {
+          O(0);
+          Q(v);
+        }}
+      />
+      <div className="actions">
+        <Button variant="outline" job={() => clear("expired")}>
+          清理过期
+        </Button>
+        <Button variant="danger" job={() => clear("all")}>
+          清空缓存
+        </Button>
+      </div>
+      {rows.map((r) => (
+        <div key={r.key} className="check">
+          <div>
+            {r.path}
+            <small>
+              {r.kind === "file" ? size(r.size) : "目录"} · 到期{" "}
+              {when(r.expires)}
+            </small>
+          </div>
+          <Button
+            variant="ghost"
+            aria-label="删除缓存"
+            job={() => clear(r.key)}
+          >
+            <Trash2 />
+          </Button>
+        </div>
+      ))}
+      {!total && <p>暂无匹配的缓存</p>}
+      <Pages offset={offset} set={O} more={total > offset + 50} />
+    </Panel>
+  );
+}
+
+function Hosts({
+  c,
+  edit,
+  stats,
+  refresh,
+}: Pick<Props, "stats" | "refresh"> & {
+  c: Config;
+  edit: (f: (c: Config) => void) => void;
+}) {
+  const [input, I] = useState("");
+  const hosts = c.playback.cdn_hosts;
+  async function approve(host: string) {
+    host = host.trim().toLowerCase();
+    if (!host || hosts.includes(host)) return;
+    await api("host", { host });
+    if (
+      confirm(
+        "仅验证了公网 DNS。请独立核实该域名属于 115，确认信任 " + host + " ？",
+      )
+    ) {
+      edit((v) => v.playback.cdn_hosts.push(host));
+      I("");
+      notify("已加入草稿，请保存配置");
+    }
+  }
+  const pending = stats.hosts.filter((h) => !hosts.includes(h.host));
+  return (
+    <>
+      <Panel title="可信 CDN" action={<ShieldCheck />}>
+        <p>严格匹配完整 HTTPS 主机名。移除或新增后请保存配置。</p>
+        {hosts.map((host) => (
+          <div className="check" key={host}>
+            {host}
+            <Button
+              variant="danger"
+              onClick={() =>
+                edit((v) => {
+                  v.playback.cdn_hosts = hosts.filter((h) => h !== host);
+                })
+              }
+            >
+              移除
+            </Button>
+          </div>
+        ))}
+        <div className="actions">
+          <input
+            placeholder="输入完整域名"
+            aria-label="输入完整域名"
+            value={input}
+            onChange={(e) => I(e.target.value)}
+          />
+          <Button disabled={!input} job={() => approve(input)}>
+            验证并添加
+          </Button>
+        </div>
+      </Panel>
+      <Panel title="待审核">
+        {pending.length === 0 && <p>当前没有新发现的域名</p>}
+        {pending.map((h) => (
+          <div className="check" key={h.host}>
+            <div>
+              {h.host}
+              <small>{when(h.seen)}</small>
+            </div>
+            <div className="actions">
+              <Button
+                variant="ghost"
+                job={async () => {
+                  await api("host", { host: h.host, forget: true });
+                  refresh();
+                }}
+              >
+                忽略
+              </Button>
+              <Button job={() => approve(h.host)}>验证并批准</Button>
+            </div>
+          </div>
+        ))}
+      </Panel>
+    </>
+  );
+}
+
+/** 草稿只在显式保存后提交，后端以配置版本拒绝并发覆盖。 */
+export function Manage({ page, snap, stats, update, refresh }: Props) {
+  const [c, C] = useState(snap.config),
+    [path, P] = useState(""),
+    [preview, V] = useState(""),
+    [saved, S] = useState(""),
+    [dirty, D] = useState(false);
+  const edit = (fn: (c: Config) => void) => {
+    const v = structuredClone(c);
+    fn(v);
+    C(v);
+    D(true);
+    V("");
+    S("");
+  };
+  const number = (
+    label: string,
+    v: number,
+    set: (c: Config, n: number) => void,
+  ) => (
+    <Field
+      type="number"
+      label={label}
+      value={v}
+      set={(s) => edit((d) => set(d, Number(s)))}
+    />
+  );
+  const save = async () => {
+    const next = await api<Snapshot>("config", {
+      config: c,
+      revision: snap.revision,
+    });
+    update(next);
+    C(next.config);
+    D(false);
+    S("保存成功");
+    refresh();
+    notify("已备份并保存配置");
+  };
+  const restart =
+    snap.ports[0] !== snap.config.server.proxy_port ||
+    snap.ports[1] !== snap.config.server.admin_port;
+  return (
+    <>
+      {page === "maps" && (
+        <>
+          {c.mappings.map((m, i) => (
+            <Panel
+              key={i}
+              title={"映射 " + (i + 1)}
+              action={
+                <Button
+                  variant="ghost"
+                  disabled={c.mappings.length === 1}
+                  onClick={() => edit((v) => v.mappings.splice(i, 1))}
+                >
+                  <Trash2 />
+                  删除
+                </Button>
+              }
+            >
+              <div className="actions left">
+                <Toggle
+                  label="启用映射"
+                  on={m.enabled}
+                  set={(b) => edit((v) => (v.mappings[i].enabled = b))}
+                />
+                <Toggle
+                  label="启用本地来源"
+                  on={m.local_enabled}
+                  set={(b) => edit((v) => (v.mappings[i].local_enabled = b))}
+                />
+              </div>
+              <div className="fields">
+                {(
+                  [
+                    ["name", "名称"],
+                    ["nas_local_dir", "NAS 本地目录"],
+                    ["mount_115_dir", "115 挂载目录"],
+                    ["remote_115_dir", "115 实际目录"],
+                  ] as const
+                ).map(([k, l]) => (
+                  <Field
+                    key={k}
+                    label={l}
+                    value={m[k]}
+                    set={(s) => edit((v) => (v.mappings[i][k] = s))}
+                  />
+                ))}
+              </div>
+              <Button
+                variant="outline"
+                disabled={dirty || !m.enabled}
+                job={async () => {
+                  await api("probe", {
+                    action: "directory",
+                    query: m.remote_115_dir,
+                  });
+                  notify("115 目标目录存在");
+                }}
+              >
+                验证已保存的网盘目录
+              </Button>
+            </Panel>
+          ))}
+          <Button
+            variant="outline"
+            onClick={() =>
+              edit((v) =>
+                v.mappings.push({
+                  name: "新映射",
+                  enabled: true,
+                  local_enabled: false,
+                  nas_local_dir: null,
+                  mount_115_dir: "",
+                  remote_115_dir: "",
+                }),
+              )
+            }
+          >
+            <Plus />
+            新增映射
+          </Button>
+          <Panel title="路径预览">
+            <Field
+              label="极音乐返回的完整文件路径"
+              value={path}
+              set={(v) => {
+                P(v);
+                V("");
+              }}
+            />
+            <div className="actions">
+              <strong>{preview}</strong>
+              <Button
+                job={async () =>
+                  V((await api("preview", { path, config: c })).path)
+                }
+              >
+                预览转换
+              </Button>
+            </div>
+          </Panel>
+        </>
+      )}
+      {page === "connections" && (
+        <>
+          <Checks stats={stats} refresh={refresh} />
+          <Panel title="连接设置">
+            <p>
+              为保护凭据，网页允许修改端口与升级至
+              HTTPS。更换主机地址或令牌路径请在 NAS 修改 YAML 后重启。
+            </p>
+            <div className="fields">
+              <Field
+                label="极音乐地址"
+                value={c.server.upstream}
+                set={(s) => edit((v) => (v.server.upstream = s))}
+              />
+              <Field
+                label="TgtoDrive 地址"
+                value={c.tgtodrive.base_url}
+                set={(s) => edit((v) => (v.tgtodrive.base_url = s))}
+              />
+              <Field
+                label="Cookie 响应字段"
+                value={c.tgtodrive.cookie_field}
+                set={(s) => edit((v) => (v.tgtodrive.cookie_field = s))}
+              />
+              <Field
+                label={
+                  snap.token_present ? "令牌文件 · 已挂载" : "令牌文件 · 未找到"
+                }
+                value={c.tgtodrive.token_file}
+                readOnly
+              />
+            </div>
+          </Panel>
+        </>
+      )}
+      {page === "hosts" && <Hosts {...{ c, edit, stats, refresh }} />}
+      {page === "cache" && (
+        <>
+          <Panel title="缓存策略">
+            <p>
+              文件有效期为 0
+              时暂停全部缓存。变更策略会清空旧索引，不保存签名直链。
+            </p>
+            <div className="fields">
+              {number(
+                "文件有效期（秒）",
+                c.cache.file_id_ttl_seconds,
+                (v, n) => (v.cache.file_id_ttl_seconds = n),
+              )}
+              {number(
+                "目录有效期（秒）",
+                c.cache.directory_ttl_seconds,
+                (v, n) => (v.cache.directory_ttl_seconds = n),
+              )}
+            </div>
+            <Button
+              variant="outline"
+              onClick={() =>
+                edit(
+                  (v) =>
+                    (v.cache.file_id_ttl_seconds = c.cache.file_id_ttl_seconds
+                      ? 0
+                      : 86400),
+                )
+              }
+            >
+              {c.cache.file_id_ttl_seconds ? "暂停缓存" : "启用 24 小时缓存"}
+            </Button>
+          </Panel>
+          <Cache {...{ stats, refresh }} />
+        </>
+      )}
+      {page === "settings" && (
+        <>
+          <Panel title="基础设置">
+            <div className="fields">
+              {number(
+                "播放端口",
+                c.server.proxy_port,
+                (v, n) => (v.server.proxy_port = n),
+              )}
+              {number(
+                "管理端口",
+                c.server.admin_port,
+                (v, n) => (v.server.admin_port = n),
+              )}
+              {number(
+                "请求超时（秒）",
+                c.server.timeout_seconds,
+                (v, n) => (v.server.timeout_seconds = n),
+              )}
+              {number("日志保留（天）", c.log_days, (v, n) => (v.log_days = n))}
+            </div>
+            <Toggle
+              label="在新日志中记录歌曲名"
+              on={c.log_titles}
+              set={(b) => edit((v) => (v.log_titles = b))}
+            />
+            <p>
+              端口变更需要重启。日志默认只存匿名曲目标识。关闭歌曲名记录不会删除旧日志。
+            </p>
+          </Panel>
+          <Panel title="播放策略">
+            <p>
+              仅跳转到经过校验的 115 原文件。忽略转码偏好，禁止 NAS
+              中转或转码。每次重新鉴权和签发直链。
+            </p>
+          </Panel>
+          <Password />
+          <Panel title="关于极音乐助手">
+            <p>
+              ZMusic-302 v{snap.version} · 播放端口 {snap.ports[0]} · 管理端口{" "}
+              {snap.ports[1]}
+            </p>
+            <a
+              href="https://github.com/jaybinler/Zmusic302"
+              target="_blank"
+              rel="noreferrer"
+            >
+              GitHub 项目 ↗
+            </a>
+          </Panel>
+        </>
+      )}
+      <section className="save row">
+        <span>
+          {dirty
+            ? "未保存，切换页面会放弃修改"
+            : restart
+              ? "重启容器后新端口生效"
+              : saved || "配置已同步"}
+        </span>
+        <Button disabled={!dirty} job={save}>
+          <Save />
+          保存配置
+        </Button>
+      </section>
+    </>
+  );
+}
+
+function Password() {
+  const [password, P] = useState(""),
+    [change, C] = useState("");
+  return (
+    <Panel title="管理员安全">
+      <div className="fields">
+        <Field type="password" label="当前密码" value={password} set={P} />
+        <Field
+          type="password"
+          label="新密码（至少 12 位）"
+          value={change}
+          set={C}
+        />
+      </div>
+      <Button
+        variant="outline"
+        job={async () => {
+          const r = await api("password", {
+            user: sessionStorage.user,
+            password,
+            change,
+          });
+          sessionStorage.token = r.token;
+          P("");
+          C("");
+          notify("密码已更改，旧会话已注销");
+        }}
+      >
+        修改密码
+      </Button>
+    </Panel>
+  );
+}

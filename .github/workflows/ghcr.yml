@@ -25,6 +25,12 @@ jobs:
       - run: python -m pip install -r requirements.txt pytest==9.2.0
       - run: python -m pytest -q
       - run: docker compose config -q
+      - name: Build and exercise the management console
+        working-directory: web
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          npm test
 
   publish:
     needs: test
@@ -48,11 +54,12 @@ jobs:
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             -t "$IMAGE:sha-$GITHUB_SHA" -t "$IMAGE:latest" .
           docker run --rm -d --name smoke --read-only --cap-drop ALL \
+            --tmpfs /data:rw,uid=10001,gid=10001,mode=0700 \
             -v "$PWD/config.example.yaml:/config/config.yaml:ro" "$IMAGE:sha-$GITHUB_SHA"
           trap 'docker stop smoke || true' EXIT
           for i in {1..20}; do
             sleep 1
-            if docker exec smoke python -c "from urllib.request import urlopen; assert urlopen('http://127.0.0.1:18026/healthz',timeout=2).status == 200"; then
+            if docker exec smoke python -c "from urllib.request import urlopen; import json; assert urlopen('http://127.0.0.1:18025/healthz',timeout=2).status == 200; assert b'id=' in urlopen('http://127.0.0.1:18026/').read(); assert json.load(urlopen('http://127.0.0.1:18026/api/session'))['setup']"; then
               exit 0
             fi
           done

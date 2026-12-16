@@ -36,7 +36,7 @@ def test_cloud(case, expected, tmp_path, monkeypatch):
                 return httpx.Response(302, headers={"Location": "https://example.org"})
             if case == "denied":
                 return httpx.Response(503)
-            return httpx.Response(200, json={"data": {"cookie": None if case == "cookie" else cookie}})
+            return httpx.Response(200, json={"cookie": None if case == "cookie" else cookie})
         assert "authorization" not in req.headers
         assert req.headers["cookie"] == cookie
         assert req.headers["user-agent"] == "Player"
