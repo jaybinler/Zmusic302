@@ -43,7 +43,7 @@ jobs:
       - name: Build and smoke test
         run: |
           set -eu
-          docker build --pull --platform linux/amd64 \
+          docker build --pull --platform linux/amd64 --provenance=false \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             -t "$IMAGE:sha-$GITHUB_SHA" -t "$IMAGE:latest" .
@@ -67,7 +67,7 @@ jobs:
       - name: Publish and verify both tags
         run: |
           set -eu
-          docker push "$IMAGE:sha-$GITHUB_SHA"
-          docker push "$IMAGE:latest"
+          docker push --platform linux/amd64 "$IMAGE:sha-$GITHUB_SHA"
+          docker push --platform linux/amd64 "$IMAGE:latest"
           docker buildx imagetools inspect "$IMAGE:sha-$GITHUB_SHA"
           docker buildx imagetools inspect "$IMAGE:latest"
