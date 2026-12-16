@@ -32,6 +32,8 @@ def env(cfg, monkeypatch):
     def upstream(req):
         calls.append(req.url.path)
         assert "range" not in req.headers
+        if req.url.path == "/rest/getSong.view":
+            assert not {"format", "maxBitRate", "timeOffset"}.intersection(req.url.params)
         return httpx.Response(200, json={"subsonic-response": result})
 
     async def resolver(settings, path, size, ua):
@@ -56,8 +58,21 @@ def test_first(env, route, method, headers, caplog):
     assert "secret" not in caplog.text and "hidden" not in caplog.text
 
 
-@pytest.mark.parametrize("change,status", [({"id": ""}, 400), ({"s": ""}, 401),
-                                             ({"format": "mp3"}, 400), ({"maxBitRate": "128"}, 400)])
+@pytest.mark.parametrize("route", ["stream", "stream.view"])
+@pytest.mark.parametrize("prefs", [
+    {"format": "mp3"}, {"maxBitRate": "192"},
+    {"format": "mp3", "maxBitRate": "192", "timeOffset": "0"},
+    {"format": "aac", "maxBitRate": "192"},
+])
+def test_mobile_original_redirect(env, route, prefs):
+    client, calls, _ = env
+    r = client.get("/rest/" + route, params=QUERY | prefs, headers={"Range": "bytes=1024-"})
+    assert (r.status_code, r.content, r.headers["location"]) == (302, b"", URL)
+    assert calls == ["/rest/getSong.view", (("音乐", "示例歌手", "示例.曲目.mp3"), 12345678, "Player")]
+
+
+@pytest.mark.parametrize("change,status", [({"id": ""}, 400), ({"s": "", "maxBitRate": "192"}, 401),
+                                            ({"timeOffset": "30"}, 400)])
 def test_early_reject(env, change, status):
     client, calls, _ = env
     assert client.get("/rest/stream", params=QUERY | change).status_code == status

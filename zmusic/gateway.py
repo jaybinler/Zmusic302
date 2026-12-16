@@ -93,9 +93,10 @@ async def _dispatch(request, route, cfg, transport, resolver):
             return await _metadata(client, cfg, route, params.multi_items())
         if len(params.multi_items()) != len(params):
             raise Failure(400, "duplicate_parameter")
-        if (params.get("format", "raw").lower() not in ("", "raw")
-                or params.get("maxBitRate", "0") != "0" or params.get("timeOffset", "0") != "0"):
-            raise Failure(400, "original_only")
+        # Always redirect to the original file, ignoring format and maxBitRate.
+        # A static URL supports byte ranges, but cannot seek by seconds.
+        if params.get("timeOffset", "0") not in ("", "0"):
+            raise Failure(400, "unsupported_time_offset")
         ua = request.headers.get("user-agent", "")
         if not ua or not ua.isascii() or not ua.isprintable() or len(ua) > 1024:
             raise Failure(400, "invalid_user_agent")

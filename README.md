@@ -1,4 +1,4 @@
-# ZMusic-302 0.1.0 · 单曲验证版
+# ZMusic-302 0.1.1 · 单曲验证版
 
 适用于极空间 Z4Pro+ Linux Docker。保留极音乐和原生挂载，音流连新入口。网关用同一用户的 getSong 结果定位 115 文件，仅返回短时 HTTPS 跳转或错误。无需挂载音乐盘、Docker 套接字，也不修改旧 18025 服务。
 
@@ -50,6 +50,8 @@ docker compose logs --tail 30 zmusic302
 
 极空间图形界面可用 Compose 项目目录构建，若界面仅支持拉取已有镜像，需先在支持 Docker 的机器构建并导入同名镜像。健康检查 /healthz 只表示进程存活及是否配置 CDN，不验证账号。普通请求先用局域网地址测试，音流选择 Subsonic、原音，关闭预缓存、边听边存和转码。使用独立媒体库账号。当前支持 GET 的 u、t、s、v、c 认证组合。仅播放/下载支持 HEAD，表单 POST 返回 405。
 
+网关忽略音流请求的 `format` 和 `maxBitRate`，鉴权和文件校验通过后始终跳转到 115 原文件。移动网络即使设置为 192 kbps，也会按原文件消耗流量，播放器需要支持原始编码。拖动进度使用客户端与 CDN 之间的 HTTP Range。
+
 ## 3. 逐步验证
 
 进入交互终端，使用实际音流 User-Agent 替换示例 UA，歌曲 ID 可换成实际搜索结果。命令在终端内提示输入认证查询串，例如 u、t、s、v、c 组成的 URL 编码参数，不带问号。请勿把认证串放入命令行。以下占位符需要替换为你有权访问的歌曲 ID。
@@ -91,6 +93,7 @@ first 顺序发起八次请求，分别覆盖 stream、stream.view、download、
 | 分类 | 检查项 |
 |---|---|
 | missing_auth / song_denied | 独立媒体库账号、认证参数及歌曲权限 |
+| unsupported_time_offset | 原文件直链无法按秒裁切，请使用支持 Range 的播放模式 |
 | invalid_path / unmapped | 极音乐返回的绝对路径及完整前缀 |
 | token_unavailable / invalid_token_file | 挂载权限、令牌是否为空 |
 | cookie_field / cookie_format | 授权范围、JSON 字段及 Cookie 结构 |
