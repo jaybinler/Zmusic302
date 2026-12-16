@@ -1,0 +1,6 @@
+*
+!requirements.txt
+!zmusic
+!zmusic/*.py
+zmusic/__pycache__
+zmusic/**/*.pyc

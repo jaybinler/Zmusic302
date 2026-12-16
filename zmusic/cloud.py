@@ -1,0 +1,148 @@
+"""每次解析使用独立 HTTP 会话，不保存账号 Cookie 和临时地址。"""
+import asyncio
+import ipaddress
+import json
+import re
+import socket
+from http.cookies import SimpleCookie
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import httpx
+from p115cipher import rsa_decrypt, rsa_encrypt
+
+from .settings import Failure
+
+
+async def _json(client, method, url, **kwargs):
+    async with client.stream(method, url, **kwargs) as response:
+        if response.status_code in (401, 403, 503):
+            raise Failure(503, "authorization_unavailable")
+        if response.status_code != 200:
+            raise Failure(502, "provider_response")
+        body = bytearray()
+        async for chunk in response.aiter_bytes():
+            body.extend(chunk)
+            if len(body) > 4_194_304:
+                raise Failure(502, "provider_limit")
+        data = json.loads(body)
+    if not isinstance(data, dict):
+        raise Failure(502, "provider_format")
+    return data
+
+
+async def _authorize(client, source):
+    try:
+        token = Path(source.token_file).read_text("utf-8-sig").strip()
+    except OSError:
+        raise Failure(503, "token_unavailable") from None
+    if not token or not re.fullmatch(r"[\x21-\x7e]+", token):
+        raise Failure(503, "invalid_token_file")
+    obj = await _json(client, "POST", source.base_url + "/api/115/openapi-cookie",
+                      headers={"Authorization": "Bearer " + token}, json={})
+    for key in source.cookie_field.split("."):
+        obj = obj.get(key) if isinstance(obj, dict) else None
+    if not isinstance(obj, str) or not re.fullmatch(r"[\x20-\x7e]+", obj):
+        raise Failure(503, "cookie_field")
+    jar = SimpleCookie(obj)
+    if not all(k in jar and jar[k].value for k in ("UID", "CID", "SEID")):
+        raise Failure(503, "cookie_format")
+    uid = jar["UID"].value.split("_")[0]
+    if not uid.isdecimal():
+        raise Failure(503, "cookie_uid")
+    return obj, int(uid)
+
+
+async def _find(client, parent, name, file):
+    offset, total, match = 0, None, None
+    for _ in range(40):
+        page = await _json(client, "GET", "https://webapi.115.com/files", params={
+            "cid": parent, "offset": offset, "limit": 500, "show_dir": 1,
+            "cur": 1, "o": "file_name", "asc": 1, "record_open_time": 0,
+        })
+        if not page.get("state"):
+            raise Failure(502, "list_failed")
+        current = page.get("cid")
+        if current is None:
+            current = page["path"][-1]["cid"]
+        if int(current) != parent or int(page["offset"]) != offset:
+            raise Failure(409, "directory_changed")
+        count = int(page["count"])
+        if total is not None and total != count:
+            raise Failure(409, "directory_changed")
+        total = count
+        rows = page["data"]
+        for row in rows:
+            if row["n"] != name or ("fid" in row) != file:
+                continue
+            if match is not None:
+                raise Failure(409, "ambiguous")
+            if int(row["cid" if file else "pid"]) != parent:
+                raise Failure(409, "wrong_parent")
+            match = row
+        offset += len(rows)
+        if offset == total:
+            if match is None:
+                raise Failure(404, "not_found")
+            return match
+        if not rows or offset > total:
+            break
+    raise Failure(502, "incomplete_directory")
+
+
+async def _sign(client, row, size, uid):
+    if str(row.get("s")) != str(size) or not row.get("pc"):
+        raise Failure(409, "file_mismatch")
+    payload = json.dumps({"pickcode": row["pc"], "user_id": uid}).encode()
+    resp = await _json(client, "POST", "https://proapi.115.com/app/chrome/downurl",
+                       data={"data": rsa_encrypt(payload).decode("ascii")})
+    if not resp.get("state") or not resp.get("data"):
+        raise Failure(502, "sign_failed")
+    records = json.loads(rsa_decrypt(resp["data"]))
+    entry = records.get(str(row["fid"]))
+    if (len(records) != 1 or not entry or entry.get("file_name") != row["n"]
+            or str(entry.get("file_size")) != str(size) or entry.get("pick_code") != row["pc"]):
+        raise Failure(409, "signed_file_mismatch")
+    return entry["url"]["url"]
+
+
+async def resolve(config, path, size, ua, transport=None):
+    """用本轮授权按目录定位唯一文件，再申请原始客户端的临时地址。"""
+    opts = dict(timeout=config.server.timeout_seconds, trust_env=False,
+                follow_redirects=False, transport=transport)
+    async with httpx.AsyncClient(**opts) as auth:
+        cookie, uid = await _authorize(auth, config.tgtodrive)
+    async with httpx.AsyncClient(headers={"Cookie": cookie, "User-Agent": ua}, **opts) as drive:
+        parent = 0
+        for name in path[:-1]:
+            parent = int((await _find(drive, parent, name, False))["cid"])
+            if parent <= 0:
+                raise Failure(409, "invalid_directory")
+        row = await _find(drive, parent, path[-1], True)
+        return await _sign(drive, row, size, uid)
+
+
+def hostname(url):
+    """仅解析 HTTPS 主机，不记录签名或跟随跳转。"""
+    if not isinstance(url, str) or not re.fullmatch(r"[\x21-\x7e]+", url) or "\\" in url:
+        raise Failure(502, "invalid_url")
+    u = urlsplit(url)
+    if (u.scheme != "https" or not u.hostname or u.port not in (None, 443)
+            or u.username is not None or u.fragment
+            or not re.fullmatch(r"(?:[a-z0-9][a-z0-9-]*\.)+[a-z]{2,}", u.hostname)):
+        raise Failure(502, "invalid_target")
+    return u.hostname
+
+
+async def validate(url, hosts):
+    """限定精确域名，并拒绝解析到非公网地址的目标。"""
+    host = hostname(url)
+    if host not in hosts:
+        raise Failure(502, "unapproved_host")
+    records = await asyncio.get_running_loop().getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    if not records:
+        raise Failure(502, "dns_empty")
+    for record in records:
+        ip = ipaddress.ip_address(record[4][0])
+        if not ip.is_global or ip.is_multicast:
+            raise Failure(502, "non_public_target")

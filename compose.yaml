@@ -1,0 +1,18 @@
+services:
+  zmusic302:
+    build: .
+    image: ghcr.io/jaybinler/zmusic302:latest
+    restart: unless-stopped
+    network_mode: host
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ./config:/config:ro
+      - ./secrets/tgtodrive_token:/run/secrets/tgtodrive_token:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"

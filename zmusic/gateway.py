@@ -1,0 +1,146 @@
+"""仅转发已知元数据，媒体请求始终在本地终止。"""
+import asyncio
+import json
+import logging
+import time
+import uuid
+from xml.etree import ElementTree
+
+import httpx
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, Response
+
+from . import cloud
+from .settings import Failure
+
+MEDIA = {"stream", "download"}
+META = set("""ping getLicense getOpenSubsonicExtensions getMusicFolders getIndexes getArtists
+getArtist getArtistInfo getArtistInfo2 getAlbum getAlbumInfo getAlbumInfo2 getAlbumList
+getAlbumList2 getMusicDirectory getGenres getSongsByGenre getSong getRandomSongs
+search search2 search3 getCoverArt getLyrics getLyricsBySongId getPlaylists getPlaylist
+createPlaylist updatePlaylist deletePlaylist getStarred getStarred2 star unstar
+scrobble getSimilarSongs getSimilarSongs2 getTopSongs getUser getPlayQueue savePlayQueue
+getBookmarks createBookmark deleteBookmark setRating""".split())
+AUTH = ("u", "t", "s", "v", "c")
+LOG = logging.getLogger("zmusic")
+
+
+async def _metadata(client, cfg, route, params):
+    url = cfg.server.upstream + "/rest/" + route
+    async with client.stream("GET", url, params=params, headers={"Accept-Encoding": "identity"}) as r:
+        if r.status_code in (401, 403):
+            raise Failure(401, "unauthorized")
+        if r.status_code != 200:
+            raise Failure(502, "metadata_status")
+        mime = r.headers.get("content-type", "").split(";")[0].strip().lower()
+        allowed = {"application/json", "text/json", "application/xml", "text/xml"}
+        if route.removesuffix(".view") == "getCoverArt":
+            allowed.update(("image/jpeg", "image/png", "image/webp"))
+        if mime not in allowed or "content-disposition" in r.headers or "content-range" in r.headers:
+            raise Failure(502, "blocked_content")
+        body = bytearray()
+        async for chunk in r.aiter_bytes():
+            body.extend(chunk)
+            if len(body) > 8 * 1024 * 1024:
+                raise Failure(502, "metadata_limit")
+        data = bytes(body)
+        if mime.endswith("json"):
+            if "subsonic-response" not in json.loads(data):
+                raise Failure(502, "invalid_metadata")
+        elif mime.endswith("xml"):
+            if b"<!DOCTYPE" in data.upper() or ElementTree.fromstring(data).tag.split("}")[-1] != "subsonic-response":
+                raise Failure(502, "invalid_metadata")
+        elif not (data.startswith(b"\xff\xd8\xff") and mime == "image/jpeg"
+                  or data.startswith(b"\x89PNG\r\n\x1a\n") and mime == "image/png"
+                  or data.startswith(b"RIFF") and data[8:12] == b"WEBP" and mime == "image/webp"):
+            raise Failure(502, "invalid_cover")
+        return Response(data, media_type=mime)
+
+
+async def lookup(client, cfg, params):
+    """以请求者身份读取歌曲，拒绝业务错误、错曲和不完整记录。"""
+    if not params.get("id"):
+        raise Failure(400, "missing_id")
+    if not all(params.get(k) for k in AUTH):
+        raise Failure(401, "missing_auth")
+    query = {k: params[k] for k in (*AUTH, "id")}
+    query["f"] = "json"
+    response = await _metadata(client, cfg, "getSong.view", query)
+    result = json.loads(response.body)["subsonic-response"]
+    if result.get("status") != "ok":
+        if str(result.get("error", {}).get("code")) == "70":
+            raise Failure(404, "song_missing")
+        raise Failure(401, "song_denied")
+    song = result["song"]
+    if str(song["id"]) != params["id"] or song.get("isDir") or song.get("isVideo"):
+        raise Failure(409, "song_mismatch")
+    size = song.get("size")
+    if type(size) is not int or size <= 0:
+        raise Failure(409, "unknown_size")
+    return cfg.remote(song.get("path")), size
+
+
+async def _dispatch(request, route, cfg, transport, resolver):
+    name = route.removesuffix(".view")
+    if name not in MEDIA | META:
+        raise Failure(404, "unknown_route")
+    params = request.query_params
+    if len(request.scope["query_string"]) > 16384:
+        raise Failure(400, "query_limit")
+    async with httpx.AsyncClient(timeout=cfg.server.timeout_seconds, trust_env=False,
+                                 transport=transport, follow_redirects=False) as client:
+        if name in META:
+            return await _metadata(client, cfg, route, params.multi_items())
+        if len(params.multi_items()) != len(params):
+            raise Failure(400, "duplicate_parameter")
+        if (params.get("format", "raw").lower() not in ("", "raw")
+                or params.get("maxBitRate", "0") != "0" or params.get("timeOffset", "0") != "0"):
+            raise Failure(400, "original_only")
+        ua = request.headers.get("user-agent", "")
+        if not ua or not ua.isascii() or not ua.isprintable() or len(ua) > 1024:
+            raise Failure(400, "invalid_user_agent")
+        path, size = await lookup(client, cfg, params)
+    if not cfg.playback.cdn_hosts:
+        raise Failure(503, "cdn_not_configured")
+    url = await resolver(cfg, path, size, ua)
+    await cloud.validate(url, cfg.playback.cdn_hosts)
+    return Response(status_code=302, headers={"Location": url, "Referrer-Policy": "no-referrer"})
+
+
+def create_app(cfg, transport=None, resolver=cloud.resolve):
+    """创建独立网关，限制并发并统一处理脱敏错误。"""
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
+    slots = asyncio.Semaphore(4)
+
+    @app.get("/healthz")
+    async def health():
+        return {"status": "alive", "cdn_configured": bool(cfg.playback.cdn_hosts)}
+
+    @app.api_route("/rest/{route}", methods=["GET", "HEAD"])
+    async def gateway(request: Request, route: str):
+        rid = uuid.uuid4().hex[:16]
+        start = time.monotonic()
+        code = "ok"
+        try:
+            if request.method == "HEAD" and route.removesuffix(".view") not in MEDIA:
+                raise Failure(405, "method")
+            if slots.locked():
+                raise Failure(503, "busy")
+            async with slots, asyncio.timeout(cfg.server.timeout_seconds):
+                response = await _dispatch(request, route, cfg, transport, resolver)
+        except Failure as exc:
+            status, code = exc.status, exc.code
+        except (httpx.TimeoutException, TimeoutError):
+            status, code = 504, "timeout"
+        except Exception:
+            status, code = 502, "upstream_error"
+        if code != "ok":
+            response = JSONResponse({"error": code, "request_id": rid}, status_code=status)
+        response.headers["X-Request-ID"] = rid
+        response.headers["Cache-Control"] = "private, no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        LOG.info("id=%s status=%d result=%s elapsed_ms=%d", rid, response.status_code,
+                 code, (time.monotonic() - start) * 1000)
+        return response
+
+    return app

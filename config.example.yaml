@@ -1,0 +1,23 @@
+server:
+  proxy_port: 18026
+  upstream: http://nas.example.invalid:8025
+  timeout_seconds: 20
+tgtodrive:
+  base_url: http://nas.example.invalid:12366
+  token_file: /run/secrets/tgtodrive_token
+  cookie_field: data.cookie
+mappings:
+  - name: 主音乐库
+    local_enabled: false
+    nas_local_dir: /example/Music
+    mount_115_dir: /zspace/extdev/EXAMPLE_DISK/音乐
+    remote_115_dir: /音乐
+playback:
+  verify_size: true
+  forward_user_agent: true
+  allow_nas_proxy: false
+  allow_transcode: false
+  cdn_hosts: []  # 仅填写已核实的 HTTPS CDN 完整域名
+cache:
+  file_id_ttl_seconds: 0
+  cache_signed_urls: false
