@@ -61,6 +61,8 @@ async def _find(client, parent, name, file):
             "cur": 1, "o": "file_name", "asc": 1, "record_open_time": 0,
         })
         if not page.get("state"):
+            if any(str(page.get(k)) == "990001" for k in ("errno", "errNo")):
+                raise Failure(503, "session_expired")
             raise Failure(502, "list_failed")
         current = page.get("cid")
         if current is None:
@@ -98,9 +100,14 @@ async def _sign(client, row, size, uid):
                        data={"data": rsa_encrypt(payload).decode("ascii")})
     if not resp.get("state") or not resp.get("data"):
         raise Failure(502, "sign_failed")
-    records = json.loads(rsa_decrypt(resp["data"]))
+    try:
+        records = json.loads(rsa_decrypt(resp["data"]))
+    except (TypeError, ValueError, IndexError, OverflowError):
+        raise Failure(502, "sign_decode_failed") from None
+    if not isinstance(records, dict):
+        raise Failure(502, "sign_decode_failed")
     entry = records.get(str(row["fid"]))
-    if (len(records) != 1 or not entry or entry.get("file_name") != row["n"]
+    if (len(records) != 1 or not isinstance(entry, dict) or entry.get("file_name") != row["n"]
             or str(entry.get("file_size")) != str(size) or entry.get("pick_code") != row["pc"]):
         raise Failure(409, "signed_file_mismatch")
     return entry["url"]["url"]

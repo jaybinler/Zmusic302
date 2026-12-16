@@ -28,7 +28,7 @@ idna==3.22
     # via
     #   anyio
     #   httpx
-p115cipher==0.0.5.3
+p115cipher==0.0.5.2
     # via -r requirements.in
 pydantic==2.13.4
     # via

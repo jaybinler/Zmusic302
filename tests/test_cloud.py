@@ -1,7 +1,9 @@
 import asyncio
 import json
+from base64 import b64encode
 
 import httpx
+import p115cipher
 import pytest
 
 from zmusic import cloud
@@ -13,6 +15,7 @@ from zmusic.settings import Failure, load
     ("redirect", "provider_response"), ("cookie", "cookie_field"),
     ("denied", "authorization_unavailable"), ("wrong_id", "signed_file_mismatch"),
     ("missing", "not_found"), ("moved", "directory_changed"),
+    ("expired", "session_expired"), ("malformed", "sign_decode_failed"),
 ])
 def test_cloud(case, expected, tmp_path, monkeypatch):
     cfg = load("config.example.yaml")
@@ -38,6 +41,8 @@ def test_cloud(case, expected, tmp_path, monkeypatch):
         assert req.headers["cookie"] == cookie
         assert req.headers["user-agent"] == "Player"
         if req.url.path == "/files":
+            if case == "expired":
+                return httpx.Response(200, json={"state": False, "errNo": 990001})
             parent = int(req.url.params["cid"])
             offset = int(req.url.params["offset"])
             rows = [{"n": "音乐", "cid": "42", "pid": "0"}]
@@ -52,21 +57,27 @@ def test_cloud(case, expected, tmp_path, monkeypatch):
                 "data": rows[offset:offset+1]})
         assert req.url.path == "/app/chrome/downurl" and req.method == "POST"
         assert req.content.startswith(b"data=")
-        return httpx.Response(200, json={"state": True, "data": "mocked"})
+        data = b64encode(b"synthetic").decode("ascii")
+        return httpx.Response(200, json={"state": True, "data": data})
 
-    def decode(data):
-        assert data == "mocked"
-        return json.dumps({"24" if case == "wrong_id" else "23": {
-            "file_name": name, "pick_code": "abc", "file_size": 123, "url": {"url": signed}}})
+    def synthetic_block(data):
+        # Stub only the server RSA block. Exercise the real reversed-view XOR in rsa_decrypt.
+        assert data == b"synthetic"
+        records = {"24" if case == "wrong_id" else "23": {
+            "file_name": name, "pick_code": "abc", "file_size": 123, "url": {"url": signed}}}
+        raw = b"not json" if case == "malformed" else json.dumps(records).encode()
+        seed = bytes(range(16))
+        reversed_payload = p115cipher.xor(raw, p115cipher.RSA_KEY)[::-1]
+        return seed + p115cipher.xor(reversed_payload, p115cipher.rsa_gen_key(seed, 12))
 
-    monkeypatch.setattr(cloud, "rsa_decrypt", decode)
+    monkeypatch.setattr(p115cipher, "rsa_decrypt_with_pubkey", synthetic_block)
     job = cloud.resolve(cfg, ("音乐", name), 124 if case == "wrong_size" else 123,
                         "Player", httpx.MockTransport(server))
     if expected:
         with pytest.raises(Failure) as err:
             asyncio.run(job)
         assert err.value.code == expected
-        if case != "wrong_id":
+        if case not in ("wrong_id", "malformed"):
             assert "/app/chrome/downurl" not in calls
     else:
         assert asyncio.run(job) == signed

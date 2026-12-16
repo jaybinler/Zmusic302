@@ -94,6 +94,8 @@ first 顺序发起八次请求，分别覆盖 stream、stream.view、download、
 | invalid_path / unmapped | 极音乐返回的绝对路径及完整前缀 |
 | token_unavailable / invalid_token_file | 挂载权限、令牌是否为空 |
 | cookie_field / cookie_format | 授权范围、JSON 字段及 Cookie 结构 |
+| session_expired | 115 目录接口返回 990001，请检查 TgtoDrive 的 115 登录状态 |
+| sign_decode_failed | 直链响应解密或解析失败，请核对镜像版本及响应格式，勿公开原始响应 |
 | list_failed / provider_response | 115 服务、账号状态及接口兼容性 |
 | ambiguous / file_mismatch / signed_file_mismatch | 同名文件、大小和签名文件身份 |
 | invalid_target / unapproved_host / non_public_target | HTTPS、精确白名单及 DNS，使用真实公网解析 |
