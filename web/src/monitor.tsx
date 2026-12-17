@@ -59,6 +59,13 @@ const phases: Record<string, string> = {
   find: "文件定位",
   sign: "签发",
   cdn: "CDN 校验",
+  join: "合并等待",
+};
+const coverReasons = {
+  blocked: "响应类型或响应头不允许",
+  limit: "超过 8 MB",
+  empty: "空响应",
+  unknown: "无法识别图片文件头",
 };
 function clock(ms: number) {
   return when(Math.floor(ms / 1000)) + "." + String(ms % 1000).padStart(3, "0");
@@ -70,10 +77,28 @@ function Trace({ entry: e }: { entry: Entry }) {
     <details className="trace">
       <summary>
         {t.client} · {t.ranged ? "Range" : "普通"}
+        {t.joined && " · 并发合并"}
       </summary>
       <small>到达 {clock(t.start)}</small>
       <small>完成 {clock(t.end)}</small>
       {e.song && <small>曲目标识 {e.song}</small>}
+      {t.cover && (
+        <>
+          <small>
+            封面声明{" "}
+            {t.cover.declared === "other" ? "其他或缺失" : t.cover.declared}
+          </small>
+          {t.cover.actual && (
+            <small>
+              文件头 {t.cover.actual === "unknown" ? "未识别" : t.cover.actual}
+            </small>
+          )}
+          {t.cover.bytes != null && (
+            <small>响应大小 {t.cover.bytes} 字节</small>
+          )}
+          {t.cover.reason && <small>{coverReasons[t.cover.reason]}</small>}
+        </>
+      )}
       {Object.entries(t.stages).map(([k, v]) => (
         <small key={k}>
           {phases[k] || k} · {v} ms

@@ -9,30 +9,85 @@ from xml.etree import ElementTree
 
 import httpx
 from fastapi import FastAPI, Request
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import JSONResponse, Response
+from starlette.exceptions import HTTPException
 
 from . import cloud
+from .flights import Flights
 from .settings import Failure
 from .storage import digest
 from .trace import describe, measure, route_label, timed
-from starlette.exceptions import HTTPException
-from fastapi.exception_handlers import http_exception_handler
 
 MEDIA = {"stream", "download"}
-META = set(
-    """ping getLicense getOpenSubsonicExtensions getMusicFolders getIndexes getArtists
-getArtist getArtistInfo getArtistInfo2 getAlbum getAlbumInfo getAlbumInfo2 getAlbumList
-getAlbumList2 getMusicDirectory getGenres getSongsByGenre getSong getRandomSongs
-search search2 search3 getCoverArt getLyrics getLyricsBySongId getPlaylists getPlaylist
-createPlaylist updatePlaylist deletePlaylist getStarred getStarred2 star unstar
-scrobble getSimilarSongs getSimilarSongs2 getTopSongs getUser getPlayQueue savePlayQueue
-getBookmarks createBookmark deleteBookmark setRating""".split()
-)
+META = {
+    "ping",
+    "getLicense",
+    "getOpenSubsonicExtensions",
+    "getScanStatus",
+    "getMusicFolders",
+    "getIndexes",
+    "getArtists",
+    "getArtist",
+    "getArtistInfo",
+    "getArtistInfo2",
+    "getAlbum",
+    "getAlbumInfo",
+    "getAlbumInfo2",
+    "getAlbumList",
+    "getAlbumList2",
+    "getMusicDirectory",
+    "getGenres",
+    "getSongsByGenre",
+    "getSong",
+    "getRandomSongs",
+    "search",
+    "search2",
+    "search3",
+    "getCoverArt",
+    "getLyrics",
+    "getLyricsBySongId",
+    "getPlaylists",
+    "getPlaylist",
+    "createPlaylist",
+    "updatePlaylist",
+    "deletePlaylist",
+    "getStarred",
+    "getStarred2",
+    "star",
+    "unstar",
+    "scrobble",
+    "getSimilarSongs",
+    "getSimilarSongs2",
+    "getTopSongs",
+    "getUser",
+    "getPlayQueue",
+    "savePlayQueue",
+    "getBookmarks",
+    "createBookmark",
+    "deleteBookmark",
+    "setRating",
+}
 AUTH = ("u", "t", "s", "v", "c")
 LOG = logging.getLogger("zmusic")
 
 
-async def _metadata(client, cfg, route, params):
+_IMAGES = {"image/jpeg", "image/png", "image/webp", "image/gif", "image/jpg"}
+
+
+def _image_type(data):
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+        return "image/webp"
+    return "unknown"
+
+
+async def _metadata(client, cfg, route, params, trace=None):
     url = cfg.server.upstream + "/rest/" + route
     async with client.stream(
         "GET", url, params=params, headers={"Accept-Encoding": "identity"}
@@ -43,22 +98,30 @@ async def _metadata(client, cfg, route, params):
             raise Failure(502, "metadata_status")
         mime = r.headers.get("content-type", "").split(";")[0].strip().lower()
         allowed = {"application/json", "text/json", "application/xml", "text/xml"}
+        cover = None
         if route.removesuffix(".view") == "getCoverArt":
-            allowed.update(
-                ("image/jpeg", "image/png", "image/webp", "image/gif", "image/jpg")
-            )
+            allowed.update(_IMAGES)
+            cover = {"declared": mime if mime in allowed else "other"}
+            if trace is not None:
+                trace["cover"] = cover
         if (
             mime not in allowed
             or "content-disposition" in r.headers
             or "content-range" in r.headers
         ):
+            if cover is not None:
+                cover["reason"] = "blocked"
             raise Failure(502, "blocked_content")
         body = bytearray()
         async for chunk in r.aiter_bytes():
             body.extend(chunk)
             if len(body) > 8 * 1024 * 1024:
+                if cover is not None:
+                    cover["reason"] = "limit"
                 raise Failure(502, "metadata_limit")
         data = bytes(body)
+        if cover is not None:
+            cover["bytes"] = len(data)
         if mime.endswith("json"):
             if "subsonic-response" not in json.loads(data):
                 raise Failure(502, "invalid_metadata")
@@ -69,18 +132,11 @@ async def _metadata(client, cfg, route, params):
                 != "subsonic-response"
             ):
                 raise Failure(502, "invalid_metadata")
-        elif not (
-            data.startswith(b"\xff\xd8\xff")
-            and mime in ("image/jpeg", "image/jpg")
-            or data.startswith((b"GIF87a", b"GIF89a"))
-            and mime == "image/gif"
-            or data.startswith(b"\x89PNG\r\n\x1a\n")
-            and mime == "image/png"
-            or data.startswith(b"RIFF")
-            and data[8:12] == b"WEBP"
-            and mime == "image/webp"
-        ):
-            raise Failure(502, "invalid_cover")
+        else:
+            mime = cover["actual"] = _image_type(data)
+            if mime == "unknown":
+                cover["reason"] = "unknown" if data else "empty"
+                raise Failure(502, "invalid_cover")
         return Response(data, media_type=mime)
 
 
@@ -112,7 +168,9 @@ async def lookup(client, cfg, params, details=None):
     return cfg.remote(song.get("path")), size
 
 
-async def _dispatch(request, route, cfg, transport, resolver, runtime, details):
+async def _dispatch(
+    request, route, cfg, transport, resolver, runtime, details, flights
+):
     name = route.removesuffix(".view")
     if name not in MEDIA | META:
         raise Failure(404, "unknown_route")
@@ -126,7 +184,9 @@ async def _dispatch(request, route, cfg, transport, resolver, runtime, details):
         follow_redirects=False,
     ) as client:
         if name in META:
-            return await _metadata(client, cfg, route, params.multi_items())
+            return await _metadata(
+                client, cfg, route, params.multi_items(), details["trace"]
+            )
         if len(params.multi_items()) != len(params):
             raise Failure(400, "duplicate_parameter")
         # Always redirect to the original file, ignoring format and maxBitRate.
@@ -139,6 +199,21 @@ async def _dispatch(request, route, cfg, transport, resolver, runtime, details):
         path, size = await lookup(client, cfg, params, details)
     if not cfg.playback.cdn_hosts and not runtime:
         raise Failure(503, "cdn_not_configured")
+    # 每个请求都已通过 getSong。盐和令牌可能逐次变化，不参与合并。
+    key = (id(cfg), params["u"], params["c"], params["id"], path, size, ua)
+    url = await flights.run(
+        key,
+        lambda: _resolve_checked(cfg, path, size, ua, resolver, runtime, details),
+        details["trace"],
+    )
+    if runtime and runtime.cfg is not cfg:
+        raise Failure(409, "config_changed")
+    return Response(
+        status_code=302, headers={"Location": url, "Referrer-Policy": "no-referrer"}
+    )
+
+
+async def _resolve_checked(cfg, path, size, ua, resolver, runtime, details):
     if runtime:
         url = await resolver(
             cfg,
@@ -155,11 +230,7 @@ async def _dispatch(request, route, cfg, transport, resolver, runtime, details):
     else:
         url = await resolver(cfg, path, size, ua)
     await cloud.validate(url, cfg.playback.cdn_hosts)
-    if runtime and runtime.cfg is not cfg:
-        raise Failure(409, "config_changed")
-    return Response(
-        status_code=302, headers={"Location": url, "Referrer-Policy": "no-referrer"}
-    )
+    return url
 
 
 def create_app(cfg, transport=None, resolver=cloud.resolve, runtime=None):
@@ -168,6 +239,7 @@ def create_app(cfg, transport=None, resolver=cloud.resolve, runtime=None):
         docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False
     )
     pools = {True: asyncio.Semaphore(4), False: asyncio.Semaphore(16)}
+    flights = Flights()
     queues = {True: 0, False: 0}
 
     @app.exception_handler(405)
@@ -236,6 +308,7 @@ def create_app(cfg, transport=None, resolver=cloud.resolve, runtime=None):
                             resolver,
                             runtime,
                             details,
+                            flights,
                         ),
                     )
             finally:
@@ -244,7 +317,7 @@ def create_app(cfg, transport=None, resolver=cloud.resolve, runtime=None):
             status, code = exc.status, exc.code
         except (httpx.TimeoutException, TimeoutError):
             status, code = 504, "timeout"
-        except Exception:
+        except Exception:  # noqa: BLE001 - 网关边界统一脱敏，避免回传上游异常中的凭据。
             status, code = 502, "upstream_error"
         if code != "ok":
             response = JSONResponse(

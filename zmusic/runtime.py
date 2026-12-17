@@ -52,7 +52,7 @@ class Runtime:
             revision=self.generation,
             started=self.start,
             ports=[self.running.proxy_port, self.running.admin_port],
-            version="0.2.1",
+            version="0.2.2",
             token_present=Path(self.cfg.tgtodrive.token_file).is_file(),
         )
 

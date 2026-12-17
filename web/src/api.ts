@@ -35,6 +35,13 @@ export type Entry = {
     client: string;
     method: string;
     ranged: boolean;
+    joined?: boolean;
+    cover?: {
+      declared: string;
+      actual?: string;
+      bytes?: number;
+      reason?: "blocked" | "limit" | "empty" | "unknown";
+    };
     report?: "submit" | "playing" | "unspecified";
     stages: Record<string, number>;
   };
