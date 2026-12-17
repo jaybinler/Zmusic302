@@ -70,6 +70,7 @@ async def _authorize(client, source):
 @timed("find")
 async def _find(client, parent, name, file):
     offset, total, match = 0, None, None
+    matches = {}
     for _ in range(40):
         page = await _json(
             client,
@@ -101,6 +102,14 @@ async def _find(client, parent, name, file):
         total = count
         rows = page["data"]
         for row in rows:
+            if isinstance(name, set):
+                key = row["n"].casefold()
+                if key not in name or "fid" not in row:
+                    continue
+                if int(row["cid"]) != parent or key in matches:
+                    raise Failure(409, "ambiguous")
+                matches[key] = row
+                continue
             if row["n"] != name or ("fid" in row) != file:
                 continue
             if match is not None:
@@ -110,6 +119,8 @@ async def _find(client, parent, name, file):
             match = row
         offset += len(rows)
         if offset == total:
+            if isinstance(name, set):
+                return list(matches.values())
             if match is None:
                 raise Failure(404, "not_found")
             return match

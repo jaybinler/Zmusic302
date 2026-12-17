@@ -91,6 +91,11 @@ export type Stats = {
   hosts: { host: string; seen: number }[];
 };
 export const messages: Record<string, string> = {
+  no_snapshot: "没有可用的逐曲快照，旧版任务无法还原",
+  selection_changed: "筛选范围已变化，请刷新后重新确认",
+  local_disabled: "未配置 NAS 只读目录",
+  no_task: "任务不存在或无法继续",
+  read_failed: "读取失败",
   invalid_library: "资料库损坏或版本不兼容",
   scope_mismatch: "请使用当前分区对应的极音乐账号，并选择曲目",
   invalid_range: "未返回正确的文件区间",

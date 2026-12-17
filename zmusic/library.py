@@ -10,8 +10,9 @@ from xml.etree import ElementTree
 import httpx
 from pydantic import Field
 
-from . import cloud, tags
-from .catalog import FIELDS, Catalog, _put, clean, detail, report
+from . import cloud, companions, tags
+from . import investigation as inv
+from .catalog import FIELDS, Catalog, _put, clean, detail
 from .diagnostics import _params
 from .gateway import create_app
 from .settings import Failure, Model
@@ -48,7 +49,19 @@ class Command(Model):
         "backup",
         "restore",
         "observe",
+        "restart",
+        "albums",
+        "decide",
+        "preview",
     ]
+    latest: bool = False
+    sources: list[str] = Field(default_factory=list, max_length=10)
+    source: str = ""
+    batch: bool = False
+    token: str = ""
+    local: bool = False
+    sidecars: bool = False
+    accept: bool = False
     user: str = Field(default="", max_length=128)
     password: str = Field(default="", max_length=256)
     scope: str = Field(default="", pattern=r"^[0-9a-f]{0,64}$")
@@ -145,6 +158,8 @@ async def _request(client, auth, route, **args):
         params={**auth, **args},
         headers={"Accept-Encoding": "identity"},
     ) as r:
+        if r.status_code in (401, 403):
+            raise Failure(403, "song_denied")
         if r.status_code in (404, 405, 501):
             raise Failure(422, "unsupported")
         if r.status_code != 200:
@@ -154,7 +169,9 @@ async def _request(client, auth, route, **args):
             data.extend(chunk)
             if len(data) > 8388608:
                 raise Failure(422, "metadata_limit")
-        if route == "getCoverArt" and tags._image_type(bytes(data)) != "unknown":
+        if route == "getCoverArt" and not data.lstrip().startswith(b"{"):
+            if not await asyncio.to_thread(companions.image_ok, bytes(data)):
+                raise Failure(422, "invalid_image")
             return True
         result = json.loads(data)["subsonic-response"]
         if result.get("status") != "ok":
@@ -184,16 +201,30 @@ async def _resources(client, auth, song):
         try:
             value = await _request(client, auth, route, **args)
             if route == "getCoverArt":
-                ok = value is True
+                out[route] = "可用" if value is True else "无资源"
             elif route == "getLyrics":
-                ok = value.get("lyrics", {}).get("value")
+                out[route] = companions.lyric_type(
+                    value.get("lyrics", {}).get("value") or ""
+                )
             else:
-                ok = value.get("lyricsList", {}).get("structuredLyrics")
-            out[route] = "可用" if ok else "无资源"
+                entries = [
+                    x
+                    for x in value.get("lyricsList", {}).get("structuredLyrics", [])
+                    if any(line.get("value", "").strip() for line in x.get("line", []))
+                ]
+                out[route] = (
+                    "同步歌词"
+                    if any(x.get("synced") for x in entries)
+                    else "纯文本"
+                    if entries
+                    else "无资源"
+                )
         except READ_ERRORS as exc:
-            out[route] = {"unsupported": "不支持", "song_missing": "无资源"}.get(
-                _error(exc), "读取失败"
-            )
+            out[route] = {
+                "invalid_image": "无效图片",
+                "unsupported": "不支持",
+                "song_missing": "无资源",
+            }.get(_error(exc), "读取失败")
     return out
 
 
@@ -242,6 +273,27 @@ class Library:
     async def execute(self, cmd):
         """管理端唯一命令入口，互斥保护启动与恢复。"""
         a = cmd.action
+        if a in ("albums", "decide"):
+            return await self.db(inv.albums, cmd)
+        if a == "preview" or cmd.batch:
+            if cmd.missing and cmd.missing not in FIELDS:
+                raise Failure(400, "invalid_input")
+            selected = await self.db(
+                self.catalog.overview,
+                cmd.scope,
+                cmd.q,
+                cmd.missing,
+                cmd.review,
+                0,
+                cmd.source,
+                True,
+            )
+            token = digest(cmd.scope, selected)
+            if a == "preview":
+                return {"count": len(selected), "token": token}
+            if not cmd.scope or cmd.token != token or a not in ("probe", "tags"):
+                raise Failure(409, "selection_changed")
+            cmd.ids = selected
         if a == "list":
             if cmd.missing and cmd.missing not in FIELDS:
                 raise Failure(400, "invalid_input")
@@ -252,6 +304,7 @@ class Library:
                 cmd.missing,
                 cmd.review,
                 cmd.page,
+                cmd.source,
             )
             return dict(
                 **data,
@@ -261,7 +314,7 @@ class Library:
         if a == "detail":
             return await self.db(detail, cmd.scope, cmd.tid)
         if a == "report":
-            return await self.db(report, cmd.scope)
+            return await self.db(inv.analyze, cmd)
         if a == "observe":
             return await self.db(_observe, cmd)
         async with self.control:
@@ -299,19 +352,31 @@ class Library:
                 raise Failure(400, "invalid_input")
             if any(not sid or len(sid) > 256 or "://" in sid for sid in cmd.ids):
                 raise Failure(400, "invalid_input")
+            self.options = {"local": cmd.local, "sidecars": cmd.sidecars}
+            restart = a == "restart"
+            if restart and cmd.scope and scope != cmd.scope:
+                raise Failure(400, "scope_mismatch")
+            if restart:
+                self.task = cmd.tid
+                a, cmd.ids, self.options = await self.db(inv.restart, scope, cmd.tid)
             if a == "retry":
 
                 def retry(db):
                     row = db.execute(
-                        "SELECT kind FROM tasks WHERE scope=? AND id=?",
+                        "SELECT kind,options FROM tasks WHERE scope=? AND id=?",
                         (scope, cmd.tid),
                     ).fetchone()
                     if not row:
                         raise Failure(404, "no_task")
+                    self.options = {
+                        "local": False,
+                        "sidecars": False,
+                        **json.loads(row[1]),
+                    }
                     return row[0], [
                         r[0]
                         for r in db.execute(
-                            "SELECT DISTINCT sid FROM failures WHERE task=? AND sid!='' LIMIT 100",
+                            "SELECT DISTINCT sid FROM failures WHERE task=? AND sid!=''",
                             (cmd.tid,),
                         )
                     ]
@@ -325,12 +390,11 @@ class Library:
                 not cmd.ids or (cmd.scope and cmd.scope != scope)
             ):
                 raise Failure(400, "scope_mismatch")
-            self.task = await self.sql(
-                "INSERT INTO tasks(scope,kind,status,started) VALUES(?,?,'运行中',?)",
-                scope,
-                a,
-                int(time.time()),
-            )
+            if not restart:
+                self.task = await self.db(
+                    inv.prepare, scope, a, list(dict.fromkeys(cmd.ids)), self.options
+                )
+            self.resuming = restart
             self.cancelled = False
             self.gate.set()
             self.job = asyncio.create_task(
@@ -397,6 +461,12 @@ class Library:
                 if sid not in seen:
                     yield sid, None
 
+    async def _save(self, scope, sid, source, data, identity=None):
+        if not await self.db(_put, scope, sid, source, data, identity):
+            raise Failure(409, "identity_changed")
+        self.record["values"][source] = dict(data) if source == "资源" else clean(data)
+        return True
+
     async def _investigate(self, cfg, scope, client, auth, song):
         sid = _sid(song)
         async with httpx.AsyncClient(
@@ -407,6 +477,8 @@ class Library:
             for label, c in (("直连", client), ("网关", gateway)):
                 for name, status in (await _resources(c, auth, song)).items():
                     resources[label + " " + name] = status
+                    if status == "读取失败":
+                        self.record["errors"][label + " " + name] = status
                 try:
                     result = await _request(
                         c,
@@ -422,24 +494,31 @@ class Library:
                         for s in result["searchResult3"]["song"]
                         if str(s["id"]) == sid
                     )
-                    await self.db(
-                        _put,
+                    await self._save(
                         scope,
                         sid,
                         "search3" if c is client else "网关搜索",
                         hit,
                         _identity(hit),
                     )
-                except READ_ERRORS:
-                    resources[label + " search3"] = "未验证"
+                except READ_ERRORS as exc:
+                    resources[label + " search3"] = (
+                        "未命中 ID"
+                        if isinstance(exc, (StopIteration, KeyError))
+                        else _error(exc)
+                    )
+                    self.record["errors"][label + " search3"] = resources[
+                        label + " search3"
+                    ]
             try:
                 item = (await _request(gateway, auth, "getSong", id=sid))["song"]
                 if _sid(item) != sid:
                     raise Failure(409, "song_mismatch")
-                await self.db(_put, scope, sid, "网关详情", item, _identity(item))
-            except READ_ERRORS:
-                resources["网关 getSong"] = "未验证"
-            await self.db(_put, scope, sid, "资源", resources)
+                await self._save(scope, sid, "网关详情", item, _identity(item))
+            except READ_ERRORS as exc:
+                resources["网关 getSong"] = _error(exc)
+                self.record["errors"]["网关 getSong"] = _error(exc)
+            await self._save(scope, sid, "资源", resources)
 
     async def _invalidate(self, scope, sid, *sources):
         # 旧观察值保留，重新核验成功后才恢复统计。
@@ -472,9 +551,9 @@ class Library:
                     and json.loads(old[0]) == clean(hit)
                     and old[1] == _identity(hit)
                 ):
+                    self.record["state"] = "跳过"
                     return
-            if not await self.db(_put, scope, sid, "search3", hit, _identity(hit)):
-                raise Failure(409, "identity_changed")
+            await self._save(scope, sid, "search3", hit, _identity(hit))
         try:
             song = (await _request(client, auth, "getSong", id=sid))["song"]
         except Exception:
@@ -482,8 +561,7 @@ class Library:
             raise
         if _sid(song) != sid:
             raise Failure(409, "song_mismatch")
-        if not await self.db(_put, scope, sid, "getSong", song, _identity(song)):
-            raise Failure(409, "identity_changed")
+        await self._save(scope, sid, "getSong", song, _identity(song))
         if kind == "probe":
             await self._investigate(cfg, scope, client, auth, song)
             await self._checkpoint(cfg)
@@ -496,14 +574,93 @@ class Library:
         ext = path[-1].rsplit(".", 1)[-1].lower()
         if ext not in ("mp3", "flac", "m4a"):
             raise Failure(422, "unsupported_format")
-        deadline = time.monotonic() + 30
-        async with asyncio.timeout(30):
-            url = await cloud.resolve(cfg, path, size, tags.UA)
-            await cloud.validate(url, cfg.playback.cdn_hosts)
-        await self._checkpoint(cfg)
-        values = await asyncio.to_thread(tags.extract, url, size, ext, meter, deadline)
-        if not await self.db(_put, scope, sid, "原曲", values, _identity(song)):
-            raise Failure(409, "identity_changed")
+        self.record["fmt"] = ext
+        local = self.options["local"]
+        if local:
+            values = await asyncio.to_thread(
+                companions.local_tags, path, size, ext, meter
+            )
+        else:
+            deadline = time.monotonic() + 30
+            async with asyncio.timeout(30):
+                url = await cloud.resolve(cfg, path, size, tags.UA)
+                await cloud.validate(url, cfg.playback.cdn_hosts)
+            await self._checkpoint(cfg)
+            values = await asyncio.to_thread(
+                tags.extract, url, size, ext, meter, deadline
+            )
+        await self._save(scope, sid, "原曲", values, _identity(song))
+        if not set(values) - {"duration"}:
+            self.record["state"] = "无标签"
+        resources = self.record["values"].get("资源", {}).copy()
+        resources["内嵌歌词"] = companions.lyric_type(values.get("lyrics", ""))
+        resources["内嵌封面"] = values.get(
+            "imageStatus", "有" if values.get("coverArt") else "无"
+        )
+        if values.get("imageCount", 0) > 1:
+            resources["内嵌图片数量"] = str(values["imageCount"])
+        if self.options["sidecars"]:
+            await self._invalidate(scope, sid, "伴随")
+            await self._checkpoint(cfg)
+            try:
+                states, files = await companions.inspect_files(cfg, path, meter, local)
+                resources.update(states)
+                if files.get("lyrics") and values.get("lyrics"):
+                    resources["歌词对照"] = (
+                        "一致"
+                        if files["lyrics"].strip() == values["lyrics"].strip()
+                        else "内容不同"
+                    )
+                for k, v in states.items():
+                    if v in ("读取失败", "编码异常", "无效或超限"):
+                        self.record["errors"][k] = v
+                await self._save(scope, sid, "伴随", files, _identity(song))
+            except (*READ_ERRORS, OSError) as exc:
+                self.record["errors"]["伴随"] = _error(exc)
+                resources["伴随"] = "读取失败"
+        if kind == "tags":
+            previous = await self.db(
+                lambda db: db.execute(
+                    "SELECT value FROM observations JOIN tracks ON track=tracks.id WHERE scope=? AND sid=? AND source='资源' AND verified=1",
+                    (scope, sid),
+                ).fetchone()
+            )
+            if previous:
+                old = json.loads(previous[0])
+                for key in ["内嵌图片数量", "歌词对照"] + (
+                    ["伴随图片明细", "伴随", "LRC", "伴随封面"]
+                    if self.options["sidecars"]
+                    else []
+                ):
+                    old.pop(key, None)
+                merged = {**old, **resources}
+                await self.db(_put, scope, sid, "资源", merged)
+                self.record["values"]["资源"] = resources
+                return
+        await self._save(scope, sid, "资源", resources)
+
+    async def _revalidate(self, cfg, scope, client, auth):
+        # 已完成项仅比对上游身份。重扫后发生变化的 ID 进入人工确认。
+        completed = await self.db(
+            lambda db: db.execute(
+                "SELECT w.sid,t.identity FROM work w JOIN tracks t ON t.sid=w.sid AND t.scope=? WHERE task=? AND state IN ('成功','无标签')",
+                (scope, self.task),
+            ).fetchall()
+        )
+        for sid, identity in completed:
+            await self._checkpoint(cfg)
+            try:
+                current = (await _request(client, auth, "getSong", id=sid))["song"]
+                changed = _sid(current) != sid or identity != _identity(current)
+            except Failure as exc:
+                if exc.code != "song_missing":
+                    raise
+                changed = True
+            if changed:
+                await self.sql(
+                    "UPDATE tracks SET review=1 WHERE scope=? AND sid=?", scope, sid
+                )
+            await asyncio.sleep(0.05)
 
     async def _run(self, cfg, scope, kind, auth, ids):
         status, error = "完成", ""
@@ -519,12 +676,22 @@ class Library:
                 trust_env=False,
                 timeout=cfg.server.timeout_seconds,
             ) as client:
+                if self.resuming:
+                    await self._revalidate(cfg, scope, client, auth)
                 items = (
                     selected() if ids else self._scan(cfg, scope, kind, client, auth)
                 )
                 async for sid, hit in items:
                     await self._checkpoint(cfg)
-                    meter = [0]
+                    meter = [0, 0]
+                    reason = ""
+                    self.record = {
+                        "fmt": "-",
+                        "values": {},
+                        "errors": {},
+                        "meter": meter,
+                        "state": "成功",
+                    }
                     try:
                         await self._item(
                             cfg, scope, kind, client, auth, sid, hit, meter
@@ -540,16 +707,13 @@ class Library:
                                 scope,
                                 sid,
                             )
-                        await self.sql(
-                            "INSERT INTO failures VALUES(?,?,?)", self.task, sid, reason
-                        )
+                        self.record["errors"]["任务"] = reason
                         status = "部分失败"
                         streak += 1
-                    await self.sql(
-                        "UPDATE tasks SET done=done+1,bytes=bytes+? WHERE id=?",
-                        meter[0],
-                        self.task,
-                    )
+                    if self.record["errors"] and not reason:
+                        reason = next(iter(self.record["errors"].values()))
+                        status = "部分失败"
+                    await self.db(inv.finish, self.task, sid, self.record, reason)
                     if (
                         streak >= 5
                         and not self.cancelled
@@ -570,6 +734,12 @@ class Library:
             error = _error(exc)
             status = "已取消" if error == "cancelled" else "失败"
         try:
+            if status == "完成" and await self.db(
+                lambda db: db.execute(
+                    "SELECT 1 FROM failures WHERE task=? LIMIT 1", (self.task,)
+                ).fetchone()
+            ):
+                status = "部分失败"
             await self.sql(
                 "UPDATE tasks SET status=?,error=? WHERE id=?", status, error, self.task
             )

@@ -53,6 +53,14 @@ class Ranges(io.RawIOBase):
         left = self.deadline - time.monotonic()
         if left <= 0:
             raise TimeoutError
+        if self.client is None:
+            self.url.seek(start)
+            block = self.url.read(count)
+            self.meter[0] += len(block)
+            if len(block) != count:
+                raise Failure(422, "short_range")
+            self.blocks[start] = block
+            return block
         with self.client.stream(
             "GET",
             self.url,
@@ -115,14 +123,23 @@ def parse(stream, ext):
         "year",
         "lyrics",
     )
-    image = None
+    images = []
+    timed_lyrics = ""
     if ext == "mp3":
         try:
             tags = ID3(stream)
         except ID3NoHeaderError:
             tags = {}
         names = ["TIT2", "TPE1", "TALB", "TPE2", "TPOS", "TRCK", "TDRC", "USLT"]
-        image = next((v.data for k, v in tags.items() if k.startswith("APIC")), None)
+        images = [v.data for k, v in tags.items() if k.startswith("APIC")]
+        synchronized = next(
+            (v for k, v in tags.items() if k.startswith("SYLT") and v.format == 2), None
+        )
+        if synchronized:
+            timed_lyrics = "\n".join(
+                f"[{ms // 60000:02d}:{ms // 1000 % 60:02d}.{ms % 1000:03d}]{text}"
+                for text, ms in synchronized.text
+            )[:32000]
         tags = {
             k.split(":")[0]: [str(v)]
             for k, v in tags.items()
@@ -142,12 +159,12 @@ def parse(stream, ext):
             "lyrics",
         ]
         if audio.pictures:
-            image = audio.pictures[0].data
+            images = [v.data for v in audio.pictures]
     elif ext == "m4a":
         audio = MP4(stream)
         tags = audio.tags or {}
         names = ["©nam", "©ART", "©alb", "aART", "disk", "trkn", "©day", "©lyr"]
-        image = (tags.get("covr") or [None])[0]
+        images = tags.get("covr") or []
     else:
         raise Failure(422, "unsupported_format")
     result = {}
@@ -175,10 +192,25 @@ def parse(stream, ext):
                 raise Failure(422, "invalid_audio") from None
     elif audio.info.length:
         result["duration"] = str(round(audio.info.length))
-    if image:
+    if timed_lyrics:
+        result["lyrics"] = timed_lyrics
+    if images:
         result["coverArt"] = "有"
+        from .companions import image_ok
+
+        image = next((v for v in images[:8] if image_ok(v)), None)
+        result["imageCount"] = len(images)
+        result["imageStatus"] = (
+            "可用" if image else "无效图片" if len(images) <= 8 else "未完全验证"
+        )
+        if not image:
+            return result
         mime = _image_type(image)
-        if mime != "unknown" and len(image) <= 2 * 1024**2:
+        if (
+            result["imageStatus"] == "可用"
+            and mime != "unknown"
+            and len(image) <= 2 * 1024**2
+        ):
             result["preview"] = (
                 f"data:{mime};base64," + base64.b64encode(image).decode()
             )

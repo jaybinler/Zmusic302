@@ -8,6 +8,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from PIL import Image
 from mutagen.id3 import APIC, ID3, TIT2, TPE1, USLT
 
 from zmusic import catalog, gateway, library, tags
@@ -87,7 +88,9 @@ def sample(ext):
         audio.add(TIT2(encoding=3, text="中文"))
         audio.add(TPE1(encoding=3, text="歌手"))
         audio.add(USLT(encoding=3, text="歌词"))
-        audio.add(APIC(mime="image/png", data=b"\x89PNG\r\n\x1a\n"))
+        image = io.BytesIO()
+        Image.new("RGB", (2, 2)).save(image, "PNG")
+        audio.add(APIC(mime="image/png", data=image.getvalue()))
         audio.save(buf)
         return buf.getvalue() + bytes(400000)
     if ext == "flac":
@@ -287,7 +290,7 @@ def test_migration_and_recheck(rt):
         db.execute("INSERT INTO observations VALUES(1,'原曲','{}',1)")
         db.execute("INSERT INTO tasks(scope,status) VALUES('a','运行中')")
     data = cat.run(cat.overview, "a", "", "", False, 0)
-    assert data["version"] == 2 and data["tasks"][0]["status"] == "中断"
+    assert data["version"] == 3 and data["tasks"][0]["status"] == "中断"
     assert cat.run(catalog.report, "a")["原曲"]["title"] == [1, 1, 0]
     asyncio.run(rt.library._invalidate("a", "1", "原曲"))
     assert cat.run(catalog.report, "a") == {}
@@ -366,9 +369,9 @@ def test_real_http_resource_categories():
                 {"id": "song", "title": "title", "artist": "artist", "coverArt": "a"},
             )
             assert data == {
-                "getCoverArt": "读取失败",
+                "getCoverArt": "无效图片",
                 "getLyricsBySongId": "不支持",
-                "getLyrics": "可用",
+                "getLyrics": "纯文本",
             }
 
     asyncio.run(go())

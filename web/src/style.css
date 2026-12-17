@@ -899,3 +899,31 @@ html {
   display: block;
   font-size: 22px;
 }
+
+.library .lib-scroll td small {
+  display: block;
+  font-size: 12px;
+  color: var(--sub);
+  margin: 4px 0;
+}
+.library .lib-scroll th {
+  position: sticky;
+  top: 0;
+  background: var(--paper);
+  z-index: 1;
+}
+.library .lib-scroll td {
+  max-width: 28rem;
+  white-space: pre-wrap;
+}
+.library .lib-scroll td:first-child {
+  min-width: 8rem;
+}
+.library .lib-scroll tr:hover td {
+  background: color-mix(in srgb, var(--accent) 5%, var(--paper));
+}
+.library .lib-scroll td .btn {
+  white-space: normal;
+  height: auto;
+  min-height: 34px;
+}

@@ -105,8 +105,16 @@ test("初始化、双端口隔离、配置、移动端与会话", async ({
     await page.getByRole("button", { name: "调查报告" }).click();
     await page.getByRole("button", { name: "生成报告" }).click();
     await expect(
-      page.getByText("1 / 1 / 1", { exact: true }).first(),
+      page.getByText("100.00%", { exact: true }).first(),
     ).toBeVisible();
+    await page.getByLabel("报告范围").selectOption("latest");
+    await page.getByRole("button", { name: "生成报告" }).click();
+    await expect(page.getByText("入选 1 首")).toBeVisible();
+    await page.getByRole("button", { name: "曲名", exact: true }).click();
+    await expect(page.getByText("曲名 · 逐曲证据")).toBeVisible();
+    await page.getByRole("button", { name: "专辑复核" }).click();
+    await page.getByRole("button", { name: "查找同名候选" }).click();
+    await expect(page.getByText("共 0 首")).toBeVisible();
     await page.getByRole("button", { name: "资料库维护" }).click();
     await page.getByRole("button", { name: "立即备份" }).click();
     await expect(page.getByText(/library-.*bak/)).toBeVisible();

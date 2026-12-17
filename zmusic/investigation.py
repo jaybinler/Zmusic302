@@ -1,0 +1,296 @@
+"""任务快照、分区报告及人工专辑归属。"""
+
+import json
+import time
+from collections import Counter, defaultdict
+
+from .catalog import compare, quality
+from .settings import Failure
+
+
+def prepare(db, scope, kind, ids, options):
+    """持久化选择范围，不保存认证参数。"""
+    task = db.execute(
+        "INSERT INTO tasks(scope,kind,status,started,options) VALUES(?,?,'运行中',?,?)",
+        (scope, kind, int(time.time()), json.dumps(options)),
+    ).lastrowid
+    db.executemany("INSERT INTO work(task,sid) VALUES(?,?)", ((task, s) for s in ids))
+    return task
+
+
+def finish(db, task, sid, item, reason):
+    """原子写入单曲快照与统计，重复提交不重复计数。"""
+    state = "失败" if reason and "原曲" not in item["values"] else item["state"]
+    db.execute("INSERT OR IGNORE INTO work(task,sid) VALUES(?,?)", (task, sid))
+    if not db.execute(
+        """UPDATE work SET state=?,fmt=?,audio=?,extra=?,evidence=?,errors=?,stamp=?
+        WHERE task=? AND sid=? AND state='待处理'""",
+        (
+            state,
+            item["fmt"],
+            *item["meter"],
+            json.dumps(item["values"], ensure_ascii=False),
+            json.dumps(item["errors"], ensure_ascii=False),
+            int(time.time()),
+            task,
+            sid,
+        ),
+    ).rowcount:
+        return
+    if reason:
+        db.execute("INSERT INTO failures VALUES(?,?,?)", (task, sid, reason))
+    db.execute(
+        "UPDATE tasks SET done=done+1,bytes=bytes+? WHERE id=?",
+        (sum(item["meter"]), task),
+    )
+
+
+def restart(db, scope, tid):
+    """只恢复同一分区中断的原曲任务。"""
+    row = db.execute(
+        "SELECT kind,status,options FROM tasks WHERE scope=? AND id=?", (scope, tid)
+    ).fetchone()
+    if (
+        not row
+        or row[0] not in ("tags", "probe")
+        or row[1] not in ("中断", "失败", "已取消")
+    ):
+        raise Failure(409, "no_task")
+    ids = [
+        r[0]
+        for r in db.execute(
+            "SELECT sid FROM work WHERE task=? AND state='待处理' ORDER BY rowid",
+            (tid,),
+        )
+    ]
+    if not ids:
+        raise Failure(409, "no_task")
+    db.execute("UPDATE tasks SET status='运行中',error='' WHERE id=?", (tid,))
+    return row[0], ids, json.loads(row[2])
+
+
+def _samples(db, cmd):
+    if cmd.tid or cmd.latest:
+        tid = cmd.tid
+        if cmd.latest:
+            row = db.execute(
+                "SELECT max(id) FROM tasks WHERE scope=? AND kind='probe'", (cmd.scope,)
+            ).fetchone()
+            tid = row[0]
+        rows = db.execute(
+            "SELECT work.* FROM work JOIN tasks ON tasks.id=task WHERE scope=? AND task=? ORDER BY work.rowid",
+            (cmd.scope, tid),
+        )
+        found = False
+        for r in rows:
+            found = True
+            yield (
+                r["sid"],
+                json.loads(r["evidence"]),
+                json.loads(r["errors"]),
+                r["state"],
+                r["stamp"],
+            )
+        if not found:
+            raise Failure(409, "no_snapshot")
+        return
+    wanted = set(cmd.ids)
+    for r in db.execute(
+        "SELECT id,sid,review FROM tracks WHERE scope=? ORDER BY id", (cmd.scope,)
+    ):
+        if wanted and r[1] not in wanted:
+            continue
+        rows = db.execute(
+            "SELECT source,value,updated FROM observations WHERE track=? AND verified=1",
+            (r[0],),
+        ).fetchall()
+        yield (
+            r[1],
+            {x[0]: json.loads(x[1]) for x in rows},
+            {},
+            "待确认" if r[2] else "当前",
+            {x[0]: x[2] for x in rows},
+        )
+
+
+def _pair(cells, left, right):
+    if left not in cells or right not in cells:
+        return "无法比较"
+    x, y = cells[left], cells[right]
+    if x == y:
+        return "一致"
+    if not x:
+        return left + "缺失"
+    if not y:
+        return right + "缺失"
+    return "值不同"
+
+
+def analyze(db, cmd):
+    """一次按曲目去重，按字段配对统计。仅为展开字段返回明细。"""
+    stats = defaultdict(lambda: defaultdict(Counter))
+    pairs = defaultdict(Counter)
+    assets = defaultdict(Counter)
+    eligible = Counter()
+    details = []
+    excluded = Counter()
+    candidates = conflicts = tracks = total = lyrics = 0
+    for sid, values, errors, state, stamp in _samples(db, cmd):
+        total += 1
+        if state in ("待处理", "待确认", "跳过"):
+            excluded[state] += 1
+            continue
+        if not values:
+            excluded["无有效证据"] += 1
+        res = dict(values.get("资源", {}))
+        original = values.get("原曲")
+        if original is not None:
+            res.setdefault("内嵌封面", "有引用" if original.get("coverArt") else "无")
+            res.setdefault("内嵌歌词", "纯文本" if original.get("lyrics") else "无")
+        if "getSong" in values:
+            res["详情封面引用"] = "有" if values["getSong"].get("coverArt") else "无"
+        if "coverArt" in values.get("音流", {}):
+            res["音流封面"] = "已显示" if values["音流"]["coverArt"] else "未显示"
+        for k, v in res.items():
+            assets[k][v] += 1
+        lyric_states = [
+            v for k, v in res.items() if "Lyrics" in k or k in ("LRC", "内嵌歌词")
+        ]
+        available = any(v in ("纯文本", "同步歌词") for v in lyric_states)
+        lyrics += int(available)
+        assets["歌词去重"][
+            "有歌词"
+            if available
+            else "已查来源无歌词"
+            if lyric_states and all(v == "无资源" for v in lyric_states)
+            else "未完全验证"
+        ] += 1
+        any_candidate = False
+        for row in compare(values):
+            field, cells = row["field"], row["cells"]
+            common = all(s in cells for s in cmd.sources)
+            pair = _pair(cells, "search3", "getSong")
+            candidate = False
+            conflict = False
+            if common and cells:
+                eligible[field] += 1
+                for src, val in cells.items():
+                    c = stats[field][src]
+                    c["已验证"] += 1
+                    c[quality(field, val)] += 1
+                    c["首次差异"] += int(src in row["first"])
+                if (
+                    "search3" in cells
+                    and "getSong" in cells
+                    and any(
+                        quality(field, cells[s]) in ("零值", "无效")
+                        for s in ("search3", "getSong")
+                    )
+                ):
+                    pair = "异常数值"
+                pairs[field][pair] += 1
+                if quality(field, cells.get("原曲")) == "有效" and "getSong" in cells:
+                    candidate = quality(field, cells["getSong"]) == "缺失" and not (
+                        field == "coverArt" and res.get("内嵌封面") != "可用"
+                    )
+                    conflict = (
+                        field != "coverArt"
+                        and quality(field, cells["getSong"]) == "有效"
+                        and cells["原曲"] != cells["getSong"]
+                    )
+                candidates += int(candidate)
+                conflicts += int(conflict)
+                any_candidate |= candidate
+                pairs[field]["可补全"] += int(candidate)
+                pairs[field]["原曲冲突"] += int(conflict)
+            if cmd.name == field and (
+                not cmd.source
+                or cmd.source == "可补全"
+                and candidate
+                or cmd.source == "冲突"
+                and conflict
+                or cmd.source == "接口差异"
+                and pair not in ("一致", "无法比较")
+                or cmd.source == "未验证"
+                and (not common or pair == "无法比较")
+                or cmd.source == "异常"
+                and errors
+            ):
+                details.append(
+                    {
+                        "sid": sid,
+                        "title": values.get("getSong", {}).get("title", ""),
+                        "cells": cells,
+                        "first": row["first"],
+                        "pair": pair if common else "排除",
+                        "candidate": candidate,
+                        "conflict": conflict,
+                        "errors": errors,
+                        "state": state,
+                        "stamp": stamp,
+                        "resources": res,
+                        "validity": {k: quality(field, v) for k, v in cells.items()},
+                    }
+                )
+        tracks += int(any_candidate)
+    return {
+        "total": total,
+        "eligible": eligible,
+        "excluded": excluded,
+        "stats": stats,
+        "pairs": pairs,
+        "assets": assets,
+        "lyrics": lyrics,
+        "candidates": candidates,
+        "tracks": tracks,
+        "conflicts": conflicts,
+        "details": details[cmd.page * 40 : cmd.page * 40 + 40],
+        "count": len(details),
+    }
+
+
+def albums(db, cmd):
+    """仅允许同分区同名候选的逐曲确认，拒绝覆盖可靠 ID。"""
+    rows = db.execute(
+        """SELECT t.id,t.sid,t.summary,c.album FROM tracks t JOIN credits c ON t.id=c.track
+    WHERE t.scope=? AND t.review=0 AND c.role='artist' AND c.album IS NOT NULL""",
+        (cmd.scope,),
+    ).fetchall()
+    groups = defaultdict(dict)
+    for r in rows:
+        v = json.loads(r["summary"])
+        groups[v.get("album")][r["album"]] = dict(sid=r["sid"], **v)
+    result = []
+    for r in rows:
+        v = json.loads(r["summary"])
+        if v.get("albumId") or not v.get("album"):
+            continue
+        choices = {a: t for a, t in groups[v["album"]].items() if a != r["album"]}
+        for a, accepted in db.execute(
+            "SELECT target,accepted FROM decisions WHERE track=?", (r["id"],)
+        ):
+            if accepted and a == r["album"]:
+                choices.clear()
+                break
+            if not accepted:
+                choices.pop(a, None)
+        if cmd.action == "decide" and cmd.tid == r["id"] and cmd.name in choices:
+            if cmd.accept:
+                db.execute(
+                    "DELETE FROM decisions WHERE track=? AND accepted=1", (cmd.tid,)
+                )
+                db.execute(
+                    "UPDATE credits SET album=? WHERE track=?", (cmd.name, cmd.tid)
+                )
+            db.execute(
+                "INSERT OR REPLACE INTO decisions VALUES(?,?,?)",
+                (cmd.tid, cmd.name, int(cmd.accept)),
+            )
+            return {"ok": True}
+        if choices and cmd.action == "albums":
+            result.append(
+                {"id": r["id"], "sid": r["sid"], "summary": v, "choices": choices}
+            )
+    if cmd.action == "decide":
+        raise Failure(409, "invalid_input")
+    return {"total": len(result), "items": result[cmd.page * 20 : cmd.page * 20 + 20]}

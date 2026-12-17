@@ -48,6 +48,33 @@ COMMIT;
 """
 
 
+MIGRATE_3 = """
+BEGIN;
+ALTER TABLE tasks ADD COLUMN options TEXT DEFAULT '{}';
+CREATE TABLE work(task INTEGER REFERENCES tasks, sid TEXT, state TEXT DEFAULT '待处理',fmt TEXT DEFAULT '-', audio INTEGER DEFAULT 0, extra INTEGER DEFAULT 0, evidence TEXT DEFAULT '{}',errors TEXT DEFAULT '{}',stamp INTEGER,PRIMARY KEY(task,sid));
+CREATE TABLE decisions(track INTEGER REFERENCES tracks, target TEXT REFERENCES albums, accepted INTEGER, PRIMARY KEY(track,target));
+CREATE INDEX work_sid ON work(sid,task);
+PRAGMA user_version=3;
+COMMIT;
+"""
+
+
+def quality(key, value):
+    """按字段解释零值与无效数值，保留原值。"""
+    if value is None or not str(value).strip():
+        return "缺失"
+    if key in ("duration", "year", "discNumber", "track"):
+        try:
+            num = int(str(value).split("/")[0])
+        except ValueError:
+            return "无效"
+        if num == 0:
+            return "零值"
+        if num < 0 or key == "year" and not 1000 <= num <= 9999:
+            return "无效"
+    return "有效"
+
+
 def clean(song):
     """筛除路径、凭据、直链和非标量属性。"""
     data = {}
@@ -146,6 +173,12 @@ def _put(db, scope, sid, source, value, identity=None, seen=None):
     album = None
     if summary.get("album"):
         album = digest(scope, "album", summary.get("albumId") or ("track", sid))
+        choice = db.execute(
+            "SELECT target FROM decisions JOIN albums ON albums.id=target WHERE track=? AND accepted=1 AND name=?",
+            (tid, summary["album"]),
+        ).fetchone()
+        if choice and not summary.get("albumId"):
+            album = choice[0]
         db.execute(
             "INSERT OR IGNORE INTO albums VALUES(?,?)", (album, summary["album"])
         )
@@ -171,7 +204,7 @@ def _put(db, scope, sid, source, value, identity=None, seen=None):
 
 def _check(db):
     if (
-        db.execute("PRAGMA user_version").fetchone()[0] not in (1, 2)
+        db.execute("PRAGMA user_version").fetchone()[0] not in (1, 2, 3)
         or db.execute("PRAGMA integrity_check").fetchone()[0] != "ok"
         or db.execute("PRAGMA foreign_key_check").fetchone()
     ):
@@ -206,12 +239,17 @@ class Catalog:
                 db.row_factory = sqlite3.Row
                 db.execute("PRAGMA foreign_keys=ON")
                 version = db.execute("PRAGMA user_version").fetchone()[0]
+                if version in (1, 2):
+                    self.maintain(db, "backup", "")
                 if version == 0:
                     db.executescript(SCHEMA)
                     version = 1
                 if version == 1:
                     db.executescript(MIGRATE_2)
-                elif version != 2:
+                    version = 2
+                if version == 2:
+                    db.executescript(MIGRATE_3)
+                elif version != 3:
                     raise Failure(409, "invalid_library")
                 if not self.started:
                     db.execute(
@@ -250,7 +288,9 @@ class Catalog:
             raise
         return {"backup": dest.name}
 
-    def overview(self, db, scope, q, missing, review, page):
+    def overview(
+        self, db, scope, q, missing, review, page, source="", select_all=False
+    ):
         """分页只读取摘要，避免将封面和歌词载入列表。"""
         scopes = [
             r[0]
@@ -261,6 +301,33 @@ class Catalog:
         scope = scope or next(iter(scopes), "")
         where = "scope=? AND instr(lower(sid||' '||coalesce(json_extract(summary,'$.title'),'')||' '||coalesce(json_extract(summary,'$.artist'),'')||' '||coalesce(json_extract(summary,'$.album'),'')),lower(?)) AND (?='' OR json_extract(summary,'$.' || ?) IS NULL) AND (?=0 OR review=1)"
         args = (scope, q, missing, missing, review)
+        if (
+            missing
+            and source
+            and (
+                missing == "lyrics"
+                and source != "原曲"
+                or source == "原曲"
+                and missing == "albumId"
+            )
+        ):
+            where += " AND 0"
+        if missing == "duration" and source == "原曲":
+            where += " AND 0"
+        if missing and source:
+            where = where.replace(
+                "json_extract(summary,'$.' || ?) IS NULL",
+                "EXISTS(SELECT 1 FROM observations o WHERE o.track=tracks.id AND o.verified=1 AND o.source=? AND json_extract(o.value,'$.'||?) IS NULL)",
+            )
+            args = (scope, q, missing, source, missing, review)
+        if select_all:
+            return [
+                r[0]
+                for r in db.execute(
+                    f"SELECT sid FROM tracks WHERE {where} AND review=0 ORDER BY id",
+                    args,
+                )
+            ]
         rows = [
             dict(r)
             for r in db.execute(
@@ -277,10 +344,19 @@ class Catalog:
         tasks = [
             dict(r)
             for r in db.execute(
-                "SELECT * FROM tasks WHERE scope=? ORDER BY id DESC LIMIT 10", (scope,)
+                """SELECT * FROM tasks WHERE scope=? AND (id IN (SELECT id FROM tasks WHERE scope=? ORDER BY id DESC LIMIT 10) OR status IN ('中断','已取消','失败') AND EXISTS(SELECT 1 FROM work WHERE task=tasks.id AND state='待处理')) ORDER BY id DESC""",
+                (scope, scope),
             )
         ]
         for task in tasks:
+            task["options"] = json.loads(task["options"])
+            task["progress"] = [
+                dict(r)
+                for r in db.execute(
+                    "SELECT fmt,state,count(*) AS n,sum(audio) AS audio,sum(extra) AS extra FROM work WHERE task=? GROUP BY fmt,state",
+                    (task["id"],),
+                )
+            ]
             task["failures"] = [
                 dict(r)
                 for r in db.execute(
@@ -296,9 +372,16 @@ class Catalog:
             "total": db.execute(
                 f"SELECT count(*) FROM tracks WHERE {where}", args
             ).fetchone()[0],
+            "history": [
+                dict(r)
+                for r in db.execute(
+                    "SELECT id,kind,started,status FROM tasks WHERE scope=? ORDER BY id DESC",
+                    (scope,),
+                )
+            ],
             "tasks": tasks,
             "bytes": self.path.stat().st_size,
-            "version": 2,
+            "version": 3,
             "backups": sorted(
                 [
                     p.name
@@ -320,6 +403,16 @@ def detail(db, scope, tid):
     values = {r["source"]: json.loads(r["value"]) for r in rows if r["verified"]}
     asset = db.execute("SELECT preview FROM assets WHERE track=?", (tid,)).fetchone()
     return {
+        "previous": {
+            r["source"]: json.loads(r["value"]) for r in rows if not r["verified"]
+        },
+        "attempts": [
+            dict(r)
+            for r in db.execute(
+                "SELECT task,state,errors,stamp,audio,extra FROM work JOIN tasks ON tasks.id=task WHERE scope=? AND sid=(SELECT sid FROM tracks WHERE id=?) ORDER BY task DESC LIMIT 5",
+                (scope, tid),
+            )
+        ],
         "values": values,
         "updated": {r["source"]: r["updated"] for r in rows},
         "comparison": compare(values),

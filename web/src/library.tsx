@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from "react";
+import { Reports, Albums, Progress } from "./reports";
 import { api, size, when, messages } from "./api";
 import { Panel, Button, Field, notify } from "./ui";
 import { RefreshCw, DatabaseBackup, ScanSearch } from "lucide-react";
@@ -46,9 +47,17 @@ type Task = {
   done: number;
   bytes: number;
   error: string;
+  progress: {
+    fmt: string;
+    state: string;
+    n: number;
+    audio: number;
+    extra: number;
+  }[];
   failures: { sid: string; reason: string }[];
 };
 type Overview = {
+  history: Task[];
   scopes: string[];
   scope: string;
   stats: number[];
@@ -69,9 +78,18 @@ type Evidence = {
   }[];
   values: Record<string, Record<string, string>>;
   updated: Record<string, number>;
+  previous: Record<string, Record<string, string>>;
+  attempts: {
+    task: number;
+    state: string;
+    errors: string;
+    stamp: number;
+    audio: number;
+    extra: number;
+  }[];
   preview?: string;
 };
-type Report = Record<string, Record<string, number[]>>;
+
 const call = <T,>(action: string, params = {}) =>
   api<T>("library", { action, ...params });
 const explain = (v: string) => messages[v] || v;
@@ -156,6 +174,28 @@ function EvidenceView({
           </small>
         ))}
       </div>
+      {Object.entries(d.previous).map(([s, v]) => (
+        <details key={s}>
+          <summary>
+            {s} · 历史成功值 · {when(d.updated[s])}（本次未验证）
+          </summary>
+          <pre>{JSON.stringify(v, null, 2)}</pre>
+        </details>
+      ))}
+      {d.values["伴随"]?.lyrics && (
+        <details>
+          <summary>伴随歌词</summary>
+          <pre>{d.values["伴随"].lyrics}</pre>
+        </details>
+      )}
+      {d.attempts.map((t) => (
+        <p key={t.task}>
+          #{t.task} · {t.state} · 原曲 {t.audio} B · 伴随 {t.extra} B　
+          {Object.entries(JSON.parse(t.errors) as Record<string, string>)
+            .map(([k, v]) => k + " · " + explain(v))
+            .join("，")}
+        </p>
+      ))}
       {d.preview && <img width="160" src={d.preview} alt="内嵌封面" />}
       {d.values["原曲"]?.lyrics && (
         <details>
@@ -221,7 +261,9 @@ export function Library({ passive }: { passive: boolean }) {
     [password, W] = useState(""),
     [ids, I] = useState<string[]>([]),
     [detail, T] = useState<{ track: Track; d: Evidence }>(),
-    [report, H] = useState<Report>(),
+    [source, Source] = useState(""),
+    [local, Local] = useState(false),
+    [sidecars, Sidecars] = useState(false),
     [tab, B] = useState("曲目");
   const [sample, setSample] = useState("");
   const seq = useRef(0);
@@ -232,6 +274,7 @@ export function Library({ passive }: { passive: boolean }) {
         scope: partition,
         q,
         missing,
+        source,
         review,
         page,
       });
@@ -254,17 +297,54 @@ export function Library({ passive }: { passive: boolean }) {
       clearTimeout(t);
       clearInterval(poll);
     };
-  }, [scope, q, missing, review, page, data?.active]);
+  }, [scope, q, missing, source, review, page, data?.active]);
   function reset() {
     T(undefined);
-    H(undefined);
+
     I([]);
     P(0);
   }
-  async function run(action: string, tid = 0, single = false) {
+  async function run(action: string, tid = 0, single = false, batch = false) {
+    let token = "";
+    if (batch) {
+      const info = await call<{ count: number; token: string }>("preview", {
+        scope,
+        q,
+        missing,
+        source,
+        review,
+      });
+      if (!info.count) {
+        notify("没有符合条件的可调查曲目");
+        return;
+      }
+      if (
+        !confirm(
+          "确认" +
+            kinds[action] +
+            " " +
+            info.count +
+            " 首？来源为" +
+            (local ? "NAS 只读目录" : "115") +
+            "，" +
+            (sidecars ? "包含" : "不含") +
+            "伴随文件。每首原曲最多 8 MiB，跳过待确认曲目。",
+        )
+      )
+        return;
+      token = info.token;
+    }
     const r = await call<{ scope: string }>(action, {
       user,
       password,
+      local,
+      sidecars,
+      batch,
+      token,
+      q,
+      missing,
+      source,
+      review,
       ids: single
         ? [sample.trim()]
         : ["probe", "tags"].includes(action)
@@ -320,7 +400,7 @@ export function Library({ passive }: { passive: boolean }) {
   return (
     <div className="library">
       <div className="lib-bar">
-        {["曲目", "扫描任务", "调查报告", "资料库维护"].map((t) => (
+        {["曲目", "扫描任务", "调查报告", "专辑复核", "资料库维护"].map((t) => (
           <Button
             key={t}
             variant={tab === t ? "primary" : "outline"}
@@ -389,6 +469,21 @@ export function Library({ passive }: { passive: boolean }) {
                   P(0);
                 }}
               />
+              <select
+                aria-label="筛选来源"
+                value={source}
+                onChange={(e) => {
+                  Source(e.target.value);
+                  P(0);
+                }}
+              >
+                <option value="">汇总资料</option>
+                {["原曲", "search3", "getSong", "网关搜索", "网关详情"].map(
+                  (s) => (
+                    <option key={s}>{s}</option>
+                  ),
+                )}
+              </select>
               <select
                 aria-label="缺失字段"
                 value={missing}
@@ -513,9 +608,45 @@ export function Library({ passive }: { passive: boolean }) {
           <Panel title="启动扫描">
             <p className="muted">
               扫描仅查询极音乐。选中曲目后，可读取 115
-              原曲标签或同时调查接口。每首最多读取 8 MiB，最多选择 100 首。
+              原曲标签或同时调查接口。每首最多读取 8 MiB，手动勾选最多 100
+              首。跨页调查使用曲目列表中的筛选条件。
             </p>
             {creds}
+            <div className="lib-bar">
+              <select
+                aria-label="原曲来源"
+                value={local ? "local" : "115"}
+                onChange={(e) => Local(e.target.value === "local")}
+              >
+                <option value="115">115 网盘</option>
+                <option value="local">NAS 只读目录</option>
+              </select>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={sidecars}
+                  onChange={(e) => Sidecars(e.target.checked)}
+                />{" "}
+                读取同目录歌词与封面
+              </label>
+            </div>
+            <p>
+              跨页范围 · {q || "全部曲目"} · {source || "汇总资料"} ·{" "}
+              {missing ? "缺少" + fields[missing] : "全部字段"} · {data.total}{" "}
+              首（待确认曲目会排除）
+            </p>
+            <div className="lib-bar">
+              {["tags", "probe"].map((k) => (
+                <Button
+                  key={k}
+                  variant="outline"
+                  disabled={disabled || !scope || !data.total}
+                  job={() => run(k, 0, false, true)}
+                >
+                  全部匹配 · {kinds[k]}
+                </Button>
+              ))}
+            </div>
             <div className="lib-bar">
               <input
                 aria-label="单曲 ID"
@@ -572,8 +703,20 @@ export function Library({ passive }: { passive: boolean }) {
                 <strong>
                   {kinds[t.kind]} · {t.status}
                 </strong>
-                　{when(t.started)}　已处理 {t.done} 首 · 标签流量{" "}
+                　{when(t.started)}　已处理 {t.done} 首 · 文件读取量{" "}
                 {size(t.bytes)}　{explain(t.error)}
+                {["tags", "probe"].includes(t.kind) && (
+                  <Progress rows={t.progress} />
+                )}
+                {["失败", "中断", "已取消"].includes(t.status) &&
+                  t.progress.some((r) => r.state === "待处理") && (
+                    <Button
+                      disabled={disabled}
+                      job={() => run("restart", t.id)}
+                    >
+                      重新授权续扫
+                    </Button>
+                  )}
                 {!!t.failures.length && (
                   <details>
                     <summary>查看失败记录（最多 100 条）</summary>
@@ -593,49 +736,16 @@ export function Library({ passive }: { passive: boolean }) {
         </>
       )}
       {tab === "调查报告" && (
-        <Panel
-          title="字段缺失与首次差异"
-          action={
-            <Button
-              job={async () => H(await call<Report>("report", { scope }))}
-            >
-              生成报告
-            </Button>
-          }
-        >
-          <p>
-            每格依次为缺失数 / 已验证数 /
-            首次差异数。未验证的字段和待确认的曲目不计入统计。
-          </p>
-          {report &&
-            (Object.keys(report).length ? (
-              <div className="lib-scroll">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>字段</th>
-                      {Object.keys(report).map((s) => (
-                        <th key={s}>{s}</th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {Object.entries(fields).map(([k, v]) => (
-                      <tr key={k}>
-                        <td>{v}</td>
-                        {Object.entries(report).map(([s, r]) => (
-                          <td key={s}>{r[k]?.join(" / ") || "—"}</td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            ) : (
-              <p>暂无可核验数据</p>
-            ))}
-        </Panel>
+        <Reports
+          key={scope}
+          scope={scope}
+          ids={ids}
+          history={data.history}
+          fields={fields}
+          sources={sources}
+        />
       )}
+      {tab === "专辑复核" && <Albums key={scope} scope={scope} />}
       {tab === "资料库维护" && (
         <Panel title="备份与恢复">
           <p>
