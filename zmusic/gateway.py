@@ -161,11 +161,20 @@ async def lookup(client, cfg, params, details=None):
     size = song.get("size")
     if type(size) is not int or size <= 0:
         raise Failure(409, "unknown_size")
+    remote = cfg.remote(song.get("path"))
     if details is not None:
         details["song"] = digest(str(song["id"]))[:12]
         if cfg.log_titles or details.get("diagnostic"):
-            details["title"] = str(song.get("title", ""))[:160]
-    return cfg.remote(song.get("path")), size
+            details["title"] = str(song.get("title") or "")[:160]
+            if "trace" in details:
+                meta = {
+                    k: str(song[k])[:160] for k in ("artist", "album") if song.get(k)
+                }
+                meta.update(size=size, filename=song["path"].rsplit("/", 1)[-1][:180])
+                if song.get("coverArt"):
+                    meta["art"] = digest(str(song["coverArt"]))
+                details["trace"]["track"] = meta
+    return remote, size
 
 
 async def _dispatch(
@@ -184,9 +193,23 @@ async def _dispatch(
         follow_redirects=False,
     ) as client:
         if name in META:
-            return await _metadata(
+            response = await _metadata(
                 client, cfg, route, params.multi_items(), details["trace"]
             )
+            if (
+                name == "getCoverArt"
+                and runtime
+                and runtime.cfg is cfg
+                and cfg.log_titles
+                and len(params.getlist("id")) == 1
+                and params.get("id")
+                and response.media_type in _IMAGES
+                and len(response.body) <= 262144
+            ):
+                runtime.store.remember_art(
+                    digest(params["id"]), response.media_type, response.body
+                )
+            return response
         if len(params.multi_items()) != len(params):
             raise Failure(400, "duplicate_parameter")
         # Always redirect to the original file, ignoring format and maxBitRate.
@@ -328,6 +351,19 @@ def create_app(cfg, transport=None, resolver=cloud.resolve, runtime=None):
         response.headers["X-Content-Type-Options"] = "nosniff"
         ms = round((time.monotonic() - start) * 1000)
         if runtime:
+            if (
+                media
+                and current is runtime.cfg
+                and code
+                in (
+                    "session_expired",
+                    "invalid_token_file",
+                    "token_unavailable",
+                    "token_rejected",
+                )
+            ):
+                service = "drive" if code == "session_expired" else "tgtodrive"
+                runtime.store.playback_alerts[service] = code
             runtime.store.record(
                 runtime.cfg,
                 rid,

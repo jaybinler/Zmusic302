@@ -110,6 +110,8 @@ class Settings(Model):
     cache: Cache = Field(default_factory=Cache)
     log_days: int = Field(default=7, ge=1, le=90)
     log_titles: bool = False
+    check_enabled: bool = False
+    check_minutes: int = Field(default=30, ge=5, le=1440)
 
     def _roots(self):
         roots = {}

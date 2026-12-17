@@ -315,3 +315,283 @@ def test_cache_concurrency(rt, monkeypatch):
 
     asyncio.run(batch())
     assert calls == ["song", "sign", "sign", "sign"]
+
+
+def test_permission_preflight(rt, panel, monkeypatch):
+    login(rt, panel)
+    snap = panel.get("/api/config").json()
+    assert "error" not in snap["permissions"]
+    raw = rt.path.read_bytes()
+
+    def deny(*args):
+        raise PermissionError
+
+    monkeypatch.setattr("zmusic.runtime.os.replace", deny)
+    assert panel.get("/api/config").json()["permissions"]["error"] == "config_readonly"
+    assert panel.post("/api/config", json=snap).json()["error"] == "config_readonly"
+    assert rt.path.read_bytes() == raw
+
+
+def test_log_privacy_and_cover(rt, panel):
+    login(rt, panel)
+    rt.cfg.log_titles = True
+
+    def upstream(req):
+        return httpx.Response(
+            200, headers={"Content-Type": "image/png"}, content=b"GIF89a..."
+        )
+
+    player = LocalClient(
+        gateway.create_app(rt.cfg, httpx.MockTransport(upstream), runtime=rt)
+    )
+    assert player.get("/rest/getCoverArt?id=pic").status_code == 200
+    art = gateway.digest("pic")
+    assert panel.get("/api/art/" + art).json()["src"].startswith("data:image/gif")
+    rt.store.record(
+        rt.cfg,
+        "test",
+        "stream",
+        True,
+        {"title": "private", "trace": {"track": {"filename": "private.mp3"}}},
+        302,
+        "ok",
+        1,
+    )
+    assert "private" in panel.get("/api/logs").text
+    snap = rt.snapshot()
+    snap["config"]["log_titles"] = False
+    rt.save(snap["config"], snap["revision"])
+    assert "private" not in panel.get("/api/logs").text
+    assert panel.get("/api/logs?query=private").json() == []
+    assert not rt.store.art
+    assert not panel.get("/api/art/" + art).json()["src"]
+
+
+def test_ranges_and_directory_queries(rt, panel, monkeypatch):
+    login(rt, panel)
+
+    async def find(client, parent, name, file):
+        return {"cid": "9", "fid": "2", "pc": "p", "n": name, "s": 100}
+
+    async def sign(*args):
+        return "https://cdn.example.org/a"
+
+    monkeypatch.setattr(cloud, "_find", find)
+    monkeypatch.setattr(cloud, "_sign", sign)
+    for i, name in enumerate(("a", "b", "b")):
+        d = {"trace": {"stages": {}}}
+        asyncio.run(
+            cloud._cached_sign(
+                None, rt.cfg, ("album", name), 100, 1, rt.store, d, rt.locks
+            )
+        )
+        rt.store.record(rt.cfg, str(i), "stream", True, d, 302, "ok", 10)
+    rt.store.record(rt.cfg, "old", "stream", True, {}, 502, "err", 20)
+    rt.store.db.execute("UPDATE events SET ts=ts-90000 WHERE rid='old'")
+    for hours in [6, 24, 72]:
+        rows = panel.get("/api/stats?hours=" + str(hours)).json()["hourly"]
+        assert sum(h["total"] for h in rows) == (4 if hours == 72 else 3)
+        assert sum(h["dirQueries"] for h in rows) == 2
+        assert sum(h["dirHits"] for h in rows) == 1
+        assert sum(h["hits"] or 0 for h in rows) == 1
+    assert panel.get("/api/stats?hours=0").status_code == 400
+
+
+def test_benchmark_independent_auth(rt, panel, monkeypatch):
+    from zmusic import diagnostics
+
+    login(rt, panel)
+    salts = []
+
+    async def lookup(client, cfg, params, details):
+        salts.append(params["s"])
+        return ("album", "song"), 100
+
+    async def resolve(*args, **kwargs):
+        kwargs["details"]["hit"] = len(salts) - 1
+        return "https://cdn.example.org/a?sig=hidden"
+
+    async def validate(*args):
+        pass
+
+    monkeypatch.setattr(diagnostics, "lookup", lookup)
+    monkeypatch.setattr(cloud, "resolve", resolve)
+    monkeypatch.setattr(cloud, "validate", validate)
+    result = panel.post(
+        "/api/probe",
+        json={
+            "action": "benchmark",
+            "query": "1",
+            "user": "test",
+            "password": "private",
+        },
+    )
+    assert [s["hit"] for s in result.json()["samples"]] == [0, 1]
+    assert len(set(salts)) == 2 and not rt.store.logs()
+    assert "hidden" not in result.text and "private" not in result.text
+
+
+def test_checks(rt, panel, monkeypatch):
+    from zmusic import scheduler
+
+    login(rt, panel)
+
+    async def fake(runtime, data):
+        if data.action == "drive":
+            raise Failure(503, "session_expired")
+        if data.action == "music":
+            raise httpx.ConnectError("private")
+        return {"steps": []}
+
+    monkeypatch.setattr(scheduler, "diagnose", fake)
+    for service in scheduler.SERVICES:
+        panel.post("/api/probe", json={"action": service})
+    assert {k: v["code"] for k, v in rt.store.checks.items()} == {
+        "drive": "session_expired",
+        "music": "network_error",
+        "tgtodrive": "ok",
+    }
+    assert "private" not in panel.get("/api/stats").text
+
+    async def ok(runtime, data):
+        return {"steps": []}
+
+    monkeypatch.setattr(scheduler, "diagnose", ok)
+    assert panel.post("/api/probe", json={"action": "drive"}).status_code == 200
+    assert rt.store.checks["drive"]["code"] == "ok"
+
+
+def test_check_overlap_and_change(rt, monkeypatch):
+    from zmusic import scheduler
+
+    async def run():
+        gate = asyncio.Event()
+
+        async def wait(runtime, data):
+            await gate.wait()
+
+        monkeypatch.setattr(scheduler, "diagnose", wait)
+        task = asyncio.create_task(scheduler.check(rt, "music"))
+        await asyncio.sleep(0)
+        with pytest.raises(Failure, match="busy"):
+            await scheduler.check(rt, "music")
+        rt.cfg = rt.cfg.model_copy()
+        gate.set()
+        await task
+        assert not rt.store.checks and not rt.checking
+
+    asyncio.run(run())
+
+
+def test_schedule_disabled_then_enabled(rt, monkeypatch):
+    from zmusic import scheduler
+
+    calls = []
+
+    async def fake(runtime, data):
+        calls.append(data.action)
+        if data.action == "drive":
+            raise Failure(503, "session_expired")
+
+    monkeypatch.setattr(scheduler, "diagnose", fake)
+
+    async def run():
+        task = asyncio.create_task(scheduler.schedule(rt))
+        await asyncio.sleep(0)
+        assert calls == []
+        rt.cfg = rt.cfg.model_copy(
+            update={"check_enabled": True, "check_minutes": 0.001}
+        )
+        rt.changed.set()
+        async with asyncio.timeout(2):
+            while len(rt.store.checks) < 3:
+                await asyncio.sleep(0.005)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert set(calls) == set(scheduler.SERVICES)
+        assert rt.store.checks["drive"]["code"] == "session_expired"
+        assert not rt.checking
+
+    asyncio.run(run())
+
+
+def test_alert_and_track(rt, panel, monkeypatch):
+    from zmusic import scheduler
+
+    login(rt, panel)
+    rt.cfg.log_titles = True
+
+    def upstream(req):
+        song = {
+            "id": "1",
+            "title": "demo",
+            "artist": "singer",
+            "album": "album",
+            "coverArt": "pic",
+            "size": 100,
+            "path": "/zspace/extdev/EXAMPLE_DISK/音乐/demo.mp3",
+        }
+        return httpx.Response(
+            200, json={"subsonic-response": {"status": "ok", "song": song}}
+        )
+
+    async def expired(*args, **kwargs):
+        raise Failure(503, "session_expired")
+
+    player = LocalClient(
+        gateway.create_app(rt.cfg, httpx.MockTransport(upstream), expired, rt)
+    )
+    for _ in range(2):
+        assert player.get("/rest/stream?id=1&u=u&t=t&s=s&v=v&c=c").status_code == 503
+    assert panel.get("/api/stats").json()["playbackAlerts"] == {
+        "drive": "session_expired"
+    }
+    data = panel.get("/api/logs").json()[0]
+    assert data["trace"]["track"] == {
+        "artist": "singer",
+        "album": "album",
+        "art": gateway.digest("pic"),
+        "size": 100,
+        "filename": "demo.mp3",
+    }
+    assert "EXAMPLE_DISK" not in json.dumps(data)
+
+    async def ok(runtime, data):
+        return {}
+
+    monkeypatch.setattr(scheduler, "diagnose", ok)
+    assert panel.post("/api/probe", json={"action": "drive"}).status_code == 200
+    assert not rt.store.playback_alerts
+
+
+def test_compose_and_init(monkeypatch):
+    from zmusic import initialize
+    from types import SimpleNamespace
+
+    service = yaml.safe_load(Path("compose.yaml").read_text())["services"]["zmusic302"]
+    assert service["user"] == "${PUID:-10001}:${PGID:-10001}"
+    assert "./secrets:/run/secrets:ro" in service["volumes"]
+    init = yaml.safe_load(Path("compose.init.yaml").read_text())["services"]["init"]
+    assert init["cap_add"] == ["CHOWN"] and len(init["volumes"]) == 2
+    calls = []
+    mounts = "1 2 3 4 /config"
+    monkeypatch.setattr(
+        initialize, "Path", lambda p: SimpleNamespace(read_text=lambda: mounts)
+    )
+    monkeypatch.setattr(
+        initialize,
+        "os",
+        SimpleNamespace(
+            path=SimpleNamespace(islink=lambda p: False, isdir=lambda p: True),
+            chown=lambda *args, **kwargs: calls.append(args),
+        ),
+    )
+    with pytest.raises(ValueError):
+        initialize.initialize(0, 0)
+    with pytest.raises(ValueError):
+        initialize.initialize(1001, 1002)
+    assert not calls
+    mounts += "\n1 2 3 4 /data"
+    initialize.initialize(1001, 1002)
+    assert calls == [("/config", 1001, 1002), ("/data", 1001, 1002)]

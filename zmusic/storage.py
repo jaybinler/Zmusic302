@@ -48,6 +48,15 @@ class Store:
         self.next_cleanup = 0
         self.revision = 0
         self.checks = {}
+        self.playback_alerts = {}
+        self.art = {}
+
+    def remember_art(self, key, mime, body):
+        """只在内存中保留最近 32 张小封面，供已登录管理员查看。"""
+        self.art.pop(key, None)
+        if len(self.art) >= 32:
+            self.art.pop(next(iter(self.art)))
+        self.art[key] = (mime, body)
 
     def get(self, key):
         """仅返回有效条目。"""
@@ -117,6 +126,8 @@ class Store:
             trace = details.get("trace")
             if trace:
                 trace["end"] = finished
+                if not cfg.log_titles:
+                    trace.pop("track", None)
             self.cleanup(cfg.log_days)
             self.db.execute(
                 """INSERT INTO events(ts,rid,route,media,song,title,status,code,ms,hit,trace)
@@ -139,7 +150,7 @@ class Store:
         except sqlite3.Error:
             logging.warning("audit_unavailable")
 
-    def logs(self, kind="", query="", status=0, since=0, offset=0):
+    def logs(self, kind="", query="", status=0, since=0, offset=0, titles=True):
         """参数化筛选脱敏记录。"""
         conditions = {
             "switch": "(media=1 OR route IN ('scrobble','getSong','getPlayQueue','savePlayQueue') OR status>=400)",
@@ -149,33 +160,39 @@ class Store:
             "error": "status>=400",
             "redirect": "status=302",
             "cdn": "code IN ('unapproved_host','non_public_target','invalid_target')",
-            "auth": "code IN ('session_expired','authorization_unavailable','song_denied')",
+            "auth": "code IN ('session_expired','authorization_unavailable','song_denied','token_rejected','invalid_token_file','token_unavailable')",
             "cache": "code='cache_error' OR hit=0",
         }
         clause = conditions.get(kind, "1")
         rows = self.db.execute(
             f"""SELECT * FROM events WHERE {clause} AND ts>=?
-            AND (?=0 OR status=?) AND (instr(rid,?) OR instr(code,?) OR instr(route,?) OR instr(song,?) OR instr(title,?))
+            AND (?=0 OR status=?) AND (instr(rid,?) OR instr(code,?) OR instr(route,?) OR instr(song,?) OR (? AND instr(title,?)))
             ORDER BY seq DESC LIMIT 50 OFFSET ?""",
-            (since, status, status, *([query] * 5), offset),
+            (since, status, status, *([query] * 4), titles, query, offset),
         )
         result = list(map(dict, rows))
         for item in result:
+            if not titles:
+                item["title"] = None
             if item["trace"]:
                 try:
                     item["trace"] = json.loads(item["trace"])
+                    if not titles and isinstance(item["trace"], dict):
+                        item["trace"].pop("track", None)
                 except (TypeError, ValueError):
                     item["trace"] = None
         return result
 
-    def stats(self):
-        """汇总最近 24 小时媒体请求，按整点分桶。"""
+    def stats(self, hours=24):
+        """按同一滚动时间窗统计请求和逐级目录查询。"""
         now = int(time.time())
         hourly = self.db.execute(
             """SELECT ts/3600 AS hour, count(*) AS total, sum(status=302) AS ok,
-            sum(ms) AS duration, sum(hit) AS hits, count(hit) AS attempts FROM events
+            sum(ms) AS duration, sum(hit) AS hits, count(hit) AS attempts,
+            coalesce(sum(CASE WHEN json_valid(trace) THEN json_extract(trace,'$.dirHits') END),0) AS dirHits,
+            coalesce(sum(CASE WHEN json_valid(trace) THEN json_extract(trace,'$.dirQueries') END),0) AS dirQueries FROM events
             WHERE ts>=? AND media=1 GROUP BY hour ORDER BY hour""",
-            (now - 86400,),
+            (now - hours * 3600,),
         )
         return dict(
             hourly=list(map(dict, hourly)),
@@ -187,7 +204,7 @@ class Store:
                 SELECT hit,count(*) AS samples,round(avg(ms)) AS average
                 FROM events WHERE ts>=? AND media=1 AND status=302 AND hit IS NOT NULL
                 GROUP BY hit""",
-                        (now - 86400,),
+                        (now - hours * 3600,),
                     ),
                 )
             ),
@@ -199,12 +216,14 @@ class Store:
                 SELECT route,count(*) AS requests,max(ts) AS last
                 FROM events WHERE ts>=? AND code='unknown_route'
                 GROUP BY route ORDER BY requests DESC,last DESC LIMIT 10""",
-                        (now - 86400,),
+                        (now - hours * 3600,),
                     ),
                 )
             ),
+            hours=hours,
             now=now,
             checks=self.checks,
+            playbackAlerts=self.playback_alerts,
             count=self.db.execute("SELECT count(*) FROM files").fetchone()[0],
             bytes=sum(
                 p.stat().st_size

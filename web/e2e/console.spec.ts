@@ -68,6 +68,53 @@ test("初始化、双端口隔离、配置、移动端与会话", async ({
       path: info.outputPath("dashboard.png"),
       fullPage: true,
     });
+    await expect(page.getByText("最近直链请求")).toBeVisible();
+    await expect(page.getByText("客户端播放上报")).toBeVisible();
+    await expect(page.getByText("等待首条播放请求")).toBeVisible();
+    await page.route("**/api/logs?kind=*", async (route) => {
+      const media = route.request().url().endsWith("media");
+      const ts = Math.floor(Date.now() / 1000);
+      await route.fulfill({
+        json: [
+          {
+            seq: media ? 1 : 2,
+            ts,
+            media: media ? 1 : 0,
+            song: "demo-hash",
+            title: media ? "演示曲目" : null,
+            route: media ? "stream" : "scrobble",
+            status: media ? 302 : 200,
+            code: "ok",
+            trace: {
+              method: "GET",
+              report: media ? undefined : "playing",
+              end: ts * 1000,
+              stages: {},
+            },
+          },
+        ],
+      });
+    });
+    await page.getByLabel("统计范围").selectOption("72");
+    await expect(page.getByText("关联取链曲名 · 演示曲目")).toBeVisible();
+    await expect(page.getByText(/正在播放上报/)).toBeVisible();
+    await page.unroute("**/api/logs?kind=*");
+    await expect(page.getByText("每 3 小时 · 近 72 小时")).toBeVisible();
+    await expect(page.locator(".elapsed")).toContainText("分钟");
+    const calls: string[] = [];
+    await page.route("**/api/probe", async (route) => {
+      const action = route.request().postDataJSON().action;
+      calls.push(action);
+      await route.fulfill(
+        action === "drive"
+          ? { status: 503, json: { error: "session_expired" } }
+          : { json: { steps: [] } },
+      );
+    });
+    await page.getByRole("button", { name: "全部检测" }).click();
+    await expect.poll(() => calls.length).toBe(3);
+    expect(calls.sort()).toEqual(["drive", "music", "tgtodrive"]);
+    await page.unroute("**/api/probe");
     const probe = await request.get(
       "http://127.0.0.1:" +
         player +
@@ -85,6 +132,32 @@ test("初始化、双端口隔离、配置、移动端与会话", async ({
       path: info.outputPath("trace.png"),
       fullPage: true,
     });
+    await request.get("http://127.0.0.1:" + player + "/rest/stream?id=demo");
+    await page.getByRole("combobox").selectOption("media");
+    await page.getByRole("button", { name: "单曲诊断 ↗" }).first().click();
+    await expect(page.getByText(/只有匿名标识/)).toBeVisible();
+    await expect(page.getByText("按 ID 对照测速")).toBeVisible();
+    await page.route("**/api/probe", async (route) => {
+      expect(route.request().postDataJSON().action).toBe("benchmark");
+      await route.fulfill({
+        json: {
+          title: "测试测速",
+          size: 100,
+          host: "example.org",
+          steps: [],
+          samples: [
+            { hit: 0, stages: { find: 40 }, ms: 120 },
+            { hit: 1, stages: {}, ms: 75 },
+          ],
+        },
+      });
+    });
+    await page.getByLabel("歌名或歌曲 ID").fill("demo");
+    await page.getByText("按 ID 对照测速").click();
+    await expect(page.getByRole("cell", { name: "75 ms" })).toBeVisible();
+    await page.unroute("**/api/probe");
+    await page.getByText("返回原筛选").click();
+    await expect(page.getByRole("combobox")).toHaveValue("media");
     await page.getByText("目录映射", { exact: true }).click();
     await page
       .getByLabel("极音乐返回的完整文件路径")
@@ -94,9 +167,29 @@ test("初始化、双端口隔离、配置、移动端与会话", async ({
       page.getByText("/音乐/演示.mp3", { exact: true }),
     ).toBeVisible();
     await page.getByLabel("名称", { exact: true }).fill("测试映射");
-    await page.getByText("保存配置").click();
+    await page.route(
+      "**/api/config",
+      async (route) =>
+        route.fulfill({ status: 409, json: { error: "backup_readonly" } }),
+      { times: 1 },
+    );
+    await page.getByRole("button", { name: "保存配置", exact: true }).click();
+    await expect(page.getByText(/无法写入 .*backups/)).toBeVisible();
+    await expect(page.getByLabel("名称", { exact: true })).toHaveValue(
+      "测试映射",
+    );
+    await page.getByRole("button", { name: "保存配置", exact: true }).click();
     await expect(page.getByText("保存成功", { exact: true })).toBeVisible();
     expect(readFileSync(config, "utf8")).toContain("测试映射");
+    await page.setViewportSize({ width: 900, height: 480 });
+    await page.evaluate(() => (document.documentElement.style.zoom = "125%"));
+    await page
+      .getByRole("button", { name: "保存配置", exact: true })
+      .scrollIntoViewIfNeeded();
+    await expect(
+      page.getByRole("button", { name: "保存配置", exact: true }),
+    ).toBeInViewport();
+    await page.evaluate(() => (document.documentElement.style.zoom = "100%"));
     await page.setViewportSize({ width: 390, height: 844 });
     for (const label of [
       "运行概览",
@@ -121,6 +214,13 @@ test("初始化、双端口隔离、配置、移动端与会话", async ({
           fullPage: true,
         });
     }
+    await page.getByLabel("打开菜单").click();
+    await page.locator("nav").getByText("服务连接", { exact: true }).click();
+    await page.getByLabel("自动检测三项服务").check();
+    await page.getByLabel(/间隔（5/).fill("60");
+    await page.getByRole("button", { name: "保存配置", exact: true }).click();
+    await expect(page.getByText("保存成功", { exact: true })).toBeVisible();
+    expect(readFileSync(config, "utf8")).toContain("check_minutes: 60");
     await page.getByLabel("切换主题").click();
     await page.getByLabel("退出登录").click();
     await expect(page.getByText("登录管理后台")).toBeVisible();

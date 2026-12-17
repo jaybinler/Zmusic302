@@ -2,8 +2,9 @@
 
 import asyncio
 import ipaddress
+from contextlib import asynccontextmanager, suppress
+import base64
 import sqlite3
-import time
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -17,7 +18,8 @@ from pydantic import Field, ValidationError
 
 from .auth import Auth
 from .cloud import validate
-from .diagnostics import diagnose
+from .diagnostics import diagnose, benchmark
+from .scheduler import SERVICES, check, schedule
 from .settings import Failure, Model, Settings
 
 NETWORKS = tuple(
@@ -45,7 +47,9 @@ class Login(Model):
 class Probe(Model):
     """受限诊断参数，不接受任意上游 URL。"""
 
-    action: Literal["music", "tgtodrive", "drive", "song", "search", "directory"]
+    action: Literal[
+        "music", "tgtodrive", "drive", "song", "search", "directory", "benchmark"
+    ]
     user: str = Field(default="", max_length=128)
     password: str = Field(default="", max_length=256)
     query: str = Field(default="", max_length=1024)
@@ -85,8 +89,23 @@ def _err(code, status):
 
 def admin_app(runtime, static=None):
     """装配管理员接口和静态资源，完全不注册播放路由。"""
+
+    @asynccontextmanager
+    async def lifespan(app):
+        worker = asyncio.create_task(schedule(runtime))
+        try:
+            yield
+        finally:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
+
     app = FastAPI(
-        docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        redirect_slashes=False,
     )
     store = runtime.store
     auth = Auth(store)
@@ -192,9 +211,20 @@ def admin_app(runtime, static=None):
         return dict(path="/" + "/".join(cfg.remote(data.get("path"))))
 
     @app.get("/api/stats")
-    async def stats():
+    async def stats(hours: int = 24):
+        if hours not in (6, 24, 72):
+            raise Failure(400, "invalid_input")
         store.cleanup(runtime.cfg.log_days)
-        return store.stats()
+        return {**store.stats(hours), "checking": list(runtime.checking)}
+
+    @app.get("/api/art/{key}")
+    async def art(key: str):
+        if not runtime.cfg.log_titles or key not in store.art:
+            return {"src": None}
+        mime, body = store.art[key]
+        return {
+            "src": "data:" + mime + ";base64," + base64.b64encode(body).decode("ascii")
+        }
 
     @app.get("/api/logs")
     async def logs(
@@ -204,7 +234,14 @@ def admin_app(runtime, static=None):
         since: int = 0,
         offset: int = 0,
     ):
-        return store.logs(kind, query[:128], status, since, max(offset, 0))
+        return store.logs(
+            kind,
+            query[:128],
+            status,
+            since,
+            max(offset, 0),
+            titles=runtime.cfg.log_titles,
+        )
 
     @app.get("/api/events")
     async def events(request: Request):
@@ -250,26 +287,22 @@ def admin_app(runtime, static=None):
 
     @app.post("/api/probe")
     async def probe(data: Probe):
+        if data.action in SERVICES:
+            return await check(runtime, data.action)
         if runtime.diagnostics.locked():
             raise Failure(503, "busy")
-        result = "ok"
         try:
-            async with (
-                runtime.diagnostics,
-                asyncio.timeout(runtime.cfg.server.timeout_seconds),
-            ):
-                return await diagnose(runtime, data)
-        except Failure as exc:
-            result = exc.code
+            async with runtime.diagnostics:
+                if data.action == "benchmark":
+                    return await benchmark(runtime, data)
+                async with asyncio.timeout(runtime.cfg.server.timeout_seconds):
+                    return await diagnose(runtime, data)
+        except Failure:
             raise
         except (TimeoutError, httpx.TimeoutException):
-            result = "timeout"
-        except Exception:
-            result = "upstream_error"
-        finally:
-            if data.action in ("music", "drive", "tgtodrive"):
-                store.checks[data.action] = dict(ts=int(time.time()), code=result)
-        raise Failure(502, result)
+            raise Failure(504, "timeout") from None
+        except Exception:  # noqa: BLE001 - 只返回固定错误码
+            raise Failure(502, "upstream_error") from None
 
     if (assets / "index.html").is_file():
 

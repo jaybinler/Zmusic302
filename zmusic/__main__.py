@@ -65,13 +65,14 @@ async def _run(cfg, path):
         elif str(exc) == "database_too_new":
             reason = "database_too_new"
         logging.error(
-            "management_disabled stage=%s reason=%s port=%d uid=%s data_writable=%s config_writable=%s",
+            "management_disabled stage=%s reason=%s port=%d uid=%s data_writable=%s config_writable=%s gid=%s check=/data,/config fix=verify_mount_owner_and_PUID_PGID",
             step,
             reason,
             cfg.server.admin_port,
             getattr(os, "geteuid", lambda: "n/a")(),
             os.access(folder, os.W_OK | os.X_OK),
             os.access(path.parent, os.W_OK | os.X_OK),
+            getattr(os, "getegid", lambda: "n/a")(),
         )
     apps.append((create_app(cfg, runtime=runtime), cfg.server.proxy_port, None))
     servers = [

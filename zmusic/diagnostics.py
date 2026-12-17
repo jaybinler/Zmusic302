@@ -1,5 +1,6 @@
 """管理员主动发起的连接检查、曲目搜索与单曲诊断。"""
 
+import asyncio
 import hashlib
 import json
 import secrets
@@ -10,6 +11,7 @@ import httpx
 from . import cloud
 from .gateway import _metadata, lookup
 from .settings import Failure
+from .trace import measure
 
 
 def _params(user, password):
@@ -121,3 +123,24 @@ async def diagnose(runtime, data):
         path="/" + "/".join(path),
         hit=details.get("hit"),
     )
+
+
+async def benchmark(runtime, data):
+    """串行执行两次完整诊断，分别认证，不写入播放事件。"""
+    cfg = runtime.cfg
+    samples = []
+    for _ in range(2):
+        stages = {}
+        start = time.monotonic()
+        async with asyncio.timeout(cfg.server.timeout_seconds):
+            result = await measure(stages, diagnose(runtime, data))
+        if cfg is not runtime.cfg:
+            raise Failure(409, "config_changed")
+        samples.append(
+            {
+                "hit": result["hit"],
+                "stages": stages,
+                "ms": round((time.monotonic() - start) * 1000),
+            }
+        )
+    return {**result, "samples": samples}

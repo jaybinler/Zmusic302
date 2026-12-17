@@ -2,6 +2,7 @@ services:
   zmusic302:
     build: .
     image: ghcr.io/jaybinler/zmusic302:latest
+    user: "${PUID:-10001}:${PGID:-10001}"
     restart: unless-stopped
     network_mode: host
     read_only: true

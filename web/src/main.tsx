@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import {
   LayoutDashboard,
@@ -20,7 +20,7 @@ import {
 } from "lucide-react";
 import { api, type Snapshot, type Stats } from "./api";
 import { Button, Logo, Field, notify } from "./ui";
-import { Dashboard, Logs, useChanges } from "./monitor";
+import { Dashboard, Logs, useChanges, Alerts } from "./monitor";
 import { Manage, Diagnostic } from "./manage";
 import "./style.css";
 
@@ -66,7 +66,7 @@ function Access({ setup, done }: { setup: boolean; done: () => void }) {
             </i>
           </div>
           <footer>
-            极音乐助手 <span>v0.2.2</span>
+            极音乐助手 <span>v0.2.3</span>
           </footer>
         </aside>
         <form
@@ -106,6 +106,16 @@ function Access({ setup, done }: { setup: boolean; done: () => void }) {
   );
 }
 
+function uptime(seconds: number) {
+  const minutes = Math.max(0, Math.floor(seconds / 60));
+  return [
+    minutes >= 1440 && Math.floor(minutes / 1440) + " 天",
+    minutes >= 60 && Math.floor((minutes % 1440) / 60) + " 小时",
+    (minutes % 60) + " 分钟",
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
 function Console({ logout }: { logout: () => void }) {
   const [snap, S] = useState<Snapshot>(),
     [stats, T] = useState<Stats>(),
@@ -114,11 +124,27 @@ function Console({ logout }: { logout: () => void }) {
     [theme, H] = useState(localStorage.theme || "system"),
     [error, E] = useState("");
   const tick = useChanges();
+  const [windowHours, setHours] = useState(24);
+  const range = page === "home" ? windowHours : 24;
+  const seq = useRef(0);
+  const activeRange = useRef(range);
+  activeRange.current = range;
+  const [seed, setSeed] = useState<string>();
+  const openDiagnostic = (title: string) => {
+    setSeed(title);
+    location.hash = "diagnose";
+  };
   const current = nav.find((n) => n[0] === page) || nav[0];
-  const refresh = () =>
-    api<Stats>("stats")
-      .then(T)
-      .catch((e) => notify(e.message));
+  const refresh = async () => {
+    if (range !== activeRange.current) return;
+    const n = ++seq.current;
+    try {
+      const result = await api<Stats>("stats?hours=" + range);
+      if (n === seq.current) T(result);
+    } catch (e) {
+      notify(String(e));
+    }
+  };
   const init = () =>
     api<Snapshot>("config")
       .then(S)
@@ -126,20 +152,23 @@ function Console({ logout }: { logout: () => void }) {
   useEffect(() => {
     void init();
     const change = () => {
+      notify("");
+      if (location.hash !== "#diagnose") setSeed(undefined);
       N(location.hash.slice(1));
       O(false);
       window.scrollTo(0, 0);
     };
     window.addEventListener("hashchange", change);
-    const timer = setInterval(refresh, 60000);
+
     return () => {
-      clearInterval(timer);
       window.removeEventListener("hashchange", change);
     };
   }, []);
   useEffect(() => {
     void refresh();
-  }, [tick]);
+    const timer = setInterval(refresh, 60000);
+    return () => clearInterval(timer);
+  }, [tick, range]);
   useEffect(() => {
     localStorage.theme = theme;
     document.documentElement.dataset.theme = theme;
@@ -154,7 +183,7 @@ function Console({ logout }: { logout: () => void }) {
         </div>
       </main>
     );
-  const hours = Math.floor((stats.now - snap.started) / 3600);
+
   return (
     <div className="shell">
       {open && <div className="veil" onClick={() => O(false)} />}
@@ -193,7 +222,7 @@ function Console({ logout }: { logout: () => void }) {
           </button>
           <span className="online">网关在线</span>
           <span className="elapsed">
-            运行 {Math.max(0, hours)} 小时 · :{snap.ports[0]}
+            运行 {uptime(stats.now - snap.started)} · :{snap.ports[0]}
           </span>
           <div className="tools">
             <button
@@ -231,18 +260,34 @@ function Console({ logout }: { logout: () => void }) {
           <div className="row title">
             <h1>{current[1]}</h1>
             {current[0] === "home" && (
-              <Button variant="outline" job={refresh}>
-                <RefreshCw />
-                最近 24 小时
-              </Button>
+              <div className="range">
+                <select
+                  aria-label="统计范围"
+                  value={windowHours}
+                  onChange={(e) => setHours(Number(e.target.value))}
+                >
+                  {[6, 24, 72].map((n) => (
+                    <option key={n} value={n}>
+                      最近 {n} 小时
+                    </option>
+                  ))}
+                </select>
+                <Button aria-label="刷新统计" variant="outline" job={refresh}>
+                  <RefreshCw />
+                </Button>
+              </div>
             )}
           </div>
+          <Alerts stats={stats} />
+          {(page === "logs" || (page === "diagnose" && seed !== undefined)) && (
+            <div className="logview" hidden={page !== "logs"}>
+              <Logs tick={tick} stats={stats} openDiagnostic={openDiagnostic} />
+            </div>
+          )}
           {current[0] === "home" ? (
             <Dashboard {...{ stats, tick, refresh }} />
-          ) : current[0] === "logs" ? (
-            <Logs tick={tick} stats={stats} />
-          ) : current[0] === "diagnose" ? (
-            <Diagnostic refresh={refresh} />
+          ) : current[0] === "logs" ? null : current[0] === "diagnose" ? (
+            <Diagnostic refresh={refresh} seed={seed} />
           ) : (
             <Manage
               key={current[0]}

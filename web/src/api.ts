@@ -17,6 +17,8 @@ export type Config = {
   cache: { file_id_ttl_seconds: number; directory_ttl_seconds: number };
   log_days: number;
   log_titles: boolean;
+  check_enabled: boolean;
+  check_minutes: number;
   playback: { cdn_hosts: string[] };
   mappings: Mapping[];
 };
@@ -27,6 +29,7 @@ export type Snapshot = {
   version: string;
   started: number;
   token_present: boolean;
+  permissions: { uid: number | string; gid: number | string; error?: string };
 };
 export type Entry = {
   trace: null | {
@@ -36,6 +39,13 @@ export type Entry = {
     method: string;
     ranged: boolean;
     joined?: boolean;
+    track?: {
+      artist?: string;
+      album?: string;
+      art?: string;
+      filename: string;
+      size: number;
+    };
     cover?: {
       declared: string;
       actual?: string;
@@ -45,6 +55,7 @@ export type Entry = {
     report?: "submit" | "playing" | "unspecified";
     stages: Record<string, number>;
   };
+  related?: Entry;
   seq: number;
   ts: number;
   rid: string;
@@ -66,16 +77,25 @@ export type Stats = {
     ok: number;
     hits: number;
     attempts: number;
+    dirHits: number;
+    dirQueries: number;
     duration: number;
   }[];
   now: number;
-  checks: Record<string, { ts: number; code: string }>;
+  hours: number;
+  checking: string[];
+  playbackAlerts: Record<string, string>;
+  checks: Record<string, { ts: number; code: string; ms: number }>;
   count: number;
   bytes: number;
   hosts: { host: string; seen: number }[];
 };
 export const messages: Record<string, string> = {
   ok: "成功",
+  config_mount: "请挂载整个 /config 目录，配置文件不能是独立挂载或符号链接",
+  config_readonly: "无法在 /config 创建或替换文件，请检查读写挂载及目录属主",
+  backup_readonly: "无法写入 /config/backups，请检查备份目录属主及写权限",
+  network_error: "网络连接失败，请检查 DNS 和服务可达性后重试",
   song_missing: "歌曲 ID 失效或不存在",
   method: "不支持的请求方法",
   unknown_route: "未支持的接口",
@@ -114,6 +134,7 @@ export const messages: Record<string, string> = {
   metadata_status: "极音乐接口响应异常",
   ambiguous: "存在多个同名文件",
   authorization_unavailable: "授权服务不可用",
+  token_rejected: "TgtoDrive 拒绝令牌，请核对或更新后复检",
   invalid_token_file: "令牌文件为空或格式错误",
   invalid_path: "路径必须为绝对路径，不可含点段或尾斜杠",
 };

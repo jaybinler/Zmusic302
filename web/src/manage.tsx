@@ -1,6 +1,14 @@
 import { useEffect, useState } from "react";
 import { Plus, Search, Save, Trash2, ShieldCheck } from "lucide-react";
-import { api, when, size, type Stats, type Snapshot, type Config } from "./api";
+import {
+  api,
+  when,
+  size,
+  messages,
+  type Stats,
+  type Snapshot,
+  type Config,
+} from "./api";
 import { Panel, Button, Field, Toggle, notify } from "./ui";
 import { Pages, Checks } from "./monitor";
 
@@ -13,6 +21,11 @@ type Props = {
 };
 type Song = { title: string; artist: string; id: string; size: number };
 type Result = {
+  samples?: {
+    hit: number | null;
+    stages: Record<string, number>;
+    ms: number;
+  }[];
   host: string;
   approved: boolean;
   title: string;
@@ -22,10 +35,16 @@ type Result = {
 };
 
 /** 按名称搜索或按 ID 诊断，只在组件生命周期内保留输入。 */
-export function Diagnostic({ refresh }: { refresh: () => void }) {
+export function Diagnostic({
+  refresh,
+  seed,
+}: {
+  refresh: () => void;
+  seed?: string;
+}) {
   const [user, U] = useState(""),
     [password, P] = useState(""),
-    [query, Q] = useState(""),
+    [query, Q] = useState(seed || ""),
     [ua, A] = useState(navigator.userAgent),
     [songs, S] = useState<Song[]>([]),
     [result, R] = useState<Result>(),
@@ -53,6 +72,15 @@ export function Diagnostic({ refresh }: { refresh: () => void }) {
   }
   return (
     <>
+      {seed !== undefined && (
+        <Panel title="来自运行日志" action={<a href="#logs">返回原筛选</a>}>
+          <p>
+            {seed
+              ? "已带入曲名，请搜索并确认对应曲目。"
+              : "只有匿名标识，无法还原歌曲 ID。请手动搜索并选择曲目。"}
+          </p>
+        </Panel>
+      )}
       <Panel title="查找歌曲">
         <p>
           仅在可信网络使用独立极音乐账号。凭据只用于本次请求，离开页面后清除。诊断不会下载音乐。
@@ -67,6 +95,9 @@ export function Diagnostic({ refresh }: { refresh: () => void }) {
           <Button variant="outline" job={() => run("song")}>
             按 ID 诊断
           </Button>
+          <Button variant="outline" job={() => run("benchmark")}>
+            按 ID 对照测速
+          </Button>
           <Button job={() => run("search")}>
             <Search />
             搜索歌曲
@@ -80,9 +111,17 @@ export function Diagnostic({ refresh }: { refresh: () => void }) {
                 {s.artist} · {size(s.size)}
               </small>
             </div>
-            <Button variant="outline" job={() => run("song", String(s.id))}>
-              开始诊断
-            </Button>
+            <div className="actions">
+              <Button
+                variant="outline"
+                job={() => run("benchmark", String(s.id))}
+              >
+                对照测速
+              </Button>
+              <Button variant="outline" job={() => run("song", String(s.id))}>
+                开始诊断
+              </Button>
+            </div>
           </div>
         ))}
         {err && <p role="alert">{err}</p>}
@@ -92,12 +131,62 @@ export function Diagnostic({ refresh }: { refresh: () => void }) {
           <p>
             {result.path} · {size(result.size)}
           </p>
-          {result.steps.map((s) => (
-            <div className="check" key={s.step}>
-              <span>✓ {s.step}</span>
-              <b>{s.ms} ms</b>
-            </div>
-          ))}
+          {result.samples && (
+            <>
+              <p>
+                两次分别鉴权，沿用当前缓存，不计入播放统计。横线表示没有该阶段或未启用缓存。
+              </p>
+              <div className="scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      {[
+                        "轮次",
+                        "文件缓存",
+                        "极音乐",
+                        "授权",
+                        "定位",
+                        "签发",
+                        "CDN 校验",
+                        "总计",
+                      ].map((k) => (
+                        <th key={k}>{k}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {result.samples.map((sample, i) => (
+                      <tr key={i}>
+                        <td>{i ? "重复" : "首次"}</td>
+                        <td>
+                          {sample.hit == null
+                            ? "—"
+                            : sample.hit
+                              ? "命中"
+                              : "未命中"}
+                        </td>
+                        {["lookup", "auth", "find", "sign", "cdn"].map((k) => (
+                          <td key={k}>
+                            {sample.stages[k] == null
+                              ? "—"
+                              : sample.stages[k] + " ms"}
+                          </td>
+                        ))}
+                        <td>{sample.ms} ms</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+          {!result.samples &&
+            result.steps.map((s) => (
+              <div className="check" key={s.step}>
+                <span>✓ {s.step}</span>
+                <b>{s.ms} ms</b>
+              </div>
+            ))}
           <p>
             CDN · {result.host} ·{" "}
             {result.approved
@@ -323,6 +412,12 @@ export function Manage({ page, snap, stats, update, refresh }: Props) {
     snap.ports[1] !== snap.config.server.admin_port;
   return (
     <>
+      {snap.permissions.error && (
+        <p role="alert">
+          {messages[snap.permissions.error]} · UID {snap.permissions.uid} / GID{" "}
+          {snap.permissions.gid}。修复后可直接重试保存。
+        </p>
+      )}
       {page === "maps" && (
         <>
           {c.mappings.map((m, i) => (
@@ -427,6 +522,19 @@ export function Manage({ page, snap, stats, update, refresh }: Props) {
       {page === "connections" && (
         <>
           <Checks stats={stats} refresh={refresh} />
+          <Panel title="定期检测">
+            <Toggle
+              label="自动检测三项服务"
+              on={c.check_enabled}
+              set={(b) => edit((v) => (v.check_enabled = b))}
+            />
+            {number(
+              "间隔（5 至 1440 分钟）",
+              c.check_minutes,
+              (v, n) => (v.check_minutes = n),
+            )}
+            <p>保存后开始计时，后台关闭页面后仍会检测。检测不会下载音频。</p>
+          </Panel>
           <Panel title="连接设置">
             <p>
               为保护凭据，网页允许修改端口与升级至
@@ -493,6 +601,39 @@ export function Manage({ page, snap, stats, update, refresh }: Props) {
               {c.cache.file_id_ttl_seconds ? "暂停缓存" : "启用 24 小时缓存"}
             </Button>
           </Panel>
+          <Panel
+            title="近 24 小时定位查询"
+            action={<a href="#diagnose">单曲对照测速</a>}
+          >
+            {(["目录", "文件"] as const).map((label, i) => {
+              const n = stats.hourly.reduce(
+                (sum, h) => sum + (i ? h.attempts : h.dirQueries),
+                0,
+              );
+              const hit = stats.hourly.reduce(
+                (sum, h) => sum + ((i ? h.hits : h.dirHits) || 0),
+                0,
+              );
+              return (
+                <div className="check" key={label}>
+                  <strong>{label}缓存</strong>
+                  <span>
+                    {n
+                      ? hit +
+                        " 次命中 / " +
+                        n +
+                        " 次查询 · " +
+                        ((hit * 100) / n).toFixed(1) +
+                        "%"
+                      : "暂无样本"}
+                  </span>
+                </div>
+              );
+            })}
+            <p>
+              音流在本地重播时可能不请求网关。同目录不同曲目可仅命中目录，文件命中时无需逐级查询目录。
+            </p>
+          </Panel>
           <Cache {...{ stats, refresh }} />
         </>
       )}
@@ -518,12 +659,12 @@ export function Manage({ page, snap, stats, update, refresh }: Props) {
               {number("日志保留（天）", c.log_days, (v, n) => (v.log_days = n))}
             </div>
             <Toggle
-              label="在新日志中记录歌曲名"
+              label="记录曲名、歌手、专辑及文件名"
               on={c.log_titles}
               set={(b) => edit((v) => (v.log_titles = b))}
             />
             <p>
-              端口变更需要重启。日志默认只存匿名曲目标识。关闭歌曲名记录不会删除旧日志。
+              端口变更需要重启。日志默认只存匿名曲目标识。关闭后隐藏历史曲目信息，不删除旧日志。开启时可展示近期小封面。
             </p>
           </Panel>
           <Panel title="播放策略">
@@ -535,6 +676,7 @@ export function Manage({ page, snap, stats, update, refresh }: Props) {
           <Password />
           <Panel title="关于极音乐助手">
             <p>
+              运行身份 UID {snap.permissions.uid} / GID {snap.permissions.gid} ·
               ZMusic-302 v{snap.version} · 播放端口 {snap.ports[0]} · 管理端口{" "}
               {snap.ports[1]}
             </p>

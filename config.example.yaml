@@ -23,5 +23,7 @@ cache:
   file_id_ttl_seconds: 86400
   directory_ttl_seconds: 43200
   cache_signed_urls: false
+check_enabled: false
+check_minutes: 30  # 5 至 1440，保存后开始计时
 log_days: 7
 log_titles: false

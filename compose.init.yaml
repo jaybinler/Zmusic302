@@ -1,0 +1,15 @@
+services:
+  init:
+    profiles: [init]
+    image: ghcr.io/jaybinler/zmusic302:latest
+    user: "0:0"
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - ./config:/config:rw
+      - ./data:/data:rw
+    entrypoint: ["python", "-m", "zmusic.initialize"]
+    command: ["${PUID:-10001}", "${PGID:-10001}"]

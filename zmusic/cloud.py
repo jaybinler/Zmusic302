@@ -20,6 +20,10 @@ from .trace import timed
 
 async def _json(client, method, url, **kwargs):
     async with client.stream(method, url, **kwargs) as response:
+        if response.status_code in (401, 403) and url.endswith(
+            "/api/115/openapi-cookie"
+        ):
+            raise Failure(503, "token_rejected")
         if response.status_code in (401, 403, 503):
             raise Failure(503, "authorization_unavailable")
         if response.status_code != 200:
@@ -148,12 +152,15 @@ async def _sign(client, row, size, uid):
     return link["url"]
 
 
-async def _locate(drive, path, size, store, namespace, ttl, fresh):
+async def _locate(drive, path, size, store, namespace, ttl, fresh, trace=None):
     parent = 0
     for depth, name in enumerate(path[:-1], 1):
         prefix = path[:depth]
         key = digest(namespace, "dir", prefix, parent)
         cached = store.get(key) if store and ttl and not fresh else None
+        if trace is not None and store and ttl and not fresh:
+            trace["dirQueries"] = trace.get("dirQueries", 0) + 1
+            trace["dirHits"] = trace.get("dirHits", 0) + int(bool(cached))
         if cached:
             parent = int(cached["fid"])
             continue
@@ -188,7 +195,9 @@ async def _cached_sign(drive, cfg, path, size, uid, store, details, locks):
                 details["hit"] = 0
         ttl = cfg.cache.directory_ttl_seconds
         try:
-            row = await _locate(drive, path, size, store, ns, ttl, bool(cached))
+            row = await _locate(
+                drive, path, size, store, ns, ttl, bool(cached), details.get("trace")
+            )
         except Failure as exc:
             if cached or not ttl or exc.code not in ("directory_changed", "not_found"):
                 raise

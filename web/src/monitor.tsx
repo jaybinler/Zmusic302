@@ -8,7 +8,15 @@ import {
   Radio,
   RefreshCw,
 } from "lucide-react";
-import { api, headers, when, messages, type Entry, type Stats } from "./api";
+import {
+  api,
+  headers,
+  when,
+  messages,
+  size,
+  type Entry,
+  type Stats,
+} from "./api";
 import { Panel, Button, notify } from "./ui";
 
 /** 从 SSE 接收变更序号，鉴权令牌不出现在查询参数里。 */
@@ -108,12 +116,65 @@ function Trace({ entry: e }: { entry: Entry }) {
   );
 }
 
+function Artwork({ art }: { art: string }) {
+  const [src, set] = useState<string>();
+  useEffect(() => {
+    let active = true;
+    api<{ src: string | null }>("art/" + encodeURIComponent(art))
+      .then((d) => {
+        if (active && d.src) set(d.src);
+      })
+      .catch(() => {
+        if (active) set(undefined);
+      });
+    return () => {
+      active = false;
+    };
+  }, [art]);
+  return src ? <img className="albumart" src={src} alt="极音乐封面" /> : null;
+}
+function Track({ entry: e, overview }: { entry: Entry; overview: boolean }) {
+  const track = e.trace?.track;
+  const name = e.title || track?.filename || e.song;
+  return (
+    <>
+      {track?.art && <Artwork key={track.art} art={track.art} />}
+      {name || (e.route === "unknown" ? "接口名不可用" : e.route)}
+      {name && (
+        <small>
+          {e.title ? "极音乐曲名" : track?.filename ? "文件名" : "匿名标识"}
+        </small>
+      )}
+      {track && (
+        <small>
+          {[track.artist, track.album, size(track.size)]
+            .filter(Boolean)
+            .join(" · ")}
+        </small>
+      )}
+      {e.related ? (
+        <small>
+          同曲{e.media ? "上报" : "取链"} · {when(e.related.ts)}
+          {!e.media && e.related.title && (
+            <small>关联取链曲名 · {e.related.title}</small>
+          )}
+        </small>
+      ) : (
+        overview &&
+        e.media === 1 &&
+        e.status === 302 && <small>未匹配上报，可能预加载</small>
+      )}
+    </>
+  );
+}
 function Table({
   rows,
   diagnostic = false,
+  openDiagnostic,
 }: {
   rows: Entry[];
   diagnostic?: boolean;
+  openDiagnostic?: (s: string) => void;
 }) {
   return (
     <div className="scroll">
@@ -139,9 +200,17 @@ function Table({
             <tr key={e.seq}>
               <td>{e.trace ? clock(e.trace.end) : when(e.ts)}</td>
               <td>
-                {e.title ||
-                  e.song ||
-                  (e.route === "unknown" ? "接口名不可用" : e.route)}
+                <Track entry={e} overview={!diagnostic} />
+                {diagnostic &&
+                  openDiagnostic &&
+                  (e.media === 1 || (e.song && e.status >= 400)) && (
+                    <button
+                      className="jump"
+                      onClick={() => openDiagnostic(e.title || "")}
+                    >
+                      单曲诊断 ↗
+                    </button>
+                  )}
                 <small>
                   {e.trace?.method} {e.song || e.title ? e.route : ""}{" "}
                   {e.trace?.report &&
@@ -157,6 +226,11 @@ function Table({
               </td>
               <td title={e.code}>
                 {messages[e.code] || e.code}
+                {e.code === "song_missing" && (
+                  <small className="wrap">
+                    刷新媒体库后重新搜索，并替换旧队列里的失效曲目。
+                  </small>
+                )}
                 {e.code !== "ok" && messages[e.code] && <small>{e.code}</small>}
               </td>
               <td>{e.hit == null ? "—" : e.hit ? "命中" : "未命中"}</td>
@@ -184,7 +258,15 @@ function Table({
 }
 
 /** 多条件筛选，支持暂停实时更新以便翻页排查。 */
-export function Logs({ tick, stats }: { tick: number; stats: Stats }) {
+export function Logs({
+  tick,
+  stats,
+  openDiagnostic,
+}: {
+  tick: number;
+  stats: Stats;
+  openDiagnostic: (s: string) => void;
+}) {
   const [kind, K] = useState(""),
     [query, Q] = useState(""),
     [status, S] = useState(""),
@@ -312,7 +394,7 @@ export function Logs({ tick, stats }: { tick: number; stats: Stats }) {
             无法确认实际出声。
           </p>
         )}
-        <Table rows={rows} diagnostic />
+        <Table rows={rows} diagnostic openDiagnostic={openDiagnostic} />
         <Pages offset={offset} set={O} more={rows.length === 50} />
       </Panel>
     </>
@@ -351,14 +433,44 @@ export function Pages({
 
 function Trend({ stats }: { stats: Stats }) {
   const last = Math.floor(stats.now / 3600);
-  const buckets = Array.from({ length: 24 }, (_, i) =>
-    stats.hourly.find((h) => h.hour === last - 23 + i),
+  const first = Math.floor((stats.now - stats.hours * 3600) / 3600);
+  const width = stats.hours === 72 ? 3 : 1;
+  const buckets = Array.from(
+    { length: Math.floor((last - first) / width) + 1 },
+    (_, i) => {
+      const hour = first + i * width;
+      const data = stats.hourly.filter(
+        (h) => h.hour >= hour && h.hour < hour + width,
+      );
+      const ok = data.reduce((n, h) => n + h.ok, 0);
+      const total = data.reduce((n, h) => n + h.total, 0);
+      const d = new Date(hour * 3600000);
+      return {
+        hour,
+        ok,
+        total,
+        label: d.getMonth() + 1 + "/" + d.getDate() + " " + d.getHours() + "时",
+      };
+    },
   );
-  const peak = Math.max(1, ...buckets.map((h) => h?.total || 0));
+  const peak = Math.max(
+    4,
+    Math.ceil(Math.max(...buckets.map((b) => b.total)) / 4) * 4,
+  );
+  const [selected, pick] = useState<number>();
+  const active =
+    buckets.find((b) => b.hour === selected) ||
+    [...buckets].reverse().find((b) => b.total);
+  const describe = (b: (typeof buckets)[number]) =>
+    b.label + " 起 · 成功 " + b.ok + " · 异常 " + (b.total - b.ok);
   return (
     <Panel
       title="播放请求趋势"
-      action={<span className="muted">每小时 · 最近 24 个整点</span>}
+      action={
+        <span className="muted">
+          每 {width} 小时 · 近 {stats.hours} 小时
+        </span>
+      }
     >
       <div className="legend">
         <b />
@@ -367,28 +479,53 @@ function Trend({ stats }: { stats: Stats }) {
         异常
       </div>
       <div className="bars">
-        {buckets.map((h, i) => {
-          let t = new Date((last - 23 + i) * 3600000).getHours() + "时";
-          return (
-            <div
-              key={i}
-              title={t + " · " + (h?.ok || 0) + " / " + (h?.total || 0)}
-            >
-              <div style={{ height: ((h?.total || 0) / peak) * 100 + "%" }}>
-                <i
-                  style={{ height: h ? (h.ok / h.total) * 100 + "%" : "0%" }}
-                />
-              </div>
-              {i % 4 === 0 && <small>{t}</small>}
+        {[0, 1, 2, 3, 4].map((i) => (
+          <span className="axis" style={{ bottom: i * 25 + "%" }} key={i}>
+            {(peak * i) / 4}
+          </span>
+        ))}
+        {buckets.map((h, i) => (
+          <div
+            key={h.hour}
+            tabIndex={0}
+            role="button"
+            aria-label={describe(h)}
+            title={describe(h)}
+            onFocus={() => pick(h.hour)}
+            onMouseEnter={() => pick(h.hour)}
+            onClick={() => pick(h.hour)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") pick(h.hour);
+            }}
+          >
+            <div style={{ height: (h.total / peak) * 100 + "%" }}>
+              <i
+                style={{
+                  height: h.total ? (h.ok / h.total) * 100 + "%" : "0%",
+                }}
+              />
             </div>
-          );
-        })}
-        {!buckets.some(Boolean) && <p>等待首条播放请求</p>}
+            {i % Math.ceil(buckets.length / 4) === 0 && (
+              <small>{h.label.split(" ")[stats.hours === 72 ? 0 : 1]}</small>
+            )}
+          </div>
+        ))}
       </div>
+      <small>{active ? describe(active) : "等待首条播放请求"}</small>
     </Panel>
   );
 }
-/** 手动连接检查，避免后台自动频繁请求 115。 */
+const services = { music: "极音乐", tgtodrive: "TgtoDrive", drive: "115 网盘" };
+const guidance: Record<string, string> = {
+  session_expired: "请在 TgtoDrive 重新登录 115 后复检",
+  token_unavailable: "检查只读令牌挂载和运行用户的读取权限",
+  invalid_token_file: "请更换有效的 TgtoDrive 令牌",
+  authorization_unavailable: "检查 TgtoDrive 服务状态与令牌授权",
+  list_failed: "检查 115 目录访问权限后复检",
+  timeout: "检查网络和上游服务后重试",
+  network_error: "检查 DNS 与服务连接后重试",
+};
+/** 各服务独立反馈，单项失败不影响其他结果。 */
 export function Checks({
   stats,
   refresh,
@@ -396,40 +533,57 @@ export function Checks({
   stats: Stats;
   refresh: () => void;
 }) {
+  const [pending, set] = useState<string[]>([]);
+  const busy = (action: string) =>
+    pending.includes(action) || stats.checking.includes(action);
+  async function run(action: string) {
+    set((p) => [...p, action]);
+    try {
+      await api("probe", { action });
+    } catch (e) {
+      notify(String(e));
+    } finally {
+      set((p) => p.filter((a) => a !== action));
+      refresh();
+    }
+  }
   return (
-    <Panel title="服务检测" action={<Activity />}>
-      {Object.entries({
-        music: "极音乐",
-        tgtodrive: "TgtoDrive",
-        drive: "115 网盘",
-      }).map(([action, label]) => {
+    <Panel
+      title="服务检测"
+      action={
+        <Button
+          variant="outline"
+          disabled={Object.keys(services).some(busy)}
+          job={() => Promise.all(Object.keys(services).map(run))}
+        >
+          全部检测
+        </Button>
+      }
+    >
+      {Object.entries(services).map(([action, label]) => {
         const c = stats.checks[action];
         return (
-          <div key={action} className="check">
+          <div className="check" key={action}>
             <div>
               <strong>{label}</strong>
-              <small
-                title={c ? when(c.ts) : ""}
-                className={c?.code === "ok" ? "success" : ""}
-              >
-                {c
-                  ? (c.code === "ok"
-                      ? "检测通过"
-                      : messages[c.code] || c.code) +
-                    " · " +
-                    when(c.ts).split(" ").pop()
-                  : "尚未检测"}
+              <small className={c?.code === "ok" ? "success" : ""}>
+                {busy(action)
+                  ? "检测中…"
+                  : c
+                    ? (c.code === "ok"
+                        ? "检测通过"
+                        : messages[c.code] || c.code) +
+                      " · " +
+                      c.ms +
+                      " ms · " +
+                      when(c.ts)
+                    : "尚未检测"}
               </small>
             </div>
             <Button
               variant="outline"
-              job={async () => {
-                try {
-                  await api("probe", { action });
-                } finally {
-                  refresh();
-                }
-              }}
+              disabled={busy(action)}
+              job={() => run(action)}
             >
               <RefreshCw />
               检测
@@ -440,7 +594,51 @@ export function Checks({
     </Panel>
   );
 }
-/** 按媒体请求计算 24 小时指标，不推算播放完成率。 */
+/** 仅展示当前未恢复的异常，按原因合并。 */
+export function Alerts({ stats }: { stats: Stats }) {
+  const codes = [
+    ...new Set(
+      [
+        ...Object.values(stats.checks).map((c) => c.code),
+        ...Object.values(stats.playbackAlerts),
+      ].filter((c) => c !== "ok"),
+    ),
+  ];
+  return codes.length ? (
+    <section role="alert">
+      {codes.map((code) => (
+        <div key={code}>
+          {Object.entries(services)
+            .filter(
+              ([k]) =>
+                stats.checks[k]?.code === code ||
+                stats.playbackAlerts[k] === code,
+            )
+            .map(([, v]) => v)
+            .join("、")}{" "}
+          · {messages[code] || code}。{guidance[code] || "检查服务配置后复检"}{" "}
+          <a href="#connections">服务连接 ↗</a>
+        </div>
+      ))}
+    </section>
+  ) : null;
+}
+/** 只在最近 50 条各类事件中找相同匿名曲目标识的邻近记录。 */
+function associate(rows: Entry[], others: Entry[]) {
+  return rows.slice(0, 6).map((e) => {
+    const related = others
+      .filter(
+        (o) =>
+          e.song &&
+          e.song === o.song &&
+          Math.abs(e.ts - o.ts) <= 900 &&
+          o.status < 400,
+      )
+      .sort((a, b) => Math.abs(e.ts - a.ts) - Math.abs(e.ts - b.ts))[0];
+    return { ...e, related };
+  });
+}
+/** 统计窗口由后端统一裁剪，取链与上报分开显示。 */
 export function Dashboard({
   stats,
   tick,
@@ -451,11 +649,23 @@ export function Dashboard({
   refresh: () => void;
 }) {
   const [rows, R] = useState<Entry[]>([]);
+  const [reports, setReports] = useState<Entry[]>([]);
   useEffect(() => {
-    api<Entry[]>("logs?kind=media")
-      .then((v) => R(v.slice(0, 6)))
+    let active = true;
+    Promise.all(
+      ["media", "reports"].map((kind) => api<Entry[]>("logs?kind=" + kind)),
+    )
+      .then(([media, played]) => {
+        if (active) {
+          R(associate(media, played));
+          setReports(associate(played, media));
+        }
+      })
       .catch((e) => notify(e.message));
-  }, [tick]);
+    return () => {
+      active = false;
+    };
+  }, [tick, stats.hours]);
   const sum = (k: keyof Stats["hourly"][number]) =>
     stats.hourly.reduce((n, h) => n + (h[k] || 0), 0);
   const rate = (a: number, b: number) =>
@@ -485,8 +695,15 @@ export function Dashboard({
         <Trend stats={stats} />
         <Checks stats={stats} refresh={refresh} />
       </div>
-      <Panel title="最近播放请求" action={<a href="#logs">全部记录 ↗</a>}>
+      <Panel title="最近直链请求" action={<a href="#logs">全部记录 ↗</a>}>
+        <p>
+          按同曲标识关联最近 50 条记录中相距 15
+          分钟以内的上报。取链和上报均不能确认实际出声。
+        </p>
         <Table rows={rows} />
+      </Panel>
+      <Panel title="客户端播放上报">
+        <Table rows={reports} />
       </Panel>
     </>
   );

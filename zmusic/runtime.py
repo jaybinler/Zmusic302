@@ -31,6 +31,46 @@ def _replace(path, data):
         tmp.unlink(missing_ok=True)
 
 
+def _preflight(path):
+    """使用临时目标演练备份和原子替换，不触碰正式配置内容。"""
+    info = {
+        "uid": getattr(os, "geteuid", lambda: "-")(),
+        "gid": getattr(os, "getegid", lambda: "-")(),
+    }
+    code = "config_readonly"
+    try:
+        mounts = Path("/proc/self/mountinfo")
+        if path.is_symlink() or (
+            mounts.is_file()
+            and any(
+                line.split()[4] == str(path.absolute())
+                for line in mounts.read_text(errors="replace").splitlines()
+            )
+        ):
+            return {**info, "error": "config_mount"}
+        folder = path.parent
+        with tempfile.TemporaryDirectory(dir=folder) as temp:
+            probe = Path(temp) / "probe"
+            probe.touch()
+            with tempfile.NamedTemporaryFile(dir=folder, delete=False) as f:
+                source = Path(f.name)
+            try:
+                os.replace(source, probe)
+            finally:
+                source.unlink(missing_ok=True)
+        code = "backup_readonly"
+        backup = folder / "backups"
+        if backup.is_symlink():
+            return {**info, "error": code}
+        backup.mkdir(exist_ok=True, mode=0o700)
+        with tempfile.TemporaryFile(dir=backup) as f:
+            f.write(b"probe")
+            f.flush()
+    except OSError:
+        info["error"] = code
+    return info
+
+
 class Runtime:
     """两个监听器共享状态，每个请求只取一份配置快照。"""
 
@@ -44,6 +84,8 @@ class Runtime:
         self.locks = [asyncio.Lock() for _ in range(32)]
         self.generation = digest(self.path.read_bytes().hex())
         self.diagnostics = asyncio.Semaphore(2)
+        self.changed = asyncio.Event()
+        self.checking = set()
 
     def snapshot(self):
         """返回无凭据的管理配置和重启提示。"""
@@ -52,7 +94,8 @@ class Runtime:
             revision=self.generation,
             started=self.start,
             ports=[self.running.proxy_port, self.running.admin_port],
-            version="0.2.2",
+            version="0.2.3",
+            permissions=_preflight(self.path),
             token_present=Path(self.cfg.tgtodrive.token_file).is_file(),
         )
 
@@ -83,6 +126,9 @@ class Runtime:
                         sock.bind(("0.0.0.0", port))
                 except OSError:
                     raise Failure(409, "port_in_use") from None
+        error = _preflight(self.path).get("error")
+        if error:
+            raise Failure(409, error)
         backup = self.path.parent / "backups"
         backup.mkdir(exist_ok=True)
         _replace(backup / f"{time.time_ns()}.yaml", raw)
@@ -102,4 +148,8 @@ class Runtime:
         self.store.next_cleanup = 0
         self.generation = digest(data.hex())
         self.store.checks.clear()
+        self.store.playback_alerts.clear()
+        self.store.art.clear()
+        self.store.revision += 1
+        self.changed.set()
         return self.snapshot()
