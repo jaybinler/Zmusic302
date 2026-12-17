@@ -841,3 +841,61 @@ html {
     display: none;
   }
 }
+
+.library {
+  display: grid;
+  gap: 18px;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+.lib-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  margin: 12px 0;
+}
+.lib-bar input:not([type="checkbox"]),
+.lib-bar select {
+  width: auto;
+  max-width: 100%;
+}
+.lib-bar input[type="checkbox"],
+.library td input {
+  width: 16px;
+  height: 16px;
+  vertical-align: middle;
+  accent-color: var(--accent);
+}
+.lib-scroll {
+  overflow: auto;
+  max-height: 65vh;
+}
+.lib-scroll td {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-width: 95px;
+  max-width: 260px;
+}
+.lib-scroll th {
+  white-space: nowrap;
+}
+.library pre {
+  white-space: pre-wrap;
+  overflow: auto;
+  max-height: 260px;
+}
+.lib-task {
+  padding: 15px 0;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.library summary {
+  cursor: pointer;
+  color: var(--accent);
+  margin: 10px 0;
+}
+.library .metrics strong {
+  display: block;
+  font-size: 22px;
+}

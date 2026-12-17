@@ -1,0 +1,191 @@
+"""仅向已校验的 CDN 请求标签需要的区间，解析工作在线程中运行。"""
+
+import base64
+import io
+import time
+
+import httpx
+from mutagen.flac import FLAC
+from mutagen.id3 import ID3, ID3NoHeaderError
+from mutagen.mp3 import BitrateMode, HeaderNotFoundError, MPEGInfo
+from mutagen.mp4 import MP4
+
+from .gateway import _image_type
+from .settings import Failure
+
+LIMIT = 8 * 1024**2
+BLOCK = 65536
+UA = "ZMusic302-Library"
+
+
+class Ranges(io.RawIOBase):
+    """为标签解析器提供有界的只读随机访问，按块缓存，拒绝整曲。"""
+
+    def __init__(self, client, url, size, meter, deadline):
+        self.client, self.url, self.length, self.meter, self.deadline = (
+            client,
+            url,
+            size,
+            meter,
+            deadline,
+        )
+        self.pos = 0
+        self.blocks = {}
+        self.name = "sample"
+
+    def tell(self):
+        return self.pos
+
+    def seek(self, offset, whence=0):
+        target = (0, self.pos, self.length)[whence] + offset
+        if target < 0:
+            raise OSError("invalid seek")
+        self.pos = target
+        return target
+
+    def _block(self, start):
+        if start in self.blocks:
+            return self.blocks[start]
+        count = min(BLOCK, self.length - start)
+        if self.meter[0] + count >= self.length or self.meter[0] + count > LIMIT:
+            raise Failure(422, "range_limit")
+        end = start + count - 1
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError
+        with self.client.stream(
+            "GET",
+            self.url,
+            headers={
+                "Range": f"bytes={start}-{end}",
+                "Accept-Encoding": "identity",
+                "User-Agent": UA,
+            },
+            timeout=min(left, 5),
+        ) as response:
+            h = response.headers
+            if (
+                response.status_code != 206
+                or h.get("content-range") != f"bytes {start}-{end}/{self.length}"
+                or h.get("content-encoding", "identity") != "identity"
+                or h.get("content-length", str(count)) != str(count)
+            ):
+                raise Failure(422, "invalid_range")
+            block = bytearray()
+            for chunk in response.iter_raw(16384):
+                self.meter[0] += len(chunk)
+                if time.monotonic() > self.deadline:
+                    raise TimeoutError
+                if len(block) + len(chunk) > count:
+                    raise Failure(422, "invalid_range")
+                block.extend(chunk)
+            if len(block) != count:
+                raise Failure(422, "short_range")
+            self.blocks[start] = bytes(block)
+            return self.blocks[start]
+
+    def read(self, size=-1):
+        if time.monotonic() > self.deadline:
+            raise TimeoutError
+        remaining = self.length - self.pos
+        n = remaining if size < 0 else min(size, remaining)
+        if n > LIMIT:
+            raise Failure(422, "range_limit")
+        out = bytearray()
+        while n > 0:
+            offset = self.pos % BLOCK
+            piece = self._block(self.pos - offset)[offset : offset + n]
+            if not piece:
+                raise Failure(422, "short_range")
+            out.extend(piece)
+            self.pos += len(piece)
+            n -= len(piece)
+        return bytes(out)
+
+
+def parse(stream, ext):
+    """只返回可比较的标签和限长预览，不将二进制放进曲目列表。"""
+    keys = (
+        "title",
+        "artist",
+        "album",
+        "albumArtist",
+        "discNumber",
+        "track",
+        "year",
+        "lyrics",
+    )
+    image = None
+    if ext == "mp3":
+        try:
+            tags = ID3(stream)
+        except ID3NoHeaderError:
+            tags = {}
+        names = ["TIT2", "TPE1", "TALB", "TPE2", "TPOS", "TRCK", "TDRC", "USLT"]
+        image = next((v.data for k, v in tags.items() if k.startswith("APIC")), None)
+        tags = {
+            k.split(":")[0]: [str(v)]
+            for k, v in tags.items()
+            if not k.startswith("APIC")
+        }
+    elif ext == "flac":
+        audio = FLAC(stream)
+        tags = audio.tags or {}
+        names = [
+            "title",
+            "artist",
+            "album",
+            "albumartist",
+            "discnumber",
+            "tracknumber",
+            "date",
+            "lyrics",
+        ]
+        if audio.pictures:
+            image = audio.pictures[0].data
+    elif ext == "m4a":
+        audio = MP4(stream)
+        tags = audio.tags or {}
+        names = ["©nam", "©ART", "©alb", "aART", "disk", "trkn", "©day", "©lyr"]
+        image = (tags.get("covr") or [None])[0]
+    else:
+        raise Failure(422, "unsupported_format")
+    result = {}
+    for key, name in zip(keys, names):
+        values = tags.get(name)
+        if values:
+            value = values[0]
+            if isinstance(value, tuple):
+                value = value[0]
+            result[key] = str(value).strip()[: 32000 if key == "lyrics" else 512]
+    if ext == "mp3":
+        # 只在已缓存的首段中尝试估算时长，避免额外读取音频帧。
+        stream.seek(0)
+        header = stream.read(BLOCK)
+        try:
+            info = MPEGInfo(io.BytesIO(header))
+            if not info.sketchy and info.bitrate:
+                if info.bitrate_mode == BitrateMode.UNKNOWN:
+                    length = (stream.length - info.frame_offset) * 8 / info.bitrate
+                else:
+                    length = info.length
+                result["duration"] = str(round(length))
+        except HeaderNotFoundError:
+            if not tags and not header.startswith(b"ID3"):
+                raise Failure(422, "invalid_audio") from None
+    elif audio.info.length:
+        result["duration"] = str(round(audio.info.length))
+    if image:
+        result["coverArt"] = "有"
+        mime = _image_type(image)
+        if mime != "unknown" and len(image) <= 2 * 1024**2:
+            result["preview"] = (
+                f"data:{mime};base64," + base64.b64encode(image).decode()
+            )
+    return result
+
+
+def extract(url, size, ext, meter, deadline):
+    """仅在本次调用中使用签名地址，拒绝重定向和代理。"""
+    with httpx.Client(trust_env=False, follow_redirects=False) as client:
+        return parse(Ranges(client, url, size, meter, deadline), ext)

@@ -91,6 +91,14 @@ export type Stats = {
   hosts: { host: string; seen: number }[];
 };
 export const messages: Record<string, string> = {
+  invalid_library: "资料库损坏或版本不兼容",
+  scope_mismatch: "请使用当前分区对应的极音乐账号，并选择曲目",
+  invalid_range: "未返回正确的文件区间",
+  range_limit: "已触发局部读取上限",
+  identity_changed: "文件身份变化，待确认",
+  empty_scan: "未返回歌曲，请核实空关键词搜索支持情况",
+  repeated_page: "上游重复返回同一页，扫描已停止",
+  unsupported_format: "暂不支持此格式",
   ok: "成功",
   config_mount: "请挂载整个 /config 目录，配置文件不能是独立挂载或符号链接",
   config_readonly: "无法在 /config 创建或替换文件，请检查读写挂载及目录属主",

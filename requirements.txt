@@ -55,3 +55,4 @@ typing-inspection==0.4.5
     #   pydantic
 uvicorn==0.49.0
     # via -r requirements.in
+mutagen==1.47.0

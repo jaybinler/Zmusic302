@@ -19,6 +19,7 @@ from pydantic import Field, ValidationError
 from .auth import Auth
 from .cloud import validate
 from .diagnostics import diagnose, benchmark
+from .library import Command, Library
 from .scheduler import SERVICES, check, schedule
 from .settings import Failure, Model, Settings
 
@@ -90,15 +91,20 @@ def _err(code, status):
 def admin_app(runtime, static=None):
     """装配管理员接口和静态资源，完全不注册播放路由。"""
 
+    library = runtime.library = Library(runtime)
+
     @asynccontextmanager
     async def lifespan(app):
         worker = asyncio.create_task(schedule(runtime))
+        consumer = asyncio.create_task(library.consume())
         try:
             yield
         finally:
-            worker.cancel()
-            with suppress(asyncio.CancelledError):
-                await worker
+            for task in (worker, consumer, library.job):
+                if task:
+                    task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await task
 
     app = FastAPI(
         lifespan=lifespan,
@@ -175,6 +181,10 @@ def admin_app(runtime, static=None):
     @app.exception_handler(sqlite3.Error)
     async def unavailable(request, exc):
         return _err("storage_error", 503)
+
+    @app.post("/api/library")
+    async def library_command(data: Command):
+        return await library.execute(data)
 
     @app.get("/api/session")
     async def session(request: Request):

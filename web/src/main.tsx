@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from "react";
 import { createRoot } from "react-dom/client";
 import {
+  LibraryBig,
   LayoutDashboard,
   FolderSync,
   ScanSearch,
@@ -22,10 +23,12 @@ import { api, type Snapshot, type Stats } from "./api";
 import { Button, Logo, Field, notify } from "./ui";
 import { Dashboard, Logs, useChanges, Alerts } from "./monitor";
 import { Manage, Diagnostic } from "./manage";
+import { Library } from "./library";
 import "./style.css";
 
 const nav = [
   ["home", "运行概览", LayoutDashboard],
+  ["library", "音乐资料库", LibraryBig],
   ["maps", "目录映射", FolderSync],
   ["diagnose", "单曲诊断", ScanSearch],
   ["cache", "文件缓存", Database],
@@ -66,7 +69,7 @@ function Access({ setup, done }: { setup: boolean; done: () => void }) {
             </i>
           </div>
           <footer>
-            极音乐助手 <span>v0.2.3</span>
+            极音乐助手 <span>v0.3.0</span>
           </footer>
         </aside>
         <form
@@ -191,9 +194,9 @@ function Console({ logout }: { logout: () => void }) {
         <Logo />
         {nav.map(([id, title, Icon], i) => (
           <div key={id}>
-            {[1, 4, 6].includes(i) && (
+            {[1, 5, 7].includes(i) && (
               <small>
-                {i === 1 ? "音乐管理" : i === 4 ? "连接管理" : "系统"}
+                {i === 1 ? "音乐管理" : i === 5 ? "连接管理" : "系统"}
               </small>
             )}
             <a
@@ -286,6 +289,8 @@ function Console({ logout }: { logout: () => void }) {
           )}
           {current[0] === "home" ? (
             <Dashboard {...{ stats, tick, refresh }} />
+          ) : current[0] === "library" ? (
+            <Library passive={snap.config.log_titles} />
           ) : current[0] === "logs" ? null : current[0] === "diagnose" ? (
             <Diagnostic refresh={refresh} seed={seed} />
           ) : (

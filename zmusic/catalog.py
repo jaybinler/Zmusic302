@@ -1,0 +1,349 @@
+"""资料库独立连接。所有调用在工作线程串行执行。"""
+
+import json
+import sqlite3
+import threading
+import time
+from contextlib import closing
+
+from .settings import Failure
+from .storage import digest
+
+FIELDS = (
+    "title",
+    "artist",
+    "album",
+    "albumId",
+    "coverArt",
+    "duration",
+    "albumArtist",
+    "discNumber",
+    "track",
+    "year",
+    "lyrics",
+)
+SOURCES = ("原曲", "极音乐界面", "search3", "getSong", "网关搜索", "网关详情", "音流")
+SCHEMA = """
+BEGIN;
+CREATE TABLE tracks(id INTEGER PRIMARY KEY,scope TEXT NOT NULL,sid TEXT NOT NULL,identity TEXT,review INTEGER DEFAULT 0,seen TEXT,updated INTEGER,summary TEXT, UNIQUE(scope,sid));
+CREATE TABLE observations(track INTEGER REFERENCES tracks,source TEXT,value TEXT,updated INTEGER,PRIMARY KEY(track,source));
+CREATE TABLE assets(track INTEGER PRIMARY KEY REFERENCES tracks,preview TEXT);
+CREATE TABLE artists(id TEXT PRIMARY KEY,name TEXT);
+CREATE TABLE albums(id TEXT PRIMARY KEY,name TEXT);
+CREATE TABLE credits(track INTEGER REFERENCES tracks,artist TEXT REFERENCES artists,album TEXT REFERENCES albums,role TEXT,PRIMARY KEY(track,role));
+CREATE TABLE tasks(id INTEGER PRIMARY KEY,scope TEXT,kind TEXT,status TEXT,started INTEGER,done INTEGER DEFAULT 0,bytes INTEGER DEFAULT 0,error TEXT DEFAULT '');
+CREATE TABLE failures(task INTEGER REFERENCES tasks,sid TEXT,reason TEXT);
+CREATE INDEX failure_task ON failures(task);
+PRAGMA user_version=1;
+COMMIT;
+"""
+
+
+MIGRATE_2 = """
+BEGIN;
+ALTER TABLE observations ADD COLUMN verified INTEGER NOT NULL DEFAULT 1;
+CREATE INDEX tasks_scope ON tasks(scope,id);
+PRAGMA user_version=2;
+COMMIT;
+"""
+
+
+def clean(song):
+    """筛除路径、凭据、直链和非标量属性。"""
+    data = {}
+    for key in (*FIELDS, "artistId"):
+        value = song.get(key)
+        if (
+            type(value) in (str, int, float)
+            and str(value).strip()
+            and "://" not in str(value)
+        ):
+            data[key] = str(value).strip()[: 32000 if key == "lyrics" else 512]
+    return data
+
+
+def compare(values):
+    """搜索与详情分支独立比较，跳过无证据或不适用的字段。"""
+    rows = []
+    for field in FIELDS:
+        cells = {}
+        for source in SOURCES:
+            if source not in values:
+                continue
+            v = values[source]
+            if source == "原曲" and (
+                field == "albumId" or field == "duration" and field not in v
+            ):
+                continue
+            if field == "lyrics" and source not in ("原曲", "极音乐界面", "音流"):
+                continue
+            if source in ("极音乐界面", "音流") and field not in v:
+                continue
+            cells[source] = v.get(field, "")
+        diffs = []
+        for branch in (("search3", "网关搜索"), ("getSong", "网关详情")):
+            prev = None
+            for source in ("原曲", "极音乐界面", *branch, "音流"):
+                if source not in cells:
+                    continue
+                value = cells[source]
+                if field == "coverArt" and value:
+                    value = "有"
+                if prev is not None and prev != value:
+                    if source not in diffs:
+                        diffs.append(source)
+                    break
+                prev = value
+        rows.append({"field": field, "cells": cells, "first": diffs})
+    return rows
+
+
+def _put(db, scope, sid, source, value, identity=None, seen=None):
+    now = int(time.time())
+    row = db.execute(
+        "SELECT * FROM tracks WHERE scope=? AND sid=?", (scope, sid)
+    ).fetchone()
+    if row and identity and row["identity"] and identity != row["identity"]:
+        db.execute("UPDATE tracks SET review=1 WHERE id=?", (row["id"],))
+        return False
+    db.execute(
+        """INSERT INTO tracks(scope,sid,identity,seen,updated,summary) VALUES(?,?,?,?,?,'{}')
+    ON CONFLICT(scope,sid) DO UPDATE SET identity=coalesce(identity,excluded.identity),seen=coalesce(excluded.seen,seen),updated=excluded.updated""",
+        (scope, sid, identity, seen, now),
+    )
+    tid = db.execute(
+        "SELECT id FROM tracks WHERE scope=? AND sid=?", (scope, sid)
+    ).fetchone()[0]
+    if source == "原曲":
+        db.execute("DELETE FROM assets WHERE track=?", (tid,))
+        if value.get("preview"):
+            db.execute("INSERT INTO assets VALUES(?,?)", (tid, value["preview"]))
+    data = clean(value) if source != "资源" else value
+    if source in ("音流", "极音乐界面"):
+        data.update({k: "" for k, v in value.items() if not v})
+    db.execute(
+        "INSERT OR REPLACE INTO observations VALUES(?,?,?,?,1)",
+        (tid, source, json.dumps(data, ensure_ascii=False), now),
+    )
+    if source not in ("getSong", "search3", "浏览", "原曲"):
+        return True
+    by_source = {
+        s: json.loads(v)
+        for s, v in db.execute(
+            "SELECT source,value FROM observations WHERE track=? AND verified=1", (tid,)
+        )
+    }
+    summary = {}
+    for s in ("原曲", "浏览", "search3", "getSong"):
+        summary.update(by_source.get(s, {}))
+    if summary.get("lyrics"):
+        summary["lyrics"] = "有"
+    db.execute(
+        "UPDATE tracks SET summary=? WHERE id=?",
+        (json.dumps(summary, ensure_ascii=False), tid),
+    )
+    db.execute("DELETE FROM credits WHERE track=?", (tid,))
+    album = None
+    if summary.get("album"):
+        album = digest(scope, "album", summary.get("albumId") or ("track", sid))
+        db.execute(
+            "INSERT OR IGNORE INTO albums VALUES(?,?)", (album, summary["album"])
+        )
+    for role in ("artist", "albumArtist"):
+        artist = None
+        if summary.get(role):
+            artist = digest(
+                scope,
+                "artist",
+                summary.get("artistId")
+                if role == "artist" and summary.get("artistId")
+                else ("name", summary[role]),
+            )
+            db.execute(
+                "INSERT OR IGNORE INTO artists VALUES(?,?)", (artist, summary[role])
+            )
+        if artist or album and role == "artist":
+            db.execute(
+                "INSERT INTO credits VALUES(?,?,?,?)", (tid, artist, album, role)
+            )
+    return True
+
+
+def _check(db):
+    if (
+        db.execute("PRAGMA user_version").fetchone()[0] not in (1, 2)
+        or db.execute("PRAGMA integrity_check").fetchone()[0] != "ok"
+        or db.execute("PRAGMA foreign_key_check").fetchone()
+    ):
+        raise Failure(409, "invalid_library")
+    for name in (
+        "tracks",
+        "observations",
+        "credits",
+        "albums",
+        "artists",
+        "assets",
+        "tasks",
+        "failures",
+    ):
+        db.execute(f"SELECT 1 FROM {name} LIMIT 1")
+
+
+class Catalog:
+    """独立文件与互斥锁，故障不影响主数据库。"""
+
+    def __init__(self, folder):
+        self.path = folder / "library.db"
+        self.lock = threading.Lock()
+        self.started = False
+
+    def run(self, fn, *args):
+        """每次操作一个短事务，备份恢复与写入互斥。"""
+        with self.lock:
+            if self.path.is_symlink():
+                raise Failure(409, "invalid_library")
+            with closing(sqlite3.connect(self.path, timeout=1)) as db, db:
+                db.row_factory = sqlite3.Row
+                db.execute("PRAGMA foreign_keys=ON")
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                if version == 0:
+                    db.executescript(SCHEMA)
+                    version = 1
+                if version == 1:
+                    db.executescript(MIGRATE_2)
+                elif version != 2:
+                    raise Failure(409, "invalid_library")
+                if not self.started:
+                    db.execute(
+                        "UPDATE tasks SET status='中断' WHERE status IN ('运行中','暂停')"
+                    )
+                    db.commit()
+                    self.started = True
+                return fn(db, *args)
+
+    def maintain(self, db, action, name):
+        """通过 SQLite 在线备份 API 保存一致副本，恢复前先备份。"""
+        if action == "check":
+            _check(db)
+            return {"ok": True}
+        folder = self.path.parent.absolute()
+        if action == "restore":
+            source = folder / name
+            if source.is_symlink() or source not in folder.glob("library-*.bak"):
+                raise Failure(404, "backup_missing")
+            with closing(
+                sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)
+            ) as old:
+                _check(old)
+                self.maintain(db, "backup", "")
+                old.backup(db)
+            self.started = False
+            return {"ok": True}
+        dest = folder / f"library-{time.time_ns()}.bak"
+        dest.touch(mode=0o600, exist_ok=False)
+        try:
+            with closing(sqlite3.connect(dest)) as out:
+                db.backup(out)
+                _check(out)
+        except Exception:
+            dest.unlink(missing_ok=True)
+            raise
+        return {"backup": dest.name}
+
+    def overview(self, db, scope, q, missing, review, page):
+        """分页只读取摘要，避免将封面和歌词载入列表。"""
+        scopes = [
+            r[0]
+            for r in db.execute(
+                "SELECT scope FROM tracks UNION SELECT scope FROM tasks ORDER BY scope"
+            )
+        ]
+        scope = scope or next(iter(scopes), "")
+        where = "scope=? AND instr(lower(sid||' '||coalesce(json_extract(summary,'$.title'),'')||' '||coalesce(json_extract(summary,'$.artist'),'')||' '||coalesce(json_extract(summary,'$.album'),'')),lower(?)) AND (?='' OR json_extract(summary,'$.' || ?) IS NULL) AND (?=0 OR review=1)"
+        args = (scope, q, missing, missing, review)
+        rows = [
+            dict(r)
+            for r in db.execute(
+                f"SELECT id,sid,summary,review,updated FROM tracks WHERE {where} ORDER BY id DESC LIMIT 40 OFFSET ?",
+                (*args, page * 40),
+            )
+        ]
+        for row in rows:
+            row["summary"] = json.loads(row["summary"])
+        stats = db.execute(
+            "SELECT count(distinct tracks.id),count(distinct artist),count(distinct album) FROM tracks LEFT JOIN credits ON track=tracks.id WHERE scope=?",
+            (scope,),
+        ).fetchone()
+        tasks = [
+            dict(r)
+            for r in db.execute(
+                "SELECT * FROM tasks WHERE scope=? ORDER BY id DESC LIMIT 10", (scope,)
+            )
+        ]
+        for task in tasks:
+            task["failures"] = [
+                dict(r)
+                for r in db.execute(
+                    "SELECT sid,reason FROM failures WHERE task=? LIMIT 100",
+                    (task["id"],),
+                )
+            ]
+        return {
+            "rows": rows,
+            "scope": scope,
+            "scopes": scopes,
+            "stats": list(stats),
+            "total": db.execute(
+                f"SELECT count(*) FROM tracks WHERE {where}", args
+            ).fetchone()[0],
+            "tasks": tasks,
+            "bytes": self.path.stat().st_size,
+            "version": 2,
+            "backups": sorted(
+                [
+                    p.name
+                    for p in self.path.parent.glob("library-*.bak")
+                    if not p.is_symlink()
+                ],
+                reverse=True,
+            ),
+        }
+
+
+def detail(db, scope, tid):
+    """仅返回当前资料分区中的曲目及调查证据。"""
+    if not db.execute(
+        "SELECT 1 FROM tracks WHERE id=? AND scope=?", (tid, scope)
+    ).fetchone():
+        raise Failure(404, "song_missing")
+    rows = db.execute("SELECT * FROM observations WHERE track=?", (tid,)).fetchall()
+    values = {r["source"]: json.loads(r["value"]) for r in rows if r["verified"]}
+    asset = db.execute("SELECT preview FROM assets WHERE track=?", (tid,)).fetchone()
+    return {
+        "values": values,
+        "updated": {r["source"]: r["updated"] for r in rows},
+        "comparison": compare(values),
+        "preview": asset[0] if asset and "原曲" in values else None,
+    }
+
+
+def report(db, scope):
+    """按来源汇总已验证的空字段与首次差异。"""
+    counts = {}
+    for (tid,) in db.execute(
+        "SELECT id FROM tracks WHERE scope=? AND review=0", (scope,)
+    ):
+        values = {
+            s: json.loads(v)
+            for s, v in db.execute(
+                "SELECT source,value FROM observations WHERE track=? AND verified=1",
+                (tid,),
+            )
+        }
+        for row in compare(values):
+            for s, v in row["cells"].items():
+                n = counts.setdefault(s, {}).setdefault(row["field"], [0, 0, 0])
+                n[0] += 1
+                n[1] += int(not v)
+                n[2] += int(s in row["first"])
+    return counts

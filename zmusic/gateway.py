@@ -141,7 +141,7 @@ async def _metadata(client, cfg, route, params, trace=None):
 
 
 @timed("lookup")
-async def lookup(client, cfg, params, details=None):
+async def lookup(client, cfg, params, details=None, library=None):
     """以请求者身份读取歌曲，拒绝业务错误、错曲和不完整记录。"""
     if not params.get("id"):
         raise Failure(400, "missing_id")
@@ -162,6 +162,8 @@ async def lookup(client, cfg, params, details=None):
     if type(size) is not int or size <= 0:
         raise Failure(409, "unknown_size")
     remote = cfg.remote(song.get("path"))
+    if library:
+        library.offer(cfg, params["u"], "浏览", song)
     if details is not None:
         details["song"] = digest(str(song["id"]))[:12]
         if cfg.log_titles or details.get("diagnostic"):
@@ -196,6 +198,13 @@ async def _dispatch(
             response = await _metadata(
                 client, cfg, route, params.multi_items(), details["trace"]
             )
+            library = getattr(runtime, "library", None)
+            if (
+                library
+                and name in ("getSong", "search3", "getAlbum")
+                and len(params.getlist("u")) == 1
+            ):
+                library.offer(cfg, params.get("u"), name, response.body)
             if (
                 name == "getCoverArt"
                 and runtime
@@ -219,7 +228,9 @@ async def _dispatch(
         ua = request.headers.get("user-agent", "")
         if not ua or not ua.isascii() or not ua.isprintable() or len(ua) > 1024:
             raise Failure(400, "invalid_user_agent")
-        path, size = await lookup(client, cfg, params, details)
+        path, size = await lookup(
+            client, cfg, params, details, getattr(runtime, "library", None)
+        )
     if not cfg.playback.cdn_hosts and not runtime:
         raise Failure(503, "cdn_not_configured")
     # 每个请求都已通过 getSong。盐和令牌可能逐次变化，不参与合并。

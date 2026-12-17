@@ -94,7 +94,7 @@ class Runtime:
             revision=self.generation,
             started=self.start,
             ports=[self.running.proxy_port, self.running.admin_port],
-            version="0.2.3",
+            version="0.3.0",
             permissions=_preflight(self.path),
             token_present=Path(self.cfg.tgtodrive.token_file).is_file(),
         )

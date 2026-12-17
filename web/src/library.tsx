@@ -1,0 +1,674 @@
+import { useState, useEffect, useRef } from "react";
+import { api, size, when, messages } from "./api";
+import { Panel, Button, Field, notify } from "./ui";
+import { RefreshCw, DatabaseBackup, ScanSearch } from "lucide-react";
+
+const fields: Record<string, string> = {
+  title: "曲名",
+  artist: "歌手",
+  album: "专辑",
+  albumId: "专辑 ID",
+  coverArt: "封面",
+  duration: "时长（秒）",
+  albumArtist: "专辑艺术家",
+  discNumber: "碟号",
+  track: "轨号",
+  year: "年份",
+  lyrics: "歌词",
+};
+const kinds: Record<string, string> = {
+  full: "全量扫描",
+  incremental: "增量扫描",
+  tags: "读取标签",
+  probe: "对照调查",
+};
+const sources = [
+  "原曲",
+  "极音乐界面",
+  "search3",
+  "getSong",
+  "网关搜索",
+  "网关详情",
+  "音流",
+];
+type Track = {
+  id: number;
+  sid: string;
+  summary: Record<string, string>;
+  review: number;
+  updated: number;
+};
+type Task = {
+  id: number;
+  kind: string;
+  status: string;
+  started: number;
+  done: number;
+  bytes: number;
+  error: string;
+  failures: { sid: string; reason: string }[];
+};
+type Overview = {
+  scopes: string[];
+  scope: string;
+  stats: number[];
+  total: number;
+  rows: Track[];
+  tasks: Task[];
+  active: boolean;
+  bytes: number;
+  version: number;
+  backups: string[];
+  dropped: number;
+};
+type Evidence = {
+  comparison: {
+    field: string;
+    cells: Record<string, string>;
+    first: string[];
+  }[];
+  values: Record<string, Record<string, string>>;
+  updated: Record<string, number>;
+  preview?: string;
+};
+type Report = Record<string, Record<string, number[]>>;
+const call = <T,>(action: string, params = {}) =>
+  api<T>("library", { action, ...params });
+const explain = (v: string) => messages[v] || v;
+
+/** 人工核验仅记录现场看到的字段，留空表示尚未核验。 */
+function EvidenceView({
+  initial,
+  scope,
+  track,
+  close,
+}: {
+  initial: Evidence;
+  scope: string;
+  track: Track;
+  close: () => void;
+}) {
+  const [d, set] = useState(initial),
+    [name, N] = useState("音流"),
+    [key, K] = useState("title"),
+    [value, V] = useState("");
+  async function record(v: string) {
+    set(
+      await call<Evidence>("observe", {
+        scope,
+        tid: track.id,
+        name,
+        values: { ...d.values[name], [key]: v },
+      }),
+    );
+    V("");
+    notify("已记录现场结果");
+  }
+  return (
+    <Panel
+      title={track.summary.title || track.sid}
+      action={
+        <Button variant="outline" onClick={close}>
+          关闭对照
+        </Button>
+      }
+    >
+      <p className="muted">
+        —
+        表示未验证或不适用。首次差异分别沿搜索和详情两条路径比较。网关结果来自进程内请求或已采集的实际响应。
+      </p>
+      <div className="lib-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>字段</th>
+              {sources.map((s) => (
+                <th key={s}>{s}</th>
+              ))}
+              <th>首次差异</th>
+            </tr>
+          </thead>
+          <tbody>
+            {d.comparison.map((r) => (
+              <tr key={r.field}>
+                <th>{fields[r.field]}</th>
+                {sources.map((s) => (
+                  <td key={s} title={d.updated[s] ? when(d.updated[s]) : ""}>
+                    {r.cells[s] === undefined
+                      ? "—"
+                      : !r.cells[s]
+                        ? "缺失"
+                        : r.field === "lyrics"
+                          ? "有"
+                          : r.cells[s]}
+                  </td>
+                ))}
+                <td>{r.first.join("、") || "—"}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div className="lib-bar">
+        {Object.entries(d.values["资源"] || {}).map(([k, v]) => (
+          <small key={k}>
+            {k} · {v}
+          </small>
+        ))}
+      </div>
+      {d.preview && <img width="160" src={d.preview} alt="内嵌封面" />}
+      {d.values["原曲"]?.lyrics && (
+        <details>
+          <summary>查看内嵌歌词</summary>
+          <pre>{d.values["原曲"].lyrics}</pre>
+        </details>
+      )}
+      <h3>现场核验</h3>
+      <div className="lib-bar">
+        <select
+          aria-label="核验来源"
+          value={name}
+          onChange={(e) => {
+            N(e.target.value);
+            V("");
+          }}
+        >
+          <option>音流</option>
+          <option>极音乐界面</option>
+        </select>
+        <select
+          aria-label="核验字段"
+          value={key}
+          onChange={(e) => {
+            K(e.target.value);
+            V("");
+          }}
+        >
+          {Object.entries(fields).map(([k, v]) => (
+            <option key={k} value={k}>
+              {v}
+            </option>
+          ))}
+        </select>
+        <input
+          aria-label="现场值"
+          placeholder="实际显示的内容"
+          maxLength={512}
+          value={value}
+          onChange={(e) => V(e.target.value)}
+        />
+        <Button disabled={!value.trim()} job={() => record(value)}>
+          记录
+        </Button>
+        <Button variant="outline" job={() => record("")}>
+          标记缺失
+        </Button>
+      </div>
+    </Panel>
+  );
+}
+
+/** 管理内网资料库，极音乐密码仅用于启动单次扫描。 */
+export function Library({ passive }: { passive: boolean }) {
+  const [data, D] = useState<Overview>(),
+    [error, E] = useState(""),
+    [scope, S] = useState(""),
+    [q, Q] = useState(""),
+    [missing, M] = useState(""),
+    [review, R] = useState(false),
+    [page, P] = useState(0);
+  const [user, U] = useState(""),
+    [password, W] = useState(""),
+    [ids, I] = useState<string[]>([]),
+    [detail, T] = useState<{ track: Track; d: Evidence }>(),
+    [report, H] = useState<Report>(),
+    [tab, B] = useState("曲目");
+  const [sample, setSample] = useState("");
+  const seq = useRef(0);
+  async function refresh(partition = scope) {
+    const id = ++seq.current;
+    try {
+      const result = await call<Overview>("list", {
+        scope: partition,
+        q,
+        missing,
+        review,
+        page,
+      });
+      if (id === seq.current) {
+        D(result);
+        E("");
+        if (!partition && result.scope) S(result.scope);
+      }
+    } catch (e) {
+      if (id === seq.current) E(String(e));
+    }
+  }
+  useEffect(() => {
+    const t = setTimeout(() => void refresh(), 200);
+    const poll = data?.active
+      ? setInterval(() => void refresh(), 2500)
+      : undefined;
+    return () => {
+      seq.current++;
+      clearTimeout(t);
+      clearInterval(poll);
+    };
+  }, [scope, q, missing, review, page, data?.active]);
+  function reset() {
+    T(undefined);
+    H(undefined);
+    I([]);
+    P(0);
+  }
+  async function run(action: string, tid = 0, single = false) {
+    const r = await call<{ scope: string }>(action, {
+      user,
+      password,
+      ids: single
+        ? [sample.trim()]
+        : ["probe", "tags"].includes(action)
+          ? ids
+          : [],
+      scope: single ? "" : scope,
+      tid,
+    });
+    W("");
+    setSample("");
+    reset();
+    S(r.scope);
+    B("扫描任务");
+    await refresh(r.scope);
+  }
+  async function control(action: string, name = "") {
+    if (
+      action === "restore" &&
+      !confirm(
+        "恢复将替换所有分区，系统会先备份当前资料库。继续恢复 " + name + "？",
+      )
+    )
+      return;
+    await call(action, { name });
+    notify("操作成功");
+    if (action === "restore") {
+      reset();
+      S("");
+      await refresh("");
+    } else await refresh();
+  }
+  const creds = (
+    <div className="fields">
+      <Field label="极音乐账号" value={user} set={U} />
+      <Field
+        label="极音乐密码（仅本次任务）"
+        type="password"
+        value={password}
+        set={W}
+      />
+    </div>
+  );
+  if (!data)
+    return (
+      <Panel title="音乐资料库">
+        {error || "正在载入…"}
+        <Button variant="outline" job={() => refresh()}>
+          重新加载
+        </Button>
+      </Panel>
+    );
+  const disabled = data.active || !user || !password;
+  return (
+    <div className="library">
+      <div className="lib-bar">
+        {["曲目", "扫描任务", "调查报告", "资料库维护"].map((t) => (
+          <Button
+            key={t}
+            variant={tab === t ? "primary" : "outline"}
+            onClick={() => B(t)}
+          >
+            {t}
+          </Button>
+        ))}
+        {data.scopes.length > 0 && (
+          <select
+            aria-label="账号分区"
+            value={scope}
+            onChange={(e) => {
+              reset();
+              S(e.target.value);
+              D(undefined);
+            }}
+          >
+            {data.scopes.map((s) => (
+              <option key={s} value={s}>
+                分区 {s.slice(0, 10)}
+              </option>
+            ))}
+          </select>
+        )}
+        <Button aria-label="刷新资料库" variant="ghost" job={() => refresh()}>
+          <RefreshCw />
+        </Button>
+      </div>
+      {error && <p role="alert">{error}</p>}
+      <section className="metrics">
+        {["曲目", "歌手", "专辑", "资料库占用"].map((s, i) => (
+          <div key={s}>
+            {s}
+            <strong>{i === 3 ? size(data.bytes) : data.stats[i]}</strong>
+          </div>
+        ))}
+      </section>
+      {tab === "曲目" && (
+        <>
+          {detail && (
+            <EvidenceView
+              key={detail.track.id}
+              initial={detail.d}
+              scope={scope}
+              track={detail.track}
+              close={() => T(undefined)}
+            />
+          )}
+          <Panel
+            title={"曲目列表 · " + data.total}
+            action={
+              <Button onClick={() => B("扫描任务")}>
+                <ScanSearch />
+                扫描曲库
+              </Button>
+            }
+          >
+            <div className="lib-bar">
+              <input
+                placeholder="搜索曲名、歌手、专辑"
+                value={q}
+                maxLength={128}
+                onChange={(e) => {
+                  Q(e.target.value);
+                  P(0);
+                }}
+              />
+              <select
+                aria-label="缺失字段"
+                value={missing}
+                onChange={(e) => {
+                  M(e.target.value);
+                  P(0);
+                }}
+              >
+                <option value="">全部字段</option>
+                {Object.entries(fields).map(([k, v]) => (
+                  <option key={k} value={k}>
+                    缺少{v}
+                  </option>
+                ))}
+              </select>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={review}
+                  onChange={(e) => {
+                    R(e.target.checked);
+                    P(0);
+                  }}
+                />{" "}
+                仅待确认
+              </label>
+              <Button
+                variant="outline"
+                disabled={!ids.length}
+                onClick={() => B("扫描任务")}
+              >
+                调查所选 · {ids.length}
+              </Button>
+            </div>
+            {data.rows.length ? (
+              <div className="lib-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>选择</th>
+                      <th>曲名</th>
+                      <th>歌手</th>
+                      <th>专辑</th>
+                      <th>状态</th>
+                      <th>更新于</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {data.rows.map((t) => (
+                      <tr key={t.id}>
+                        <td>
+                          <input
+                            aria-label={"选择 " + t.sid}
+                            type="checkbox"
+                            checked={ids.includes(t.sid)}
+                            disabled={ids.length >= 100 && !ids.includes(t.sid)}
+                            onChange={(e) =>
+                              I(
+                                e.target.checked
+                                  ? [...ids, t.sid]
+                                  : ids.filter((s) => s !== t.sid),
+                              )
+                            }
+                          />
+                        </td>
+                        <td>
+                          <Button
+                            variant="ghost"
+                            job={async () => {
+                              const d = await call<Evidence>("detail", {
+                                scope,
+                                tid: t.id,
+                              });
+                              T({ track: t, d });
+                              document
+                                .querySelector(".library")
+                                ?.scrollIntoView();
+                            }}
+                          >
+                            {t.summary.title || t.sid}
+                          </Button>
+                          <small>{t.sid}</small>
+                        </td>
+                        <td>{t.summary.artist || "—"}</td>
+                        <td>{t.summary.album || "—"}</td>
+                        <td>{t.review ? "待确认" : "已收录"}</td>
+                        <td>{when(t.updated)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <p className="muted">
+                {data.stats[0]
+                  ? "没有符合条件的曲目"
+                  : "暂无曲目。前往扫描任务，使用极音乐账号启动首次全量扫描。"}
+              </p>
+            )}
+            <div className="lib-bar">
+              <Button
+                variant="outline"
+                disabled={!page}
+                onClick={() => P(page - 1)}
+              >
+                上一页
+              </Button>
+              第 {page + 1} 页
+              <Button
+                variant="outline"
+                disabled={(page + 1) * 40 >= data.total}
+                onClick={() => P(page + 1)}
+              >
+                下一页
+              </Button>
+            </div>
+          </Panel>
+        </>
+      )}
+      {tab === "扫描任务" && (
+        <>
+          <Panel title="启动扫描">
+            <p className="muted">
+              扫描仅查询极音乐。选中曲目后，可读取 115
+              原曲标签或同时调查接口。每首最多读取 8 MiB，最多选择 100 首。
+            </p>
+            {creds}
+            <div className="lib-bar">
+              <input
+                aria-label="单曲 ID"
+                placeholder="极音乐歌曲 ID"
+                maxLength={256}
+                value={sample}
+                onChange={(e) => setSample(e.target.value)}
+              />
+              <Button
+                disabled={disabled || !sample.trim()}
+                variant="outline"
+                job={() => run("probe", 0, true)}
+              >
+                按 ID 调查单曲
+              </Button>
+              <small>使用本次填写的账号，先验证接口与 115 局部读取。</small>
+            </div>
+            <div className="lib-bar">
+              {Object.entries(kinds).map(([k, v], i) => (
+                <Button
+                  key={k}
+                  variant={i === 0 ? "primary" : "outline"}
+                  disabled={disabled || (i >= 2 && !ids.length)}
+                  job={() => run(k)}
+                >
+                  {v}
+                  {i >= 2 ? " · " + ids.length : ""}
+                </Button>
+              ))}
+              {!!ids.length && (
+                <Button variant="ghost" onClick={() => I([])}>
+                  清空选择
+                </Button>
+              )}
+            </div>
+            <small>
+              被动采集{passive ? "已开启" : "已关闭，跟随运行日志歌名开关"} ·
+              本次运行丢弃 {data.dropped} 条
+            </small>
+          </Panel>
+          <Panel title="最近任务">
+            {data.active && (
+              <div className="lib-bar">
+                {["pause", "resume", "cancel"].map((a, i) => (
+                  <Button key={a} variant="outline" job={() => control(a)}>
+                    {["暂停", "继续", "取消"][i]}
+                  </Button>
+                ))}
+              </div>
+            )}
+            {!data.tasks.length && <p>暂无任务</p>}
+            {data.tasks.map((t) => (
+              <div key={t.id} className="lib-task">
+                <strong>
+                  {kinds[t.kind]} · {t.status}
+                </strong>
+                　{when(t.started)}　已处理 {t.done} 首 · 标签流量{" "}
+                {size(t.bytes)}　{explain(t.error)}
+                {!!t.failures.length && (
+                  <details>
+                    <summary>查看失败记录（最多 100 条）</summary>
+                    {t.failures.map((f) => (
+                      <p key={f.sid}>
+                        {f.sid} · {explain(f.reason)}
+                      </p>
+                    ))}
+                    <Button disabled={disabled} job={() => run("retry", t.id)}>
+                      重试失败曲目
+                    </Button>
+                  </details>
+                )}
+              </div>
+            ))}
+          </Panel>
+        </>
+      )}
+      {tab === "调查报告" && (
+        <Panel
+          title="字段缺失与首次差异"
+          action={
+            <Button
+              job={async () => H(await call<Report>("report", { scope }))}
+            >
+              生成报告
+            </Button>
+          }
+        >
+          <p>
+            每格依次为缺失数 / 已验证数 /
+            首次差异数。未验证的字段和待确认的曲目不计入统计。
+          </p>
+          {report &&
+            (Object.keys(report).length ? (
+              <div className="lib-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>字段</th>
+                      {Object.keys(report).map((s) => (
+                        <th key={s}>{s}</th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {Object.entries(fields).map(([k, v]) => (
+                      <tr key={k}>
+                        <td>{v}</td>
+                        {Object.entries(report).map(([s, r]) => (
+                          <td key={s}>{r[k]?.join(" / ") || "—"}</td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <p>暂无可核验数据</p>
+            ))}
+        </Panel>
+      )}
+      {tab === "资料库维护" && (
+        <Panel title="备份与恢复">
+          <p>
+            数据库版本 {data.version} · /data/library.db ·
+            备份包含所有账号分区、封面与歌词，请妥善保管。
+          </p>
+          <div className="lib-bar">
+            <Button disabled={data.active} job={() => control("backup")}>
+              <DatabaseBackup />
+              立即备份
+            </Button>
+            <Button
+              variant="outline"
+              disabled={data.active}
+              job={() => control("check")}
+            >
+              检查完整性
+            </Button>
+          </div>
+          {data.backups.map((n) => (
+            <div className="lib-bar" key={n}>
+              <code>{n}</code>
+              <Button
+                variant="outline"
+                disabled={data.active}
+                job={() => control("restore", n)}
+              >
+                恢复此备份
+              </Button>
+            </div>
+          ))}
+        </Panel>
+      )}
+    </div>
+  );
+}

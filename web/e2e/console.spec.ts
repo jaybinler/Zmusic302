@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { createServer } from "node:net";
+import { createServer as createHttpServer } from "node:http";
 import { once } from "node:events";
 
 async function port() {
@@ -24,9 +25,30 @@ test("初始化、双端口隔离、配置、移动端与会话", async ({
   const config = join(dir, "config.yaml");
   const player = await port(),
     admin = await port();
+  const musicPort = await port();
+  const upstream = createHttpServer((req, res) => {
+    const song = {
+      id: "fixture",
+      title: "测试单曲",
+      artist: "测试歌手",
+      size: 456789,
+      path: "/unmapped/song.mp3",
+    };
+    const requestUrl = new URL(req.url || "/", "http://localhost");
+    const result = requestUrl.pathname.includes("search3")
+      ? { searchResult3: { song: [song] } }
+      : { song };
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({ "subsonic-response": { status: "ok", ...result } }),
+    );
+  });
+  upstream.listen(musicPort, "127.0.0.1");
+  await once(upstream, "listening");
   writeFileSync(
     config,
     readFileSync("../config.example.yaml", "utf8")
+      .replace("nas.example.invalid:8025", "127.0.0.1:" + musicPort)
       .replace("18025", String(player))
       .replace("18026", String(admin)),
   );
@@ -64,6 +86,31 @@ test("初始化、双端口隔离、配置、移动端与会话", async ({
     await page.getByLabel("管理密码").fill(password);
     await page.getByText("创建并进入").click();
     await expect(page.getByRole("heading", { name: "运行概览" })).toBeVisible();
+    await page.getByRole("link", { name: "音乐资料库" }).click();
+    await expect(page.getByText(/暂无曲目。/)).toBeVisible();
+    await page.getByRole("button", { name: "扫描曲库" }).click();
+    await expect(page.getByRole("button", { name: "全量扫描" })).toBeDisabled();
+    await page.getByLabel("极音乐账号").fill("test");
+    await page.getByLabel("极音乐密码（仅本次任务）").fill("fake");
+    await page.getByLabel("单曲 ID").fill("fixture");
+    await page.getByRole("button", { name: "按 ID 调查单曲" }).click();
+    await expect(page.getByText(/对照调查 · 部分失败/)).toBeVisible({
+      timeout: 10000,
+    });
+    await page.getByRole("button", { name: "曲目", exact: true }).click();
+    await page.getByRole("button", { name: "测试单曲" }).click();
+    await expect(page.getByText("现场核验")).toBeVisible();
+    await page.getByRole("button", { name: "标记缺失" }).click();
+    await expect(page.getByText("已记录现场结果")).toBeVisible();
+    await page.getByRole("button", { name: "调查报告" }).click();
+    await page.getByRole("button", { name: "生成报告" }).click();
+    await expect(
+      page.getByText("1 / 1 / 1", { exact: true }).first(),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "资料库维护" }).click();
+    await page.getByRole("button", { name: "立即备份" }).click();
+    await expect(page.getByText(/library-.*bak/)).toBeVisible();
+    await page.getByRole("link", { name: "运行概览" }).click();
     await page.screenshot({
       path: info.outputPath("dashboard.png"),
       fullPage: true,
@@ -229,6 +276,7 @@ test("初始化、双端口隔离、配置、移动端与会话", async ({
     await expect(page.getByLabel("退出登录")).toBeVisible();
     expect(errors).toEqual([]);
   } finally {
+    upstream.close();
     await page.close();
     if (server.exitCode === null) {
       const stopped = once(server, "exit");
