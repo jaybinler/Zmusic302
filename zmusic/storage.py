@@ -40,6 +40,11 @@ class Store:
             PRAGMA user_version=1;
             COMMIT;
         """)
+        # 只新增可空列，旧版本的显式列写入也可继续使用。
+        if "trace" not in {
+            r["name"] for r in self.db.execute("PRAGMA table_info(events)")
+        }:
+            self.db.execute("ALTER TABLE events ADD COLUMN trace TEXT")
         self.next_cleanup = 0
         self.revision = 0
         self.checks = {}
@@ -108,12 +113,16 @@ class Store:
     def record(self, cfg, rid, route, media, details, status, code, ms):
         """审计故障不能改变已生成的播放响应。"""
         try:
+            finished = time.time_ns() // 1_000_000
+            trace = details.get("trace")
+            if trace:
+                trace["end"] = finished
             self.cleanup(cfg.log_days)
             self.db.execute(
-                """INSERT INTO events(ts,rid,route,media,song,title,status,code,ms,hit)
-                              VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                """INSERT INTO events(ts,rid,route,media,song,title,status,code,ms,hit,trace)
+                              VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
                 (
-                    int(time.time()),
+                    finished // 1000,
                     rid,
                     route,
                     media,
@@ -123,6 +132,7 @@ class Store:
                     code,
                     ms,
                     details.get("hit"),
+                    json.dumps(trace, separators=(",", ":")) if trace else None,
                 ),
             )
             self.revision += 1
@@ -132,6 +142,9 @@ class Store:
     def logs(self, kind="", query="", status=0, since=0, offset=0):
         """参数化筛选脱敏记录。"""
         conditions = {
+            "switch": "(media=1 OR route IN ('scrobble','getSong','getPlayQueue','savePlayQueue') OR status>=400)",
+            "unknown": "code='unknown_route'",
+            "reports": "route='scrobble'",
             "media": "media=1",
             "error": "status>=400",
             "redirect": "status=302",
@@ -146,7 +159,14 @@ class Store:
             ORDER BY seq DESC LIMIT 50 OFFSET ?""",
             (since, status, status, *([query] * 5), offset),
         )
-        return list(map(dict, rows))
+        result = list(map(dict, rows))
+        for item in result:
+            if item["trace"]:
+                try:
+                    item["trace"] = json.loads(item["trace"])
+                except (TypeError, ValueError):
+                    item["trace"] = None
+        return result
 
     def stats(self):
         """汇总最近 24 小时媒体请求，按整点分桶。"""
@@ -159,6 +179,30 @@ class Store:
         )
         return dict(
             hourly=list(map(dict, hourly)),
+            comparison=list(
+                map(
+                    dict,
+                    self.db.execute(
+                        """
+                SELECT hit,count(*) AS samples,round(avg(ms)) AS average
+                FROM events WHERE ts>=? AND media=1 AND status=302 AND hit IS NOT NULL
+                GROUP BY hit""",
+                        (now - 86400,),
+                    ),
+                )
+            ),
+            unknown=list(
+                map(
+                    dict,
+                    self.db.execute(
+                        """
+                SELECT route,count(*) AS requests,max(ts) AS last
+                FROM events WHERE ts>=? AND code='unknown_route'
+                GROUP BY route ORDER BY requests DESC,last DESC LIMIT 10""",
+                        (now - 86400,),
+                    ),
+                )
+            ),
             now=now,
             checks=self.checks,
             count=self.db.execute("SELECT count(*) FROM files").fetchone()[0],

@@ -68,6 +68,23 @@ test("初始化、双端口隔离、配置、移动端与会话", async ({
       path: info.outputPath("dashboard.png"),
       fullPage: true,
     });
+    const probe = await request.get(
+      "http://127.0.0.1:" +
+        player +
+        "/rest/unsupportedCall.view?t=private_test",
+      { headers: { "User-Agent": "Android test", Range: "bytes=0-" } },
+    );
+    expect(probe.status()).toBe(404);
+    await page.getByText("运行日志", { exact: true }).click();
+    await page.getByRole("combobox").selectOption("switch");
+    await expect(page.locator("tbody")).toContainText("unsupportedCall.view");
+    await page.locator("summary").filter({ hasText: "android" }).click();
+    await expect(page.getByText(/^到达 /)).toBeVisible();
+    await expect(page.locator("body")).not.toContainText("private_test");
+    await page.screenshot({
+      path: info.outputPath("trace.png"),
+      fullPage: true,
+    });
     await page.getByText("目录映射", { exact: true }).click();
     await page
       .getByLabel("极音乐返回的完整文件路径")

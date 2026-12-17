@@ -202,12 +202,90 @@ def test_gateway_discovery_and_privacy(rt, monkeypatch):
     rt.cfg.playback.cdn_hosts.append("cdn.example.org")
     assert client.get("/rest/stream", params=params).status_code == 302
     assert rt.store.stats()["hourly"][0]["ok"] == 1
+    assert set(rt.store.logs()[0]["trace"]["stages"]) == {"queue", "lookup", "cdn"}
     assert len(rt.store.logs(kind="cdn")) == 1
     audit = json.dumps(rt.store.logs())
     assert all(
         value not in audit for value in ("hidden", "private_title", "private_auth")
     )
     assert rt.store.logs(query="' OR 1=1 --") == []
+
+
+def test_switch_trace(rt):
+    def upstream(req):
+        if req.url.path == "/rest/scrobble":
+            return httpx.Response(200, json={"subsonic-response": {"status": "ok"}})
+        return httpx.Response(
+            200, json={"subsonic-response": {"status": "failed", "error": {"code": 70}}}
+        )
+
+    client = LocalClient(
+        gateway.create_app(rt.cfg, httpx.MockTransport(upstream), runtime=rt)
+    )
+    params = dict(
+        id="private_song",
+        t="private_auth",
+        u="private_name",
+        v="v",
+        s="salt",
+        c="client",
+    )
+    client.headers = {"User-Agent": "Android 17 private_device", "Range": "bytes=0-"}
+    assert client.get("/rest/unsupportedCall.view", params=params).status_code == 404
+    assert client.get("/rest/stream", params=params).status_code == 404
+    assert (
+        client.get(
+            "/rest/scrobble", params=dict(params, submission="false")
+        ).status_code
+        == 200
+    )
+    assert client.post("/rest/stream", data=params).status_code == 405
+    method, report, missing, unknown = rt.store.logs(kind="switch")
+    assert method["trace"]["method"] == "POST"
+    assert report["trace"]["report"] == "playing"
+    assert missing["song"] == report["song"] and missing["song"]
+    assert missing["code"] == "song_missing" and missing["trace"]["ranged"]
+    assert (
+        unknown["route"] == "unsupportedCall.view"
+        and unknown["trace"]["client"] == "android"
+    )
+    assert unknown["trace"]["end"] >= unknown["trace"]["start"] > 0
+    assert len(rt.store.logs(kind="reports")) == 1
+    assert len(rt.store.logs(kind="unknown")) == 1
+    assert rt.store.stats()["unknown"][0]["requests"] == 1
+    assert "private_" not in json.dumps(rt.store.logs())
+
+
+def test_legacy_event_migration(tmp_path):
+    import sqlite3
+    from zmusic.storage import Store
+
+    db = sqlite3.connect(tmp_path / "zmusic.db")
+    db.executescript("""CREATE TABLE events(seq INTEGER PRIMARY KEY,ts INTEGER,rid TEXT,route TEXT,media INTEGER,
+        song TEXT,title TEXT,status INTEGER,code TEXT,ms INTEGER,hit INTEGER);
+        INSERT INTO events VALUES(1,1,'old','unknown',0,NULL,NULL,404,'unknown_route',0,NULL);
+        PRAGMA user_version=1;""")
+    db.close()
+    for _ in range(2):
+        store = Store(tmp_path)
+        assert store.logs()[0]["trace"] is None
+        assert store.logs()[0]["rid"] == "old"
+        store.db.close()
+
+
+def test_comparison(rt):
+    for hit, status, ms in [
+        (1, 302, 100),
+        (1, 302, 200),
+        (0, 302, 600),
+        (1, 502, 500),
+        (None, 302, 500),
+    ]:
+        rt.store.record(rt.cfg, "id", "stream", True, {"hit": hit}, status, "ok", ms)
+    assert rt.store.stats()["comparison"] == [
+        dict(hit=0, samples=1, average=600),
+        dict(hit=1, samples=2, average=150),
+    ]
 
 
 def test_cache_concurrency(rt, monkeypatch):

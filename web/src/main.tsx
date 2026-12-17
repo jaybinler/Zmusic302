@@ -66,7 +66,7 @@ function Access({ setup, done }: { setup: boolean; done: () => void }) {
             </i>
           </div>
           <footer>
-            极音乐助手 <span>v0.2.0</span>
+            极音乐助手 <span>v0.2.1</span>
           </footer>
         </aside>
         <form
@@ -240,7 +240,7 @@ function Console({ logout }: { logout: () => void }) {
           {current[0] === "home" ? (
             <Dashboard {...{ stats, tick, refresh }} />
           ) : current[0] === "logs" ? (
-            <Logs tick={tick} />
+            <Logs tick={tick} stats={stats} />
           ) : current[0] === "diagnose" ? (
             <Diagnostic refresh={refresh} />
           ) : (

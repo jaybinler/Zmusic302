@@ -5,6 +5,8 @@ import logging
 import os
 import signal
 import socket
+import sqlite3
+import errno
 from contextlib import nullcontext
 from pathlib import Path
 import sys
@@ -36,11 +38,15 @@ async def _run(cfg, path):
     runtime = None
     apps = []
     admin_socket = None
+    step = "data"
     try:
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        step = "database"
         candidate = Runtime(path, folder)
+        step = "bootstrap"
         admin = admin_app(candidate)
         runtime = candidate
+        step = "bind"
         admin_socket = socket.socket()
         admin_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         admin_socket.bind(("0.0.0.0", cfg.server.admin_port))
@@ -48,11 +54,24 @@ async def _run(cfg, path):
         admin_socket.setblocking(False)
         apps.append((admin, cfg.server.admin_port, [admin_socket]))
         logging.getLogger("zmusic").info("management port=%d", cfg.server.admin_port)
-    except Exception:
+    except Exception as exc:
         if admin_socket:
             admin_socket.close()
+        reason = type(exc).__name__
+        if isinstance(exc, OSError):
+            reason = errno.errorcode.get(exc.errno, reason)
+        elif isinstance(exc, sqlite3.Error):
+            reason = getattr(exc, "sqlite_errorname", reason)
+        elif str(exc) == "database_too_new":
+            reason = "database_too_new"
         logging.error(
-            "management_disabled: check admin port, /data permissions and database version"
+            "management_disabled stage=%s reason=%s port=%d uid=%s data_writable=%s config_writable=%s",
+            step,
+            reason,
+            cfg.server.admin_port,
+            getattr(os, "geteuid", lambda: "n/a")(),
+            os.access(folder, os.W_OK | os.X_OK),
+            os.access(path.parent, os.W_OK | os.X_OK),
         )
     apps.append((create_app(cfg, runtime=runtime), cfg.server.proxy_port, None))
     servers = [

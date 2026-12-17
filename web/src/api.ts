@@ -29,6 +29,15 @@ export type Snapshot = {
   token_present: boolean;
 };
 export type Entry = {
+  trace: null | {
+    start: number;
+    end: number;
+    client: string;
+    method: string;
+    ranged: boolean;
+    report?: "submit" | "playing" | "unspecified";
+    stages: Record<string, number>;
+  };
   seq: number;
   ts: number;
   rid: string;
@@ -42,6 +51,8 @@ export type Entry = {
   hit: number | null;
 };
 export type Stats = {
+  comparison: { hit: number; samples: number; average: number }[];
+  unknown: { route: string; requests: number; last: number }[];
   hourly: {
     hour: number;
     total: number;
@@ -58,6 +69,9 @@ export type Stats = {
 };
 export const messages: Record<string, string> = {
   ok: "成功",
+  song_missing: "歌曲 ID 失效或不存在",
+  method: "不支持的请求方法",
+  unknown_route: "未支持的接口",
   session_expired: "115 会话过期，请检查 TgtoDrive 登录",
   login_failed: "账号、密码或初始化码有误",
   short_password: "密码至少 12 位",

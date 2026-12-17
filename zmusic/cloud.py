@@ -15,6 +15,7 @@ from p115cipher import rsa_decrypt, rsa_encrypt
 
 from .settings import Failure
 from .storage import digest
+from .trace import timed
 
 
 async def _json(client, method, url, **kwargs):
@@ -34,6 +35,7 @@ async def _json(client, method, url, **kwargs):
     return data
 
 
+@timed("auth")
 async def _authorize(client, source):
     try:
         token = Path(source.token_file).read_text("utf-8-sig").strip()
@@ -61,6 +63,7 @@ async def _authorize(client, source):
     return obj, int(uid)
 
 
+@timed("find")
 async def _find(client, parent, name, file):
     offset, total, match = 0, None, None
     for _ in range(40):
@@ -111,6 +114,7 @@ async def _find(client, parent, name, file):
     raise Failure(502, "incomplete_directory")
 
 
+@timed("sign")
 async def _sign(client, row, size, uid):
     if str(row.get("s")) != str(size) or not row.get("pc"):
         raise Failure(409, "file_mismatch")
@@ -249,6 +253,7 @@ def hostname(url):
     return u.hostname
 
 
+@timed("cdn")
 async def validate(url, hosts):
     """限定精确域名，并拒绝解析到非公网地址的目标。"""
     host = hostname(url)

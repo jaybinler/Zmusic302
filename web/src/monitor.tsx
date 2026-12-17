@@ -52,19 +52,57 @@ export function useChanges() {
   return tick;
 }
 
-function Table({ rows }: { rows: Entry[] }) {
+const phases: Record<string, string> = {
+  queue: "排队",
+  lookup: "极音乐与映射",
+  auth: "授权",
+  find: "文件定位",
+  sign: "签发",
+  cdn: "CDN 校验",
+};
+function clock(ms: number) {
+  return when(Math.floor(ms / 1000)) + "." + String(ms % 1000).padStart(3, "0");
+}
+function Trace({ entry: e }: { entry: Entry }) {
+  const t = e.trace;
+  if (!t) return <span className="muted">旧版记录</span>;
+  return (
+    <details className="trace">
+      <summary>
+        {t.client} · {t.ranged ? "Range" : "普通"}
+      </summary>
+      <small>到达 {clock(t.start)}</small>
+      <small>完成 {clock(t.end)}</small>
+      {e.song && <small>曲目标识 {e.song}</small>}
+      {Object.entries(t.stages).map(([k, v]) => (
+        <small key={k}>
+          {phases[k] || k} · {v} ms
+        </small>
+      ))}
+    </details>
+  );
+}
+
+function Table({
+  rows,
+  diagnostic = false,
+}: {
+  rows: Entry[];
+  diagnostic?: boolean;
+}) {
   return (
     <div className="scroll">
       <table>
         <thead>
           <tr>
             {[
-              "时间",
+              "完成时间",
               "请求 / 曲目",
               "状态",
               "结果",
               "缓存",
               "耗时",
+              ...(diagnostic ? ["客户端 / 详情"] : []),
               "请求编号",
             ].map((h) => (
               <th key={h}>{h}</th>
@@ -74,17 +112,35 @@ function Table({ rows }: { rows: Entry[] }) {
         <tbody>
           {rows.map((e) => (
             <tr key={e.seq}>
-              <td>{when(e.ts)}</td>
+              <td>{e.trace ? clock(e.trace.end) : when(e.ts)}</td>
               <td>
-                {e.title || e.song || e.route}
-                <small>{e.media ? e.route : ""}</small>
+                {e.title ||
+                  e.song ||
+                  (e.route === "unknown" ? "接口名不可用" : e.route)}
+                <small>
+                  {e.trace?.method} {e.song || e.title ? e.route : ""}{" "}
+                  {e.trace?.report &&
+                    {
+                      playing: "正在播放上报",
+                      submit: "提交记录",
+                      unspecified: "未指定类型",
+                    }[e.trace.report]}
+                </small>
               </td>
               <td>
                 <b className={e.status >= 400 ? "bad" : "good"}>{e.status}</b>
               </td>
-              <td title={e.code}>{messages[e.code] || e.code}</td>
+              <td title={e.code}>
+                {messages[e.code] || e.code}
+                {e.code !== "ok" && messages[e.code] && <small>{e.code}</small>}
+              </td>
               <td>{e.hit == null ? "—" : e.hit ? "命中" : "未命中"}</td>
               <td>{e.ms} ms</td>
+              {diagnostic && (
+                <td>
+                  <Trace entry={e} />
+                </td>
+              )}
               <td>
                 <code>{e.rid}</code>
               </td>
@@ -103,7 +159,7 @@ function Table({ rows }: { rows: Entry[] }) {
 }
 
 /** 多条件筛选，支持暂停实时更新以便翻页排查。 */
-export function Logs({ tick }: { tick: number }) {
+export function Logs({ tick, stats }: { tick: number; stats: Stats }) {
   const [kind, K] = useState(""),
     [query, Q] = useState(""),
     [status, S] = useState(""),
@@ -135,58 +191,106 @@ export function Logs({ tick }: { tick: number }) {
     };
   }, [params.toString(), pause ? 0 : tick]);
   return (
-    <Panel
-      title="请求记录"
-      action={
-        <Button variant="outline" onClick={() => P(!pause)}>
-          <Radio />
-          {pause ? "恢复更新" : "暂停更新"}
-        </Button>
-      }
-    >
-      <div className="fields" onChange={() => O(0)}>
-        <label>
-          分类
-          <select value={kind} onChange={(e) => K(e.target.value)}>
-            {Object.entries({
-              "": "全部请求",
-              media: "播放与下载",
-              redirect: "302 跳转",
-              error: "所有异常",
-              cdn: "CDN 拦截",
-              auth: "授权异常",
-              cache: "缓存未命中 / 异常",
-            }).map(([k, v]) => (
-              <option key={k} value={k}>
-                {v}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          请求编号、曲目或错误码
-          <input value={query} onChange={(e) => Q(e.target.value)} />
-        </label>
-        <label>
-          状态码
-          <input
-            type="number"
-            value={status}
-            onChange={(e) => S(e.target.value)}
-          />
-        </label>
-        <label>
-          起始时间
-          <input
-            type="datetime-local"
-            value={since}
-            onChange={(e) => T(e.target.value)}
-          />
-        </label>
-      </div>
-      <Table rows={rows} />
-      <Pages offset={offset} set={O} more={rows.length === 50} />
-    </Panel>
+    <>
+      <Panel title="近 24 小时诊断">
+        <div className="comparison">
+          {[1, 0].map((hit) => {
+            const item = stats.comparison.find((x) => x.hit === hit);
+            return (
+              <div key={hit}>
+                {hit ? "文件缓存命中" : "文件缓存未命中"} · {item?.samples ?? 0}{" "}
+                次 302<strong>{item ? item.average + " ms" : "—"}</strong>
+              </div>
+            );
+          })}
+        </div>
+        <details className="routes">
+          <summary>未知接口统计 · 最多显示前 10 项</summary>
+          {!stats.unknown.length && <p>没有未知接口请求</p>}
+          {stats.unknown.map((item) => (
+            <div className="check" key={item.route}>
+              <div>
+                {item.route === "unknown" ? "历史或已脱敏接口" : item.route}
+                <small>最近 {when(item.last)}</small>
+              </div>
+              <Button
+                variant="outline"
+                onClick={() => {
+                  O(0);
+                  Q(item.route);
+                  K("unknown");
+                  S("");
+                  T("");
+                }}
+              >
+                {item.requests} 次 · 查看
+              </Button>
+            </div>
+          ))}
+        </details>
+      </Panel>
+      <Panel
+        title="请求记录"
+        action={
+          <Button variant="outline" onClick={() => P(!pause)}>
+            <Radio />
+            {pause ? "恢复更新" : "暂停更新"}
+          </Button>
+        }
+      >
+        <div className="fields" onChange={() => O(0)}>
+          <label>
+            分类
+            <select value={kind} onChange={(e) => K(e.target.value)}>
+              {Object.entries({
+                "": "全部请求",
+                switch: "锁屏切歌排查",
+                unknown: "未知接口",
+                reports: "播放上报 · scrobble",
+                media: "播放与下载",
+                redirect: "302 跳转",
+                error: "所有异常",
+                cdn: "CDN 拦截",
+                auth: "授权异常",
+                cache: "缓存未命中 / 异常",
+              }).map(([k, v]) => (
+                <option key={k} value={k}>
+                  {v}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            请求编号、接口、曲目或错误码
+            <input value={query} onChange={(e) => Q(e.target.value)} />
+          </label>
+          <label>
+            状态码
+            <input
+              type="number"
+              value={status}
+              onChange={(e) => S(e.target.value)}
+            />
+          </label>
+          <label>
+            起始时间
+            <input
+              type="datetime-local"
+              value={since}
+              onChange={(e) => T(e.target.value)}
+            />
+          </label>
+        </div>
+        {kind === "switch" && (
+          <p>
+            按完成时间倒序显示播放、上报、曲目、队列及异常请求。展开客户端列查看到达时间。预加载也会请求直链，302
+            无法确认实际出声。
+          </p>
+        )}
+        <Table rows={rows} diagnostic />
+        <Pages offset={offset} set={O} more={rows.length === 50} />
+      </Panel>
+    </>
   );
 }
 /** 每页显示 50 条。 */

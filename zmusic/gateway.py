@@ -14,6 +14,9 @@ from fastapi.responses import JSONResponse, Response
 from . import cloud
 from .settings import Failure
 from .storage import digest
+from .trace import describe, measure, route_label, timed
+from starlette.exceptions import HTTPException
+from fastapi.exception_handlers import http_exception_handler
 
 MEDIA = {"stream", "download"}
 META = set(
@@ -81,6 +84,7 @@ async def _metadata(client, cfg, route, params):
         return Response(data, media_type=mime)
 
 
+@timed("lookup")
 async def lookup(client, cfg, params, details=None):
     """以请求者身份读取歌曲，拒绝业务错误、错曲和不完整记录。"""
     if not params.get("id"):
@@ -102,7 +106,7 @@ async def lookup(client, cfg, params, details=None):
     if type(size) is not int or size <= 0:
         raise Failure(409, "unknown_size")
     if details is not None:
-        details["song"] = digest(song["id"])[:12]
+        details["song"] = digest(str(song["id"]))[:12]
         if cfg.log_titles or details.get("diagnostic"):
             details["title"] = str(song.get("title", ""))[:160]
     return cfg.remote(song.get("path")), size
@@ -166,6 +170,28 @@ def create_app(cfg, transport=None, resolver=cloud.resolve, runtime=None):
     pools = {True: asyncio.Semaphore(4), False: asyncio.Semaphore(16)}
     queues = {True: 0, False: 0}
 
+    @app.exception_handler(405)
+    async def rejected(request: Request, exc: HTTPException):
+        # 保留框架的 405 响应及 Allow 头，不读取请求体。
+        if (
+            runtime
+            and request.url.path.startswith("/rest/")
+            and request.method in ("POST", "PUT", "DELETE", "PATCH", "OPTIONS")
+        ):
+            route = request.url.path[6:]
+            details = describe(request, route, False)
+            runtime.store.record(
+                runtime.cfg,
+                uuid.uuid4().hex[:16],
+                route_label(route),
+                False,
+                details,
+                405,
+                "method",
+                0,
+            )
+        return await http_exception_handler(request, exc)
+
     @app.get("/healthz")
     async def health():
         current = runtime.cfg if runtime else cfg
@@ -179,7 +205,9 @@ def create_app(cfg, transport=None, resolver=cloud.resolve, runtime=None):
         name = route.removesuffix(".view")
         media = name in MEDIA
         current = runtime.cfg if runtime else cfg
-        details = {}
+        details = describe(request, name, media)
+        stages = details["trace"]["stages"]
+        label = name if name in MEDIA | META else route_label(route)
         slots = pools[media]
         try:
             if request.method == "HEAD" and route.removesuffix(".view") not in MEDIA:
@@ -194,11 +222,21 @@ def create_app(cfg, transport=None, resolver=cloud.resolve, runtime=None):
                 raise Failure(503, "busy") from None
             finally:
                 queues[media] -= 1
+                stages["queue"] = round((time.monotonic() - start) * 1000)
             try:
                 current = runtime.cfg if runtime else cfg
                 async with asyncio.timeout(current.server.timeout_seconds):
-                    response = await _dispatch(
-                        request, route, current, transport, resolver, runtime, details
+                    response = await measure(
+                        stages,
+                        _dispatch(
+                            request,
+                            route,
+                            current,
+                            transport,
+                            resolver,
+                            runtime,
+                            details,
+                        ),
                     )
             finally:
                 slots.release()
@@ -220,7 +258,7 @@ def create_app(cfg, transport=None, resolver=cloud.resolve, runtime=None):
             runtime.store.record(
                 runtime.cfg,
                 rid,
-                name if name in MEDIA | META else "unknown",
+                label,
                 media,
                 details,
                 response.status_code,
@@ -228,11 +266,13 @@ def create_app(cfg, transport=None, resolver=cloud.resolve, runtime=None):
                 ms,
             )
         LOG.info(
-            "id=%s status=%d result=%s elapsed_ms=%d",
+            "id=%s status=%d result=%s elapsed_ms=%d method=%s route=%s",
             rid,
             response.status_code,
             code,
             ms,
+            request.method,
+            label,
         )
         return response
 

@@ -1,4 +1,33 @@
 @import "tailwindcss";
+.trace summary,
+.routes summary {
+  cursor: pointer;
+  color: var(--accent);
+}
+.trace[open] {
+  min-width: 205px;
+}
+.comparison {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+.comparison > div {
+  flex: 1 1 225px;
+  padding: 12px 15px;
+  background: var(--bg);
+  border-radius: 10px;
+  color: var(--sub);
+}
+.comparison strong {
+  display: block;
+  font-size: 20px;
+  color: var(--ink);
+}
+.routes {
+  overflow-wrap: anywhere;
+}
 :root {
   font:
     14px/1.6 "Segoe UI",
