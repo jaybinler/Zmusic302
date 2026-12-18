@@ -18,7 +18,7 @@ playback:
   forward_user_agent: true
   allow_nas_proxy: false
   allow_transcode: false
-  cdn_hosts: []  # 仅填写已核实的 HTTPS CDN 完整域名
+  cdn_hosts: []  # 仅填已核实的 HTTPS CDN 主机或带引号的子域规则，如 "*.115cdn.net"
 cache:
   file_id_ttl_seconds: 86400
   directory_ttl_seconds: 43200

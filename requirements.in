@@ -8,3 +8,5 @@ p115cipher==0.0.5.2
 mutagen==1.47.0
 Pillow==13.0.0
 opencc-python-reimplemented==0.1.7
+publicsuffixlist==1.1.2.20261216
+cryptography==51.0.1

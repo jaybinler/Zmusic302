@@ -59,6 +59,67 @@ def login(rt, panel):
     return data
 
 
+def test_music_account_api(panel, rt, monkeypatch):
+    path = "/api/music-account"
+    secret = "fake-secret-33"
+    payload = dict(
+        action="save", revision=rt.generation, user="fixture-account", password=secret
+    )
+    assert panel.post(path, json=payload).status_code == 401
+    login(rt, panel)
+    before = rt.path.read_bytes()
+    response = panel.post(path, json=payload)
+    assert response.status_code == 200
+    state = response.json()
+    assert state["state"] == "ready" and len(state["version"]) == 64
+    assert set(state) == {"state", "version"}
+    snap = panel.get("/api/config")
+    assert snap.json()["account"] == state
+    assert rt.path.read_bytes() == before
+    for value in (secret, "fixture-account"):
+        assert value not in snap.text
+        assert value.encode() not in rt.vault.file.read_bytes()
+    assert panel.post(path, json=payload).status_code == 409
+    assert (
+        panel.post(
+            path, json={**payload, "version": state["version"], "revision": "stale"}
+        ).status_code
+        == 409
+    )
+
+    async def check(user, password):
+        assert (user, password) == ("fixture-account", secret)
+
+    monkeypatch.setattr(rt.library, "test_account", check)
+    auth = dict(action="test", revision=rt.generation, saved=state["version"])
+    assert panel.post(path, json=auth).json() == {"ok": True}
+    assert panel.post(path, json={**auth, "password": "another"}).status_code == 400
+    cleared = panel.post(
+        path,
+        json=dict(action="clear", version=state["version"], revision=rt.generation),
+    )
+    assert cleared.json() == {"state": "empty", "version": ""}
+    assert not rt.vault.file.exists() and not rt.vault.key.exists()
+    assert panel.post(path, json=auth).status_code == 409
+
+
+def test_cdn_rule_save(panel, rt, monkeypatch):
+    login(rt, panel)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: pytest.fail("DNS"))
+    assert panel.post("/api/host", json={"host": "*.co.uk"}).status_code == 400
+    rule = "*.115cdn.net"
+    assert panel.post("/api/host", json={"host": rule}).status_code == 200
+    assert not rt.cfg.playback.cdn_hosts
+    snap = panel.get("/api/config").json()
+    snap["config"]["playback"]["cdn_hosts"] = [rule]
+    assert panel.post("/api/config", json=snap).status_code == 200
+    assert load(rt.path).playback.cdn_hosts == [rule]
+    snap = panel.get("/api/config").json()
+    snap["config"]["playback"]["cdn_hosts"] = ["*.com.cn"]
+    assert panel.post("/api/config", json=snap).status_code >= 400
+    assert load(rt.path).playback.cdn_hosts == [rule]
+
+
 def test_isolation(panel, rt):
     assert panel.get("/api/config").status_code == 401
     assert (

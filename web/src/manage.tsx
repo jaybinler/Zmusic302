@@ -10,6 +10,7 @@ import {
   type Config,
 } from "./api";
 import { Panel, Button, Field, Toggle, notify } from "./ui";
+import { AccountSettings, useMusicAccount } from "./account";
 import { Pages, Checks } from "./monitor";
 
 type Props = {
@@ -36,15 +37,16 @@ type Result = {
 
 /** 按名称搜索或按 ID 诊断，只在组件生命周期内保留输入。 */
 export function Diagnostic({
+  account,
   refresh,
   seed,
 }: {
   refresh: () => void;
+  account: Snapshot["account"];
   seed?: string;
 }) {
-  const [user, U] = useState(""),
-    [password, P] = useState(""),
-    [query, Q] = useState(seed || ""),
+  const music = useMusicAccount(account, true);
+  const [query, Q] = useState(seed || ""),
     [ua, A] = useState(navigator.userAgent),
     [songs, S] = useState<Song[]>([]),
     [result, R] = useState<Result>(),
@@ -56,8 +58,7 @@ export function Diagnostic({
       const data = await api("probe", {
         action,
         query: id,
-        user,
-        password,
+        ...music.auth,
         ua,
       });
       if (action === "search") {
@@ -82,12 +83,9 @@ export function Diagnostic({
         </Panel>
       )}
       <Panel title="查找歌曲">
-        <p>
-          仅在可信网络使用独立极音乐账号。凭据只用于本次请求，离开页面后清除。诊断不会下载音乐。
-        </p>
+        <p>仅在可信网络使用。临时账号离开页面后清除。诊断不会下载音乐。</p>
+        {music.fields}
         <div className="fields">
-          <Field label="极音乐账号" value={user} set={U} />
-          <Field label="极音乐密码" type="password" value={password} set={P} />
           <Field label="播放器 User-Agent" value={ua} set={A} />
           <Field label="歌名或歌曲 ID" value={query} set={Q} />
         </div>
@@ -284,6 +282,11 @@ function Cache({ stats, refresh }: Pick<Props, "stats" | "refresh">) {
   );
 }
 
+// 草稿中只预览已发现主机，最终授权由服务端重新校验。
+function coversHost(rule: string, host: string) {
+  return rule.startsWith("*.") ? host.endsWith(rule.slice(1)) : host === rule;
+}
+
 function Hosts({
   c,
   edit,
@@ -295,13 +298,22 @@ function Hosts({
 }) {
   const [input, I] = useState("");
   const hosts = c.playback.cdn_hosts;
+  const commonRule = "*.115cdn.net";
+  const covered = (rule: string) =>
+    stats.hosts.filter((h) => coversHost(rule, h.host)).length;
   async function approve(host: string) {
     host = host.trim().toLowerCase();
-    if (!host || hosts.includes(host)) return;
+    if (!host) return;
+    if (hosts.includes(host)) return notify("规则已在列表中");
+    const wildcard = host.startsWith("*.");
     await api("host", { host });
     if (
       confirm(
-        "仅验证了公网 DNS。请独立核实该域名属于 115，确认信任 " + host + " ？",
+        wildcard
+          ? `确认授权 ${host}？将信任 ${host.slice(2)} 下所有层级的子域名，包括未来新增的主机，不含根域。当前发现记录中匹配 ${covered(host)} 个。请先核实整个授权范围的归属。访问时仍逐个校验 HTTPS 和公网地址。`
+          : "仅验证了公网 DNS。请独立核实该域名属于 115，确认信任 " +
+              host +
+              " ？",
       )
     ) {
       edit((v) => v.playback.cdn_hosts.push(host));
@@ -309,14 +321,27 @@ function Hosts({
       notify("已加入草稿，请保存配置");
     }
   }
-  const pending = stats.hosts.filter((h) => !hosts.includes(h.host));
+  const pending = stats.hosts.filter(
+    (h) => !hosts.some((rule) => coversHost(rule, h.host)),
+  );
   return (
     <>
       <Panel title="可信 CDN" action={<ShieldCheck />}>
-        <p>严格匹配完整 HTTPS 主机名。移除或新增后请保存配置。</p>
+        <p>
+          可授权完整主机名，或用 *.example.org
+          授权该域名下所有层级的子域名。通配符不含根域，不能用于公共后缀。新增和移除都需保存配置才能生效。
+        </p>
+        <p>
+          保存后，暂停中的扫描请先到「扫描任务」点「继续」。若提示配置已变更，请使用同一账号点击「重新授权续扫」。
+        </p>
         {hosts.map((host) => (
           <div className="check" key={host}>
-            {host}
+            <div>
+              <span>{host}</span>
+              {host.startsWith("*.") && (
+                <small>覆盖 {covered(host)} 个已发现主机</small>
+              )}
+            </div>
             <Button
               variant="danger"
               onClick={() =>
@@ -331,14 +356,19 @@ function Hosts({
         ))}
         <div className="actions">
           <input
-            placeholder="输入完整域名"
-            aria-label="输入完整域名"
+            placeholder="cdn.example.org 或 *.example.org"
+            aria-label="CDN 主机或通配符"
             value={input}
             onChange={(e) => I(e.target.value)}
           />
-          <Button disabled={!input} job={() => approve(input)}>
+          <Button disabled={!input.trim()} job={() => approve(input)}>
             验证并添加
           </Button>
+          {!hosts.includes(commonRule) && (
+            <Button variant="outline" job={() => approve(commonRule)}>
+              批准全部 115 CDN 子域名
+            </Button>
+          )}
         </div>
       </Panel>
       <Panel title="待审核">
@@ -675,6 +705,10 @@ export function Manage({ page, snap, stats, update, refresh }: Props) {
               中转或转码。每次重新鉴权和签发直链。
             </p>
           </Panel>
+          <AccountSettings
+            snap={snap}
+            update={(account) => update({ ...snap, account })}
+          />
           <Password />
           <Panel title="关于极音乐助手">
             <p>

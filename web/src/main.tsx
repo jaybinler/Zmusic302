@@ -69,7 +69,7 @@ function Access({ setup, done }: { setup: boolean; done: () => void }) {
             </i>
           </div>
           <footer>
-            极音乐助手 <span>v0.3.2</span>
+            极音乐助手 <span>v0.3.3</span>
           </footer>
         </aside>
         <form
@@ -290,9 +290,9 @@ function Console({ logout }: { logout: () => void }) {
           {current[0] === "home" ? (
             <Dashboard {...{ stats, tick, refresh }} />
           ) : current[0] === "library" ? (
-            <Library passive={snap.config.log_titles} />
+            <Library account={snap.account} passive={snap.config.log_titles} />
           ) : current[0] === "logs" ? null : current[0] === "diagnose" ? (
-            <Diagnostic refresh={refresh} seed={seed} />
+            <Diagnostic account={snap.account} refresh={refresh} seed={seed} />
           ) : (
             <Manage
               key={current[0]}

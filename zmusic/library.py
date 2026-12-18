@@ -15,9 +15,10 @@ from pydantic import Field
 from . import audit, cloud, companions, quality, tags
 from . import investigation as inv
 from .catalog import FIELDS, Catalog, _put, clean, detail
+from .credentials import MusicAuth
 from .diagnostics import _params
 from .gateway import create_app
-from .settings import Failure, Model
+from .settings import Failure
 from .storage import digest
 
 READ_ERRORS = (
@@ -32,7 +33,7 @@ READ_ERRORS = (
 )
 
 
-class Command(Model):
+class Command(MusicAuth):
     """管理端命令仅接受曲目 ID 和白名单动作。"""
 
     action: Literal[
@@ -82,8 +83,6 @@ class Command(Model):
     local: bool = False
     sidecars: bool = False
     accept: bool = False
-    user: str = Field(default="", max_length=128)
-    password: str = Field(default="", max_length=256)
     scope: str = Field(default="", pattern=r"^[0-9a-f]{0,64}$")
     ids: list[str] = Field(default_factory=list, max_length=100)
     tid: int = Field(default=0, ge=0, le=2**63 - 1)
@@ -356,13 +355,35 @@ class Library:
             finally:
                 self.queue.task_done()
 
+    async def test_account(self, user, password):
+        """用当前上游的认证接口验证双方凭据，不保存测试内容。"""
+        cfg = self.rt.cfg
+        try:
+            async with (
+                asyncio.timeout(cfg.server.timeout_seconds),
+                httpx.AsyncClient(
+                    base_url=cfg.server.upstream,
+                    trust_env=False,
+                    timeout=cfg.server.timeout_seconds,
+                ) as client,
+            ):
+                await _request(client, _params(user, password), "getMusicFolders")
+        except Failure:
+            raise
+        except (TimeoutError, httpx.TimeoutException):
+            raise Failure(504, "timeout") from None
+        except READ_ERRORS:
+            raise Failure(502, "upstream_error") from None
+
     async def execute(self, cmd):
         """管理端唯一命令入口，互斥保护启动与恢复。"""
         a = cmd.action
         if a == "issues":
             info = await self.db(audit.issues, cmd)
             for row in info["hosts"]:
-                row["approved"] = row["host"] in self.rt.cfg.playback.cdn_hosts
+                row["approved"] = cloud.approved(
+                    row["host"], self.rt.cfg.playback.cdn_hosts
+                )
             return info
         if a in ("differences", "covers", "insights", "sequences", "stages", "export"):
             fn = {
@@ -428,6 +449,7 @@ class Library:
                 **data,
                 dropped=self.dropped,
                 active=self.job is not None and not self.job.done(),
+                paused=not self.gate.is_set(),
             )
         if a == "detail":
             return await self.db(detail, cmd.scope, cmd.tid)
@@ -462,10 +484,9 @@ class Library:
                     return await self.db(self.catalog.maintain, a, cmd.name)
                 finally:
                     self.restoring = False
-            if not cmd.user.strip() or not cmd.password:
-                raise Failure(400, "missing_auth")
+            user, password = cmd.resolve(self.rt)
             cfg = self.rt.cfg
-            scope = _scope(cfg, cmd.user)
+            scope = _scope(cfg, user)
             if a in ("full", "incremental") and cmd.ids:
                 raise Failure(400, "invalid_input")
             if any(not sid or len(sid) > 256 or "://" in sid for sid in cmd.ids):
@@ -515,7 +536,7 @@ class Library:
                     cfg,
                     scope,
                     a,
-                    _params(cmd.user, cmd.password),
+                    _params(user, password),
                     list(dict.fromkeys(cmd.ids)),
                 )
             )

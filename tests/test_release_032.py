@@ -124,6 +124,7 @@ def test_paging_retry_and_cleanup(tmp_path):
     with pytest.raises(Failure):
         cat.run(audit.retry, cmd, "a", [])
     assert cat.run(audit.retry, cmd, "a", [cmd.host])[:2] == ("tags", ["0"])
+    assert cat.run(audit.retry, cmd, "a", ["*.example.org"])[:2] == ("tags", ["0"])
     cmd.host = ""
     cmd.fmt = "mp3"
     cmd.stage = "直连 search3"

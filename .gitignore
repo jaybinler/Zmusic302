@@ -13,6 +13,7 @@ p115.json
 .env.*
 *.pem
 *.key
+music-account.enc
 *.pfx
 *.log
 *.db

@@ -188,6 +188,9 @@ export function Audit({
     F({ ...filters, [key]: value });
     P(0);
   }
+  const pendingHost = data?.hosts?.some(
+    (h) => !h.approved && data.stats.host[h.host],
+  );
   return (
     <Panel title="按任务排查">
       <div className="lib-bar">
@@ -300,8 +303,19 @@ export function Audit({
                 <strong>
                   {data.total} 次失败 · {data.count} 首
                 </strong>
+                {!data.count && (
+                  <span role="status">
+                    没有匹配的失败曲目，请检查任务和筛选条件。
+                  </span>
+                )}
+                {pendingHost && (
+                  <span role="status">
+                    匹配结果包含未批准的 CDN
+                    主机，请先核验并保存授权，或调整筛选条件。
+                  </span>
+                )}
                 <Button
-                  disabled={disabled || !data.count}
+                  disabled={disabled || !data.count || pendingHost}
                   job={async () => {
                     if (
                       confirm(

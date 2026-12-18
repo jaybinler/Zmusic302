@@ -86,6 +86,51 @@ test("初始化、双端口隔离、配置、移动端与会话", async ({
     await page.getByLabel("管理密码").fill(password);
     await page.getByText("创建并进入").click();
     await expect(page.getByRole("heading", { name: "运行概览" })).toBeVisible();
+    await page.route("**/api/stats?hours=*", async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({
+        response,
+        json: {
+          ...(await response.json()),
+          hosts: [
+            { host: "x.edge.115cdn.net", seen: 1 },
+            { host: "fake115cdn.net", seen: 2 },
+          ],
+        },
+      });
+    });
+    await page.getByRole("link", { name: "CDN 域名" }).click();
+    const ruleInput = page.getByLabel("CDN 主机或通配符");
+    await ruleInput.fill("*.co.uk");
+    await page.getByRole("button", { name: "验证并添加" }).click();
+    await expect(page.getByText(/不支持公共后缀/)).toBeVisible();
+    await ruleInput.fill("*.Media.Example.org");
+    page.once("dialog", (d) => d.accept());
+    await page.getByRole("button", { name: "验证并添加" }).click();
+    await expect(
+      page.getByText("*.media.example.org", { exact: true }),
+    ).toBeVisible();
+    page.once("dialog", (d) => d.accept());
+    await page.getByRole("button", { name: "批准全部 115 CDN 子域名" }).click();
+    await expect(page.getByText("*.115cdn.net", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "保存配置", exact: true }).click();
+    await expect(page.getByText("保存成功", { exact: true })).toBeVisible();
+    await page.reload();
+    await expect(page.getByText("覆盖 1 个已发现主机")).toBeVisible();
+    await expect(page.getByText("fake115cdn.net")).toBeVisible();
+    await expect(page.getByText("x.edge.115cdn.net")).toHaveCount(0);
+    await page.unroute("**/api/stats?hours=*");
+    await expect(page.getByText("*.115cdn.net", { exact: true })).toBeVisible();
+    await page
+      .getByRole("button", { name: "移除", exact: true })
+      .last()
+      .click();
+    await expect(
+      page.getByRole("button", { name: "批准全部 115 CDN 子域名" }),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "移除", exact: true }).click();
+    await page.getByRole("button", { name: "保存配置", exact: true }).click();
+    await expect(page.getByText("保存成功", { exact: true })).toBeVisible();
     await page.getByRole("link", { name: "音乐资料库" }).click();
     await expect(page.getByText(/暂无曲目。/)).toBeVisible();
     await page.getByRole("button", { name: "扫描曲库" }).click();
@@ -121,6 +166,32 @@ test("初始化、双端口隔离、配置、移动端与会话", async ({
     ] as const) {
       await page.getByRole("button", { name: tab, exact: true }).click();
       await expect(page.getByText(text).first()).toBeVisible();
+      if (tab === "失败排查") {
+        await expect(page.getByText("请填写极音乐账号和密码。")).toBeVisible();
+        await expect(
+          page.getByRole("button", { name: "重试全部匹配曲目" }),
+        ).toBeDisabled();
+        await page.route("**/api/library", async (route) => {
+          if (route.request().postDataJSON().action !== "list")
+            return route.continue();
+          const response = await route.fetch();
+          await route.fulfill({
+            response,
+            json: { ...(await response.json()), active: true, paused: true },
+          });
+        });
+        await page.getByLabel("刷新资料库").click();
+        await expect(page.getByText(/扫描任务已暂停/)).toBeVisible();
+        await page.getByRole("button", { name: "查看扫描任务" }).click();
+        await expect(
+          page.getByRole("button", { name: "继续", exact: true }),
+        ).toBeVisible();
+        await page.unroute("**/api/library");
+        await page.getByLabel("刷新资料库").click();
+        await page
+          .getByRole("button", { name: "失败排查", exact: true })
+          .click();
+      }
     }
     await page.getByRole("button", { name: "专辑复核" }).click();
     await page.getByRole("button", { name: "查找同名候选" }).click();
@@ -128,6 +199,45 @@ test("初始化、双端口隔离、配置、移动端与会话", async ({
     await page.getByRole("button", { name: "资料库维护" }).click();
     await page.getByRole("button", { name: "立即备份" }).click();
     await expect(page.getByText(/library-.*bak/)).toBeVisible();
+    await page.getByRole("link", { name: "系统设置" }).click();
+    await page.getByLabel("极音乐用户名").fill("test");
+    await page.getByLabel("极音乐密码", { exact: true }).fill("fake");
+    await page.getByRole("button", { name: "测试连接", exact: true }).click();
+    await expect(page.getByText("极音乐连接测试通过")).toBeVisible();
+    await page.getByText(/记住登录凭据/).click();
+    await page.getByRole("button", { name: "加密保存账号" }).click();
+    await expect(page.getByText(/已加密保存。留空/)).toBeVisible();
+    await expect(page.getByLabel("极音乐密码", { exact: true })).toHaveValue(
+      "",
+    );
+    await page.reload();
+    await page.getByRole("link", { name: "音乐资料库" }).click();
+    await page.getByRole("button", { name: "扫描任务", exact: true }).click();
+    await expect(page.getByText("使用 NAS 已保存的极音乐账号")).toBeVisible();
+    await page.getByText("临时使用其他账号").click();
+    await expect(page.getByLabel("极音乐账号")).toHaveValue("");
+    await page.getByText("改用已保存账号").click();
+    await page.getByLabel("单曲 ID").fill("fixture");
+    const scan = page.waitForRequest(
+      (r) =>
+        r.url().endsWith("/api/library") && r.postDataJSON().action === "probe",
+    );
+    await page.getByRole("button", { name: "按 ID 调查单曲" }).click();
+    const sent = (await scan).postDataJSON();
+    expect(sent.saved).toHaveLength(64);
+    expect(sent).not.toHaveProperty("password");
+    expect(sent).not.toHaveProperty("user");
+    await expect(page.getByText(/对照调查 · 部分失败/)).toHaveCount(2, {
+      timeout: 12000,
+    });
+    await page.getByRole("link", { name: "单曲诊断" }).click();
+    await page.getByLabel("歌名或歌曲 ID").fill("fixture");
+    await page.getByRole("button", { name: "搜索歌曲" }).click();
+    await expect(page.getByText("测试单曲")).toBeVisible();
+    await page.getByRole("link", { name: "系统设置" }).click();
+    page.once("dialog", (d) => d.accept());
+    await page.getByRole("button", { name: "清除凭据" }).click();
+    await expect(page.getByText(/尚未保存。请填写/)).toBeVisible();
     await page.getByRole("link", { name: "运行概览" }).click();
     await page.screenshot({
       path: info.outputPath("dashboard.png"),

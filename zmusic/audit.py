@@ -4,6 +4,7 @@ import json
 import time
 from collections import Counter
 
+from .cdn import approved as host_approved
 from .settings import Failure
 from .storage import digest
 
@@ -125,7 +126,7 @@ def retry(db, cmd, scope, approved):
         raise Failure(409, "selection_changed")
     if not rows:
         raise Failure(409, "no_task")
-    if any(r["host"] and r["host"] not in approved for r in rows):
+    if any(r["host"] and not host_approved(r["host"], approved) for r in rows):
         raise Failure(409, "unapproved_host")
     options = json.loads(row[1])
     kind, opts = _plan(row[0], options, rows)

@@ -23,6 +23,7 @@ export type Config = {
   mappings: Mapping[];
 };
 export type Snapshot = {
+  account: { state: "empty" | "ready" | "broken"; version: string };
   config: Config;
   revision: string;
   ports: number[];
@@ -127,6 +128,10 @@ export const messages: Record<string, string> = {
   unmapped: "未匹配启用的目录",
   sign_decode_failed: "无法解密签名响应",
   timeout: "上游超时",
+  account_changed: "保存的极音乐账号已变更，请刷新页面后重试",
+  account_unreadable:
+    "无法读取极音乐凭据，请检查服务地址、密钥或在系统设置中重新保存",
+  account_write_failed: "无法写入凭据，请检查 NAS 数据目录权限及剩余空间",
   config_changed: "配置已变更，请刷新页面",
   port_in_use: "端口已占用",
   config_invalid: "配置校验失败",
@@ -143,6 +148,8 @@ export const messages: Record<string, string> = {
   list_failed: "115 目录读取失败",
   cache_error: "缓存数据库不可用",
   invalid_target: "无效的 CDN 主机",
+  invalid_cdn_rule:
+    "请输入完整域名或 *.example.org 形式的规则，不支持公共后缀、IP、协议或路径",
   invalid_cover: "封面格式异常",
   metadata_status: "极音乐接口响应异常",
   ambiguous: "存在多个同名文件",

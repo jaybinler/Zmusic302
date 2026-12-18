@@ -115,7 +115,7 @@ async def diagnose(runtime, data):
     return dict(
         steps=steps,
         host=host,
-        approved=host in cfg.playback.cdn_hosts,
+        approved=cloud.approved(host, cfg.playback.cdn_hosts),
         size=size,
         title=details.get("title"),
         path="/" + "/".join(path),

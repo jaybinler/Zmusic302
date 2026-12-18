@@ -7,6 +7,8 @@ from urllib.parse import urlsplit
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from .cdn import valid_rule
+
 
 class Failure(Exception):
     """携带可公开的分类，禁止附带上游正文。"""
@@ -144,7 +146,7 @@ class Settings(Model):
         ):
             raise ValueError("unsafe_playback_policy")
         for host in p.cdn_hosts:
-            if not re.fullmatch(r"(?:[a-z0-9][a-z0-9-]*\.)+[a-z]{2,}", host):
+            if not valid_rule(host):
                 raise ValueError("invalid_cdn_hostname")
         self._roots()
         return self

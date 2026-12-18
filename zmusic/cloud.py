@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 import httpx
 from p115cipher import rsa_decrypt, rsa_encrypt
 
+from .cdn import approved, valid_host
 from .settings import Failure
 from .storage import digest
 from .trace import timed
@@ -267,7 +268,7 @@ def hostname(url):
         or u.port not in (None, 443)
         or u.username is not None
         or u.fragment
-        or not re.fullmatch(r"(?:[a-z0-9][a-z0-9-]*\.)+[a-z]{2,}", u.hostname)
+        or not valid_host(u.hostname)
     ):
         raise Failure(502, "invalid_target")
     return u.hostname
@@ -276,7 +277,7 @@ def hostname(url):
 def discover(url, cfg, store, source, record=None):
     """所有签发入口只登记未批准的合法主机，不授予访问权限。"""
     host = hostname(url)
-    if host not in cfg.playback.cdn_hosts:
+    if not approved(host, cfg.playback.cdn_hosts):
         if record is not None:
             record.setdefault("hosts", {})[source] = host
         if hasattr(store, "discover"):
@@ -289,9 +290,9 @@ def discover(url, cfg, store, source, record=None):
 
 @timed("cdn")
 async def validate(url, hosts):
-    """限定精确域名，并拒绝解析到非公网地址的目标。"""
+    """校验授权规则，并拒绝解析到非公网地址的目标。"""
     host = hostname(url)
-    if host not in hosts:
+    if not approved(host, hosts):
         raise Failure(502, "unapproved_host")
     records = await asyncio.get_running_loop().getaddrinfo(
         host, 443, type=socket.SOCK_STREAM

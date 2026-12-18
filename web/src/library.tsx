@@ -1,7 +1,9 @@
 import { useState, useEffect, useRef } from "react";
 import { Reports, Albums, Progress } from "./reports";
 import { api, size, when, messages } from "./api";
-import { Panel, Button, Field, notify } from "./ui";
+import { Panel, Button, notify } from "./ui";
+import { useMusicAccount } from "./account";
+import type { Snapshot } from "./api";
 import { RefreshCw, DatabaseBackup, ScanSearch } from "lucide-react";
 
 import { Audit, Cleanup, Differences } from "./audit";
@@ -68,6 +70,7 @@ type Overview = {
   rows: Track[];
   tasks: Task[];
   active: boolean;
+  paused: boolean;
   bytes: number;
   version: number;
   backups: string[];
@@ -251,8 +254,15 @@ function EvidenceView({
   );
 }
 
-/** 管理内网资料库，极音乐密码仅用于启动单次扫描。 */
-export function Library({ passive }: { passive: boolean }) {
+/** 使用已保存账号或本次凭据启动扫描，分区由后端校验。 */
+export function Library({
+  passive,
+  account,
+}: {
+  passive: boolean;
+  account: Snapshot["account"];
+}) {
+  const music = useMusicAccount(account);
   const [data, D] = useState<Overview>(),
     [error, E] = useState(""),
     [scope, S] = useState(""),
@@ -260,9 +270,7 @@ export function Library({ passive }: { passive: boolean }) {
     [missing, M] = useState(""),
     [review, R] = useState(false),
     [page, P] = useState(0);
-  const [user, U] = useState(""),
-    [password, W] = useState(""),
-    [ids, I] = useState<string[]>([]),
+  const [ids, I] = useState<string[]>([]),
     [detail, T] = useState<{ track: Track; d: Evidence }>(),
     [source, Source] = useState(""),
     [local, Local] = useState(false),
@@ -349,8 +357,7 @@ export function Library({ passive }: { passive: boolean }) {
       token = info.token;
     }
     const r = await call<{ scope: string }>(action, {
-      user,
-      password,
+      ...music.auth,
       local,
       sidecars,
       batch,
@@ -370,7 +377,7 @@ export function Library({ passive }: { passive: boolean }) {
       scope: single ? "" : scope,
       tid,
     });
-    W("");
+    music.clearPassword();
     setSample("");
     reset();
     S(r.scope);
@@ -393,17 +400,7 @@ export function Library({ passive }: { passive: boolean }) {
       await refresh("");
     } else await refresh();
   }
-  const creds = (
-    <div className="fields">
-      <Field label="极音乐账号" value={user} set={U} />
-      <Field
-        label="极音乐密码（仅本次任务）"
-        type="password"
-        value={password}
-        set={W}
-      />
-    </div>
-  );
+  const creds = music.fields;
   if (!data)
     return (
       <Panel title="音乐资料库">
@@ -413,7 +410,14 @@ export function Library({ passive }: { passive: boolean }) {
         </Button>
       </Panel>
     );
-  const disabled = data.active || !user || !password;
+  const blocked = data.active
+    ? data.paused
+      ? "扫描任务已暂停，请先继续或取消该任务。"
+      : "已有扫描任务正在运行，请等待结束。"
+    : !music.ready
+      ? "请填写极音乐账号和密码。"
+      : "";
+  const disabled = !!blocked;
   return (
     <div className="library">
       <div className="lib-bar">
@@ -483,6 +487,22 @@ export function Library({ passive }: { passive: boolean }) {
               域名页面核验并保存。
             </p>
             {creds}
+            {blocked && (
+              <p role="status">
+                {blocked}
+                {data.active && (
+                  <Button variant="outline" onClick={() => B("扫描任务")}>
+                    查看扫描任务
+                  </Button>
+                )}
+              </p>
+            )}
+            {data.active && data.paused && (
+              <p>
+                若已保存 CDN
+                授权，先点击「继续」。如提示配置已变更，请重新授权续扫。
+              </p>
+            )}
           </Panel>
           <Audit
             key={scope}
@@ -717,7 +737,7 @@ export function Library({ passive }: { passive: boolean }) {
               >
                 按 ID 调查单曲
               </Button>
-              <small>使用本次填写的账号，先验证接口与 115 局部读取。</small>
+              <small>使用当前账号，先验证接口与 115 局部读取。</small>
             </div>
             <div className="lib-bar">
               {Object.entries(kinds)
@@ -785,6 +805,11 @@ export function Library({ passive }: { passive: boolean }) {
           <Panel title="最近任务">
             {data.active && (
               <div className="lib-bar">
+                {data.paused && (
+                  <p>
+                    任务已暂停。若刚保存过配置，请点击「继续」结束旧配置下的任务，再重新授权续扫。
+                  </p>
+                )}
                 {["pause", "resume", "cancel"].map((a, i) => (
                   <Button key={a} variant="outline" job={() => control(a)}>
                     {["暂停", "继续", "取消"][i]}
@@ -800,6 +825,11 @@ export function Library({ passive }: { passive: boolean }) {
                 </strong>
                 　{when(t.started)}　已处理 {t.done} 首 · 文件读取量{" "}
                 {size(t.bytes)}　{explain(t.error)}
+                {t.error === "config_changed" && (
+                  <p>
+                    配置已变更。若还有待处理曲目，请使用同一账号点击「重新授权续扫」。已失败曲目可在任务结束后单独重试。
+                  </p>
+                )}
                 {["tags", "probe", "companions"].includes(t.kind) && (
                   <Progress rows={t.progress} />
                 )}

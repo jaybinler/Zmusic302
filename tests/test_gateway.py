@@ -96,6 +96,15 @@ def test_song(env, song, status):
     assert calls == ["/rest/getSong.view"]
 
 
+def test_wildcard_redirect(env, cfg):
+    client, _, _ = env
+    cfg.playback.cdn_hosts = ["*.example.org"]
+    response = client.get("/rest/stream", params=QUERY)
+    assert response.status_code == 302 and response.headers["location"] == URL
+    cfg.playback.cdn_hosts = ["*.other.example.org"]
+    assert client.get("/rest/stream", params=QUERY).status_code != 302
+
+
 def test_routes(env):
     client, calls, _ = env
     assert client.post("/rest/stream", data=QUERY).status_code == 405

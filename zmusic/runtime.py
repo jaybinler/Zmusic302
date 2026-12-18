@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from .credentials import Vault
 from .settings import Failure, Settings, load
 from .storage import Store, digest
 
@@ -79,6 +80,7 @@ class Runtime:
         self.cfg = load(self.path)
         self.running = self.cfg.server
         self.start = time.time()
+        self.vault = Vault(folder)
         self.store = Store(folder)
         self.store.cleanup(self.cfg.log_days)
         self.locks = [asyncio.Lock() for _ in range(32)]
@@ -90,14 +92,19 @@ class Runtime:
     def snapshot(self):
         """返回无凭据的管理配置和重启提示。"""
         return dict(
+            account=self.vault.status(self.cfg.server.upstream),
             config=self.cfg.model_dump(),
             revision=self.generation,
             started=self.start,
             ports=[self.running.proxy_port, self.running.admin_port],
-            version="0.3.2",
+            version="0.3.3",
             permissions=_preflight(self.path),
             token_present=Path(self.cfg.tgtodrive.token_file).is_file(),
         )
+
+    def save_account(self, version, pair):
+        """仅更新音乐账号，避免普通配置修改或正在执行的扫描受影响。"""
+        return self.vault.change(self.cfg.server.upstream, version, pair, _replace)
 
     def save(self, payload, revision):
         """乐观锁避免覆盖其他管理员或手工编辑，端口变更需重启。"""

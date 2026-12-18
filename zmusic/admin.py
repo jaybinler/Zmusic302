@@ -17,7 +17,9 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import Field, ValidationError
 
 from .auth import Auth
+from .cdn import valid_rule
 from .cloud import validate
+from .credentials import MusicAuth
 from .diagnostics import diagnose, benchmark
 from .library import Command, Library
 from .scheduler import SERVICES, check, schedule
@@ -45,14 +47,20 @@ class Login(Model):
     change: str | None = Field(default=None, max_length=256)
 
 
-class Probe(Model):
+class Account(MusicAuth):
+    """账号操作与普通配置隔离，禁止附带上游地址。"""
+
+    action: Literal["save", "clear", "test"]
+    revision: str = Field(max_length=64)
+    version: str = Field(default="", max_length=64)
+
+
+class Probe(MusicAuth):
     """受限诊断参数，不接受任意上游 URL。"""
 
     action: Literal[
         "music", "tgtodrive", "drive", "song", "search", "directory", "benchmark"
     ]
-    user: str = Field(default="", max_length=128)
-    password: str = Field(default="", max_length=256)
     query: str = Field(default="", max_length=1024)
     ua: str = Field(default="ZMusic302", pattern=r"^[ -~]{1,512}$")
 
@@ -207,6 +215,21 @@ def admin_app(runtime, static=None):
         auth.sessions.pop(request.state.token, None)
         return {}
 
+    @app.post("/api/music-account")
+    async def music_account(data: Account):
+        if data.revision != runtime.generation:
+            raise Failure(409, "config_changed")
+        if data.action == "test":
+            if runtime.diagnostics.locked():
+                raise Failure(503, "busy")
+            async with runtime.diagnostics:
+                await library.test_account(*data.resolve(runtime))
+            return {"ok": True}
+        if data.saved or data.action == "clear" and (data.user or data.password):
+            raise Failure(400, "invalid_input")
+        pair = data.resolve(runtime) if data.action == "save" else None
+        return runtime.save_account(data.version, pair)
+
     @app.get("/api/config")
     async def config():
         return runtime.snapshot()
@@ -288,7 +311,9 @@ def admin_app(runtime, static=None):
             raise Failure(400, "invalid_target")
         if data.get("forget"):
             store.db.execute("DELETE FROM hosts WHERE host=?", (name,))
-        else:
+        elif not valid_rule(name):
+            raise Failure(400, "invalid_cdn_rule")
+        elif not name.startswith("*."):
             try:
                 await asyncio.wait_for(validate("https://" + name + "/", [name]), 5)
             except (ValueError, OSError):
@@ -303,6 +328,8 @@ def admin_app(runtime, static=None):
             raise Failure(503, "busy")
         try:
             async with runtime.diagnostics:
+                if data.action in ("song", "search", "benchmark"):
+                    data.user, data.password = data.resolve(runtime)
                 if data.action == "benchmark":
                     return await benchmark(runtime, data)
                 async with asyncio.timeout(runtime.cfg.server.timeout_seconds):
