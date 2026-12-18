@@ -121,6 +121,8 @@ def _pair(cells, left, right):
     if left not in cells or right not in cells:
         return "无法比较"
     x, y = cells[left], cells[right]
+    if not x and not y:
+        return "双方缺失"
     if x == y:
         return "一致"
     if not x:
@@ -132,6 +134,9 @@ def _pair(cells, left, right):
 
 def analyze(db, cmd):
     """一次按曲目去重，按字段配对统计。仅为展开字段返回明细。"""
+    from . import rules, quality as comparisons
+
+    layers = Counter()
     stats = defaultdict(lambda: defaultdict(Counter))
     pairs = defaultdict(Counter)
     assets = defaultdict(Counter)
@@ -173,7 +178,7 @@ def analyze(db, cmd):
         for row in compare(values):
             field, cells = row["field"], row["cells"]
             common = all(s in cells for s in cmd.sources)
-            pair = _pair(cells, "search3", "getSong")
+            pair = "不适用" if field == "lyrics" else _pair(cells, "search3", "getSong")
             candidate = False
             conflict = False
             if common and cells:
@@ -193,15 +198,16 @@ def analyze(db, cmd):
                 ):
                     pair = "异常数值"
                 pairs[field][pair] += 1
-                if quality(field, cells.get("原曲")) == "有效" and "getSong" in cells:
-                    candidate = quality(field, cells["getSong"]) == "缺失" and not (
-                        field == "coverArt" and res.get("内嵌封面") != "可用"
-                    )
-                    conflict = (
-                        field != "coverArt"
-                        and quality(field, cells["getSong"]) == "有效"
-                        and cells["原曲"] != cells["getSong"]
-                    )
+                origin, target = cells.get("原曲"), cells.get("getSong")
+                candidate = rules.safe_candidate(field, origin, target) and (
+                    field != "coverArt" or res.get("内嵌封面") == "可用"
+                )
+                if field in rules.FIELDS:
+                    layer = comparisons.assessment(field, origin, target)["layer"]
+                    conflict = bool(layer)
+                    if layer:
+                        layers[layer] += 1
+                        pairs[field][layer] += 1
                 candidates += int(candidate)
                 conflicts += int(conflict)
                 any_candidate |= candidate
@@ -214,7 +220,7 @@ def analyze(db, cmd):
                 or cmd.source == "冲突"
                 and conflict
                 or cmd.source == "接口差异"
-                and pair not in ("一致", "无法比较")
+                and pair not in ("一致", "双方缺失", "不适用", "无法比较")
                 or cmd.source == "未验证"
                 and (not common or pair == "无法比较")
                 or cmd.source == "异常"
@@ -247,6 +253,7 @@ def analyze(db, cmd):
         "lyrics": lyrics,
         "candidates": candidates,
         "tracks": tracks,
+        "layers": layers,
         "conflicts": conflicts,
         "details": details[cmd.page * 40 : cmd.page * 40 + 40],
         "count": len(details),

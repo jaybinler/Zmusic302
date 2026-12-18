@@ -478,6 +478,10 @@ export function Differences({
           <option value="">全部类别</option>
           {[
             "完全一致",
+            "双方缺失",
+            "候选侧缺失",
+            "编码还原一致",
+            "待核实候选",
             "标准化后一致",
             "可接受差异",
             "可补全",
@@ -493,7 +497,7 @@ export function Differences({
         </select>
         <Download query={{ ...query, name: "differences" }} />
       </div>
-      <p>比较值仅用于复核。时长按秒比较，暂用 1 秒容差。不会写回曲目。</p>
+      <p>比较值仅用于复核。时长按秒比较，采用 1 秒容差。不会写回曲目。</p>
       {data && (
         <>
           <div className="lib-scroll">

@@ -29,7 +29,7 @@ def record(db, task, sid, item):
     """每个阶段独立登记，绝不写入签名地址。"""
     states = item.get("stages", {}).copy()
     for src in item["values"]:
-        if src not in ("资源", "文件序号", "歌词指纹"):
+        if src not in ("资源", "文件序号", "歌词指纹", "搜索证据", "标签证据"):
             states[src] = "成功"
     for k, v in item["values"].get("资源", {}).items():
         states.setdefault(k, v)
@@ -144,6 +144,7 @@ def retry(db, cmd, scope, approved):
 def _plan(kind, options, rows):
     opts = {k: options.get(k, False) for k in ("local", "sidecars")}
     opts["part"] = options.get("part", "both")
+    opts["inspect_id3"] = bool(options.get("inspect_id3", False))
     if kind not in ("tags", "probe", "companions", "search"):
         kind = "full"
     stages = {r["stage"] for r in rows}
@@ -312,7 +313,11 @@ def export(db, cmd):
 
     from . import investigation, quality
 
-    if cmd.name == "issues":
+    if cmd.name == "quality":
+        from .review import overview
+
+        rows = overview(db, cmd, True)
+    elif cmd.name == "issues":
         rows = issues(db, cmd, True)
     elif cmd.name == "differences":
         rows = quality.differences(db, cmd, True)
@@ -361,6 +366,9 @@ def export(db, cmd):
         for raw, normalized in (("left", "a"), ("right", "b")):
             if raw in row and safe(raw, row[raw]) == "已隐藏":
                 row[normalized] = "已隐藏"
+                for name in ("candidate", "effective"):
+                    if name in row:
+                        row[name] = "已隐藏"
     return [
         dict(
             partition=cmd.scope[:10],

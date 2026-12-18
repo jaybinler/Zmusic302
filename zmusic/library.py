@@ -12,7 +12,7 @@ import httpx
 from mutagen import MutagenError
 from pydantic import Field
 
-from . import audit, cloud, companions, quality, tags
+from . import audit, cloud, companions, quality, review as corrections, tags
 from . import investigation as inv
 from .catalog import FIELDS, Catalog, _put, clean, detail
 from .credentials import MusicAuth
@@ -66,7 +66,12 @@ class Command(MusicAuth):
         "covers",
         "export",
         "stages",
+        "corrections",
+        "reparse",
+        "undo_corrections",
+        "review_decision",
     ]
+    inspect_id3: bool = False
     stage: str = ""
     reason: str = ""
     fmt: str = ""
@@ -274,7 +279,7 @@ async def _resources(client, auth, song, extra=None, errors=None):
     return out
 
 
-async def _search(client, auth, song):
+async def _search(client, auth, song, trace=None):
     title = str(song.get("title") or "")
     normalized = quality.title_query(title)
     queries = dict.fromkeys(
@@ -290,6 +295,15 @@ async def _search(client, auth, song):
             if calls:
                 await asyncio.sleep(0.2)
             calls += 1
+            if trace is not None:
+                safe = (
+                    query[:128]
+                    if not re.search(
+                        r"(?i)([:/\\]|token=|password=|cookie|sig=)", query
+                    )
+                    else "已隐藏"
+                )
+                trace.append(f"关键词 {safe} · 偏移 {offset} · 请求异常")
             result = await _request(
                 client,
                 auth,
@@ -302,6 +316,19 @@ async def _search(client, auth, song):
             )
             rows = result["searchResult3"].get("song", [])
             page = tuple(str(x["id"]) for x in rows)
+            if trace is not None:
+                status = (
+                    "无结果"
+                    if not page
+                    else "重复页"
+                    if page in seen
+                    else "ID 命中"
+                    if _sid(song) in page
+                    else "同名异曲"
+                    if any(x.get("title") == title for x in rows)
+                    else "其他结果"
+                )
+                trace[-1] = f"关键词 {safe} · 偏移 {offset} · {len(page)} 条 · {status}"
             if not page or page in seen:
                 break
             seen.add(page)
@@ -378,6 +405,13 @@ class Library:
     async def execute(self, cmd):
         """管理端唯一命令入口，互斥保护启动与恢复。"""
         a = cmd.action
+        if a == "corrections":
+            return await self.db(corrections.overview, cmd)
+        if a in ("reparse", "undo_corrections", "review_decision"):
+            async with self.control:
+                if self.job and not self.job.done():
+                    raise Failure(409, "busy")
+                return await self.db(corrections.overview, cmd)
         if a == "issues":
             info = await self.db(audit.issues, cmd)
             for row in info["hosts"]:
@@ -493,6 +527,7 @@ class Library:
                 raise Failure(400, "invalid_input")
             self.options = {
                 "local": cmd.local,
+                "inspect_id3": cmd.inspect_id3,
                 "sidecars": cmd.sidecars or a == "companions",
                 "part": cmd.part,
                 "range": "跨页筛选" if cmd.batch else "指定曲目" if cmd.ids else "全库",
@@ -602,7 +637,9 @@ class Library:
         if not await self.db(_put, scope, sid, source, current, identity):
             raise Failure(409, "identity_changed")
         self.record["values"][source] = (
-            dict(data) if source in ("资源", "歌词指纹") else clean(data)
+            dict(data)
+            if source in ("资源", "歌词指纹", "标签证据", "搜索证据")
+            else clean(data)
         )
         return True
 
@@ -613,6 +650,7 @@ class Library:
             base_url="http://gateway",
         ) as gateway:
             resources = {}
+            traces = {}
             for label, c in (("直连", client), ("网关", gateway)):
                 if not search_only:
                     extra = {}
@@ -640,7 +678,8 @@ class Library:
                         )
                 stage = label + " search3"
                 try:
-                    hit, outcome = await _search(c, auth, song)
+                    traces[label] = []
+                    hit, outcome = await _search(c, auth, song, traces[label])
                     await self._save(
                         scope,
                         sid,
@@ -652,6 +691,12 @@ class Library:
                 except READ_ERRORS as exc:
                     resources[stage] = _error(exc)
                     self.record["errors"][stage] = _error(exc)
+            await self._save(
+                scope,
+                sid,
+                "搜索证据",
+                {k: "；".join(v) or "无查询词" for k, v in traces.items()},
+            )
             if search_only:
                 await self._merge(
                     scope, sid, "资源", resources, ["直连 search3", "网关 search3"]
@@ -751,13 +796,15 @@ class Library:
                 "原曲",
                 "资源",
                 "歌词指纹",
+                "标签证据",
+                "搜索证据",
                 "网关详情",
                 "网关搜索",
                 "search3",
                 "getSong",
             )
         elif kind == "tags":
-            await self._invalidate(scope, sid, "原曲")
+            await self._invalidate(scope, sid, "原曲", "标签证据")
 
         if hit:
             if kind == "incremental":
@@ -789,7 +836,7 @@ class Library:
         )
         await self._save(scope, sid, "文件序号", {"track": match[1]} if match else {})
         if kind == "search":
-            await self._invalidate(scope, sid, "search3", "网关搜索")
+            await self._invalidate(scope, sid, "search3", "网关搜索", "搜索证据")
             await self._investigate(cfg, scope, client, auth, song, True)
             return
         if kind == "companions":
@@ -818,9 +865,10 @@ class Library:
         if ext not in ("mp3", "flac", "m4a"):
             raise Failure(422, "unsupported_format")
         local = self.options["local"]
+        extra = (True,) if self.options.get("inspect_id3") else ()
         if local:
             values = await asyncio.to_thread(
-                companions.local_tags, path, size, ext, meter
+                companions.local_tags, path, size, ext, meter, *extra
             )
         else:
             deadline = time.monotonic() + 30
@@ -830,9 +878,15 @@ class Library:
                 await cloud.validate(url, cfg.playback.cdn_hosts)
             await self._checkpoint(cfg)
             values = await asyncio.to_thread(
-                tags.extract, url, size, ext, meter, deadline
+                tags.extract, url, size, ext, meter, deadline, *extra
+            )
+        evidence = values.pop("_evidence", {})
+        if "duration" not in values:
+            evidence["duration"] = (
+                "首段未取得可靠 MPEG 时长" if ext == "mp3" else "容器无可用时长"
             )
         await self._save(scope, sid, "原曲", values, _identity(song))
+        await self._save(scope, sid, "标签证据", evidence)
         if not set(values) - {"duration"}:
             self.record["state"] = "无标签"
         resources = self.record["values"].get("资源", {}).copy()

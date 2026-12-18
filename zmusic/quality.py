@@ -4,12 +4,13 @@ import json
 import re
 import unicodedata
 from collections import Counter, defaultdict
-from datetime import date
+from decimal import Decimal
 from functools import lru_cache
 
 from opencc import OpenCC
 
-from .catalog import quality
+from . import rules
+from .rules import number as _number
 from .settings import Failure
 from .storage import digest
 
@@ -24,28 +25,6 @@ def title_query(value):
     return re.sub(
         r"^\s*\d{1,3}\s*[.、_-]\s*(?=\D)", "", unicodedata.normalize("NFKC", value)
     ).strip()
-
-
-def _number(key, text):
-    if len(text) > 32:
-        return ""
-    if key == "year":
-        match = re.fullmatch(r"(\d{4})(?:[-/.年]\d{1,2}(?:[-/.月]\d{1,2}日?)?)?", text)
-        if match:
-            try:
-                date(*map(int, (re.findall(r"\d+", text) + ["1", "1"])[:3]))
-            except ValueError:
-                return ""
-            return match[1]
-    if key in ("track", "discNumber"):
-        m = re.fullmatch(r"(\d+)(?:\s*/\s*(\d+))?", text)
-        if m and (not m[2] or int(m[1]) <= int(m[2])):
-            return str(int(m[1]))
-    if key == "duration":
-        m = re.fullmatch(r"(?:(\d+):)?(\d+(?:\.\d+)?)(?:s|秒)?", text)
-        if m and (not m[1] or float(m[2]) < 60):
-            return str(int(m[1] or 0) * 60 + float(m[2]))
-    return ""
 
 
 @lru_cache(maxsize=4096)
@@ -83,35 +62,68 @@ def classify(key, left, right):
     a, ra = normalize(key, left)
     b, rb = normalize(key, right)
     rule = "、".join(dict.fromkeys(ra + rb))
-    if any(
-        raw and (not val or val in ("0", "0.0") or key == "year" and int(val) < 1000)
-        for raw, val in ((left, a), (right, b))
+    _, confidence, hint = rules.inspect_field(key, left, right)
+    if not left and not right:
+        label = "双方缺失"
+    elif key in rules.NUMERIC and any(
+        x and rules.validity(key, x) != "有效" for x in (left, right)
     ):
-        label, rule = "疑似错误", "零值或格式异常"
+        label, rule = "疑似错误", hint or "零值或格式异常"
     elif left == right:
         label = "完全一致"
+    elif confidence == "高":
+        label, a, rule = "编码还原一致", b, hint
     elif not right:
-        label = "可补全"
+        label, rule = ("待核实候选", hint) if hint else ("可补全", rule)
     elif not left:
-        label, rule = "需要人工复核", "候选来源缺失"
+        label, rule = "候选侧缺失", "候选来源缺失"
     elif (
         key in ("track", "discNumber")
         and "/" in left
         and "/" in right
-        and left.split("/")[-1].strip() != right.split("/")[-1].strip()
+        and int(left.split("/")[-1]) != int(right.split("/")[-1])
     ):
         label, rule = "需要人工复核", "总数不一致"
-    elif a == b:
+    elif key == "duration" and Decimal(a) == Decimal(b) or a == b and a and not hint:
         label = "标准化后一致"
-    elif key == "duration" and abs(float(a) - float(b)) <= 1:
-        label, rule = "可接受差异", "相差不超过 1 秒（暂定）"
+    elif key == "duration" and abs(Decimal(a) - Decimal(b)) <= 1:
+        label, rule = "可接受差异", "相差不超过 1 秒"
     elif key in ("title", "album") and set(
         re.findall("live|现场|remaster|重制|翻唱|伴奏|demo|原版", a)
     ) != set(re.findall("live|现场|remaster|重制|翻唱|伴奏|demo|原版", b)):
         label, rule = "版本冲突", "版本特征不同"
     else:
         label = "需要人工复核"
+        rule = hint or rule or "值不同"
     return label, a, b, rule
+
+
+def assessment(key, left, right):
+    """在相同证据上同时标明旧版原始冲突和本版去向。"""
+    left, right = (str(x) if x is not None else None for x in (left, right))
+    label, a, b, rule = classify(key, left, right)
+    raw = (
+        left != right
+        and rules.legacy_valid(key, left)
+        and rules.legacy_valid(key, right)
+    )
+    layer = ""
+    if raw:
+        layer = {
+            "编码还原一致": "编码还原",
+            "标准化后一致": "格式一致",
+            "可接受差异": "时长容差",
+        }.get(label, "待复核")
+    return {
+        "field": key,
+        "left": left,
+        "right": right,
+        "a": a,
+        "b": b,
+        "label": label,
+        "rule": rule,
+        "layer": layer,
+    }
 
 
 def differences(db, cmd, export=False):
@@ -130,16 +142,7 @@ def differences(db, cmd, export=False):
     for sid, v, _, state, _ in _samples(db, cmd):
         if state in ("待处理", "跳过", "待确认"):
             continue
-        for k in (
-            "title",
-            "artist",
-            "album",
-            "albumArtist",
-            "duration",
-            "year",
-            "track",
-            "discNumber",
-        ):
+        for k in rules.FIELDS:
             if cmd.missing and k != cmd.missing:
                 continue
 
@@ -154,21 +157,10 @@ def differences(db, cmd, export=False):
                 return v[src].get(k, "")
 
             l, r = read(cmd.source), read(cmd.target)
-            label, a, b, rule = classify(k, l, r)
-            counts[label] += 1
-            if not cmd.reason or cmd.reason == label:
-                rows.append(
-                    {
-                        "sid": sid,
-                        "field": k,
-                        "left": l,
-                        "right": r,
-                        "a": a,
-                        "b": b,
-                        "label": label,
-                        "rule": rule,
-                    }
-                )
+            row = assessment(k, l, r)
+            counts[row["label"]] += 1
+            if not cmd.reason or cmd.reason == row["label"]:
+                rows.append(dict(sid=sid, **row))
     return (
         rows
         if export
@@ -247,10 +239,8 @@ def insights(db, cmd):
         for row in compare(v):
             c = row["cells"]
             k = row["field"]
-            if (
-                quality(k, c.get("原曲")) == "有效"
-                and c.get("getSong") == ""
-                and (k != "coverArt" or res.get("内嵌封面") == "可用")
+            if rules.safe_candidate(k, c.get("原曲"), c.get("getSong")) and (
+                k != "coverArt" or res.get("内嵌封面") == "可用"
             ):
                 totals["可补全字段"] += 1
                 possible = True
@@ -273,7 +263,7 @@ def insights(db, cmd):
     }
 
 
-def sequences(db, cmd):
+def sequences(db, cmd, *, all_rows=False):
     """保持专辑与碟号边界，不按名称自动认定归属。"""
     groups = defaultdict(list)
     for row in db.execute(
@@ -295,6 +285,7 @@ def sequences(db, cmd):
                 "title": v.get("title"),
                 "album": v.get("album"),
                 "disc": v.get("discNumber"),
+                "verified": "getSong" in obs and "search3" in obs,
                 "refs": refs,
                 "prefix": obs.get("文件序号", {}).get("track"),
             }
@@ -308,8 +299,13 @@ def sequences(db, cmd):
         ordered = len(group) > 1 and nums == list(map(str, range(1, len(group) + 1)))
         for r, n in zip(group, nums):
             flags = []
-            if not r["refs"][2] and r["refs"][1]:
+            if r["verified"] and not r["refs"][2] and r["refs"][1]:
                 flags.append("详情缺失")
+            for source, value in (("文件序号", r["prefix"]), ("原曲", r["refs"][0])):
+                if n and value:
+                    flags.append(
+                        source + ("相符" if n == _number("track", value) else "不符")
+                    )
             if n and counts[n] > 1:
                 flags.append("重复")
             if r["refs"][1] and (not n or not 0 < int(n) <= 999):
@@ -321,10 +317,12 @@ def sequences(db, cmd):
             if not r["disc"]:
                 flags.append("碟号未知")
             rows.append(dict(**r, flags=flags))
+    if all_rows:
+        return rows
     return {"total": len(rows), "rows": rows[cmd.page * 40 : cmd.page * 40 + 40]}
 
 
-def covers(db, cmd):
+def covers(db, cmd, *, targets_only=False):
     """仅允许有可靠专辑标识或人工确认的同分区关联提供图片。"""
     groups = defaultdict(dict)
     targets = []
@@ -359,6 +357,8 @@ def covers(db, cmd):
         for s, a, n in targets
         if any(ref[0] != s for ref in groups[a].values())
     ]
+    if targets_only:
+        return {s: a for s, a, _ in rows}
     result = []
     for sid, album, name in rows[cmd.page * 8 : cmd.page * 8 + 8]:
         refs = [ref for ref in groups[album].values() if ref[0] != sid]

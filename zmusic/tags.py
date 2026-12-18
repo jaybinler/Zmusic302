@@ -111,7 +111,51 @@ class Ranges(io.RawIOBase):
         return bytes(out)
 
 
-def parse(stream, ext):
+def _sources(stream, names, keys):
+    """只读取受限流中的标签区，保留格式和长度，不保存标签字节。"""
+    stream.seek(0)
+    try:
+        v2 = ID3(stream, load_v1=False)
+    except ID3NoHeaderError:
+        v2 = {}
+    stream.seek(0, 2)
+    if stream.tell() >= 128:
+        stream.seek(-128, 2)
+        tail = stream.read(128)
+    else:
+        tail = b""
+    v1 = tail.startswith(b"TAG")
+    result = {
+        "格式": (
+            "ID3v2." + str(v2.version[1]) if hasattr(v2, "version") else "未检出 ID3v2"
+        )
+        + (" · ID3v1" if v1 else " · 未检出 ID3v1")
+    }
+    for key, name in zip(keys, names):
+        frame = v2.get(name)
+        notes = []
+        if frame is not None:
+            enc = getattr(frame, "encoding", None)
+            notes.append(
+                f"ID3v2 {name} · {getattr(enc, 'name', enc)} · {len(str(frame))} 字符"
+            )
+        if v1 and key in ("title", "artist", "album", "year", "track"):
+            part = {
+                "title": tail[3:33],
+                "artist": tail[33:63],
+                "album": tail[63:93],
+                "year": tail[93:97],
+                "track": tail[126:127] if tail[125] == 0 else b"",
+            }[key]
+            body = part.rstrip(b"\x00 ")
+            if body:
+                notes.append(f"ID3v1 · {len(body)}/{len(part)} 字节 · 无编码声明")
+        if notes:
+            result[key] = "优先 " + "；另有 ".join(notes)
+    return result
+
+
+def parse(stream, ext, inspect_id3=False):
     """只返回可比较的标签和限长预览，不将二进制放进曲目列表。"""
     keys = (
         "title",
@@ -192,6 +236,8 @@ def parse(stream, ext):
                 raise Failure(422, "invalid_audio") from None
     elif audio.info.length:
         result["duration"] = str(round(audio.info.length))
+    if inspect_id3 and ext == "mp3":
+        result["_evidence"] = _sources(stream, names, keys)
     if timed_lyrics:
         result["lyrics"] = timed_lyrics
     if images:
@@ -217,7 +263,7 @@ def parse(stream, ext):
     return result
 
 
-def extract(url, size, ext, meter, deadline):
+def extract(url, size, ext, meter, deadline, inspect_id3=False):
     """仅在本次调用中使用签名地址，拒绝重定向和代理。"""
     with httpx.Client(trust_env=False, follow_redirects=False) as client:
-        return parse(Ranges(client, url, size, meter, deadline), ext)
+        return parse(Ranges(client, url, size, meter, deadline), ext, inspect_id3)

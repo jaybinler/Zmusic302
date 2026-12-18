@@ -85,14 +85,16 @@ def _local(path):
     return target
 
 
-def local_tags(path, size, ext, meter):
+def local_tags(path, size, ext, meter, inspect_id3=False):
     """只读挂载按 115 映射的相对路径定位，复用区间预算。"""
     file = _local(path)
     if not file.is_file() or file.stat().st_size != size:
         raise Failure(409, "file_mismatch")
     with file.open("rb") as stream:
         return tags.parse(
-            tags.Ranges(None, stream, size, meter, time.monotonic() + 30), ext
+            tags.Ranges(None, stream, size, meter, time.monotonic() + 30),
+            ext,
+            inspect_id3,
         )
 
 

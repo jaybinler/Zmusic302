@@ -6,6 +6,7 @@ import threading
 import time
 from contextlib import closing
 
+from .rules import validity as quality
 from .settings import Failure
 from .storage import digest
 
@@ -57,22 +58,6 @@ CREATE INDEX work_sid ON work(sid,task);
 PRAGMA user_version=3;
 COMMIT;
 """
-
-
-def quality(key, value):
-    """按字段解释零值与无效数值，保留原值。"""
-    if value is None or not str(value).strip():
-        return "缺失"
-    if key in ("duration", "year", "discNumber", "track"):
-        try:
-            num = int(str(value).split("/")[0])
-        except ValueError:
-            return "无效"
-        if num == 0:
-            return "零值"
-        if num < 0 or key == "year" and not 1000 <= num <= 9999:
-            return "无效"
-    return "有效"
 
 
 def clean(song):
@@ -145,7 +130,11 @@ def _put(db, scope, sid, source, value, identity=None, seen=None):
         db.execute("DELETE FROM assets WHERE track=?", (tid,))
         if value.get("preview"):
             db.execute("INSERT INTO assets VALUES(?,?)", (tid, value["preview"]))
-    data = clean(value) if source not in ("资源", "歌词指纹") else value
+    data = (
+        clean(value)
+        if source not in ("资源", "歌词指纹", "标签证据", "搜索证据")
+        else value
+    )
     if source in ("音流", "极音乐界面"):
         data.update({k: "" for k, v in value.items() if not v})
     db.execute(
@@ -204,7 +193,7 @@ def _put(db, scope, sid, source, value, identity=None, seen=None):
 
 def _check(db):
     if (
-        db.execute("PRAGMA user_version").fetchone()[0] not in (1, 2, 3, 4)
+        db.execute("PRAGMA user_version").fetchone()[0] not in (1, 2, 3, 4, 5)
         or db.execute("PRAGMA integrity_check").fetchone()[0] != "ok"
         or db.execute("PRAGMA foreign_key_check").fetchone()
     ):
@@ -220,6 +209,9 @@ def _check(db):
         "failures",
     ):
         db.execute(f"SELECT 1 FROM {name} LIMIT 1")
+    if db.execute("PRAGMA user_version").fetchone()[0] == 5:
+        for name in ("correction_runs", "corrections", "run_items"):
+            db.execute(f"SELECT 1 FROM {name} LIMIT 1")
 
 
 class Catalog:
@@ -239,7 +231,7 @@ class Catalog:
                 db.row_factory = sqlite3.Row
                 db.execute("PRAGMA foreign_keys=ON")
                 version = db.execute("PRAGMA user_version").fetchone()[0]
-                if version in (1, 2, 3):
+                if version in (1, 2, 3, 4):
                     self.maintain(db, "backup", "")
                 if version == 0:
                     db.executescript(SCHEMA)
@@ -254,7 +246,12 @@ class Catalog:
                     from .audit import MIGRATION
 
                     db.executescript(MIGRATION)
-                elif version != 4:
+                    version = 4
+                if version == 4:
+                    from .review import MIGRATION as upgrade
+
+                    db.executescript(upgrade)
+                elif version != 5:
                     raise Failure(409, "invalid_library")
                 if not self.started:
                     db.execute(
@@ -379,7 +376,7 @@ class Catalog:
             ],
             "tasks": tasks,
             "bytes": self.path.stat().st_size,
-            "version": 4,
+            "version": 5,
             "backups": sorted(
                 [
                     p.name

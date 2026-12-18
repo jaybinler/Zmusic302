@@ -7,6 +7,7 @@ import type { Snapshot } from "./api";
 import { RefreshCw, DatabaseBackup, ScanSearch } from "lucide-react";
 
 import { Audit, Cleanup, Differences } from "./audit";
+import { Corrections } from "./corrections";
 import { Insights } from "./insights";
 const fields: Record<string, string> = {
   title: "曲名",
@@ -188,6 +189,19 @@ function EvidenceView({
           <pre>{JSON.stringify(v, null, 2)}</pre>
         </details>
       ))}
+      {["标签证据", "搜索证据"].map(
+        (k) =>
+          d.values[k] && (
+            <details key={k}>
+              <summary>{k}</summary>
+              {Object.entries(d.values[k]).map(([name, value]) => (
+                <p key={name}>
+                  {fields[name] || name} · {value}
+                </p>
+              ))}
+            </details>
+          ),
+      )}
       {d.values["伴随"]?.lyrics && (
         <details>
           <summary>伴随歌词</summary>
@@ -274,6 +288,7 @@ export function Library({
     [detail, T] = useState<{ track: Track; d: Evidence }>(),
     [source, Source] = useState(""),
     [local, Local] = useState(false),
+    [inspectId3, Inspect] = useState(false),
     [sidecars, Sidecars] = useState(false),
     [tab, B] = useState("曲目");
   const [sample, setSample] = useState("");
@@ -360,6 +375,7 @@ export function Library({
       ...music.auth,
       local,
       sidecars,
+      inspect_id3: inspectId3 && ["probe", "tags"].includes(action),
       batch,
       token,
       name,
@@ -427,6 +443,7 @@ export function Library({
           "扫描任务",
           "失败排查",
           "调查报告",
+          "标签修正",
           "冲突复核",
           "专辑复核",
           "资料库维护",
@@ -471,6 +488,14 @@ export function Library({
         ))}
       </section>
       {tab === "质量总览" && <Insights key={scope} scope={scope} open={B} />}
+      {tab === "标签修正" && (
+        <Corrections
+          key={scope}
+          scope={scope}
+          fields={fields}
+          busy={data.active}
+        />
+      )}
       {tab === "冲突复核" && (
         <Differences
           key={scope}
@@ -703,6 +728,14 @@ export function Library({
                   onChange={(e) => Sidecars(e.target.checked)}
                 />{" "}
                 读取同目录歌词与封面
+              </label>
+              <label>
+                <input
+                  type="checkbox"
+                  checked={inspectId3}
+                  onChange={(e) => Inspect(e.target.checked)}
+                />
+                核查 ID3 来源（MP3 标签读取与对照调查）
               </label>
             </div>
             <p>

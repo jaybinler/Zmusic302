@@ -99,6 +99,9 @@ export function Insights({
               首。封面以直连接口实测为准。歌词按来源去重。
             </p>
           </Panel>
+          <Button variant="outline" onClick={() => open("标签修正")}>
+            查看修正前后对比与补全需求
+          </Button>
           <Panel title="近期详情字段缺失趋势">
             <p>
               按任务时间展示 getSong 有效样本，样本不同的任务不计算改善幅度。

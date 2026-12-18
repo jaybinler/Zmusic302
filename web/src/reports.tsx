@@ -29,6 +29,7 @@ type Data = {
   candidates: number;
   lyrics: number;
   conflicts: number;
+  layers: Counts;
   details: Row[];
   count: number;
 };
@@ -166,12 +167,13 @@ export function Reports({
           <Panel title={"入选 " + data.total + " 首"}>
             <p>
               原曲可补全 <strong>{data.tracks}</strong> 首 · {data.candidates}{" "}
-              个字段　原曲与详情冲突 {data.conflicts} 个字段　已找到歌词{" "}
-              {data.lyrics} 首
+              个字段　原始冲突 {data.conflicts} 个字段　已找到歌词 {data.lyrics}{" "}
+              首
             </p>
             <small>
-              排除原因　{labels(data.excluded)}　可补全仅统计 getSong
-              已确认缺失且原曲有效的字段。
+              原始冲突按 v0.3.3 口径 · {labels(data.layers) || "无"}。排除原因　
+              {labels(data.excluded)}　可补全仅统计 getSong
+              已确认缺失且原曲有效的字段，未核实的乱码候选单独隔离。
             </small>
           </Panel>
           {field && (
