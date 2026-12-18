@@ -6,7 +6,7 @@ import threading
 import time
 from contextlib import closing
 
-from .rules import validity as quality
+from .rules import validity as quality  # noqa: F401 - public compatibility alias
 from .settings import Failure
 from .storage import digest
 
@@ -193,7 +193,7 @@ def _put(db, scope, sid, source, value, identity=None, seen=None):
 
 def _check(db):
     if (
-        db.execute("PRAGMA user_version").fetchone()[0] not in (1, 2, 3, 4, 5)
+        db.execute("PRAGMA user_version").fetchone()[0] not in (1, 2, 3, 4, 5, 6)
         or db.execute("PRAGMA integrity_check").fetchone()[0] != "ok"
         or db.execute("PRAGMA foreign_key_check").fetchone()
     ):
@@ -209,7 +209,9 @@ def _check(db):
         "failures",
     ):
         db.execute(f"SELECT 1 FROM {name} LIMIT 1")
-    if db.execute("PRAGMA user_version").fetchone()[0] == 5:
+    if db.execute("PRAGMA user_version").fetchone()[0] == 6:
+        db.execute("SELECT 1 FROM correction_history LIMIT 1")
+    if db.execute("PRAGMA user_version").fetchone()[0] >= 5:
         for name in ("correction_runs", "corrections", "run_items"):
             db.execute(f"SELECT 1 FROM {name} LIMIT 1")
 
@@ -231,7 +233,7 @@ class Catalog:
                 db.row_factory = sqlite3.Row
                 db.execute("PRAGMA foreign_keys=ON")
                 version = db.execute("PRAGMA user_version").fetchone()[0]
-                if version in (1, 2, 3, 4):
+                if version in (1, 2, 3, 4, 5):
                     self.maintain(db, "backup", "")
                 if version == 0:
                     db.executescript(SCHEMA)
@@ -251,7 +253,14 @@ class Catalog:
                     from .review import MIGRATION as upgrade
 
                     db.executescript(upgrade)
-                elif version != 5:
+                    version = 5
+                if version == 5:
+                    db.executescript("""BEGIN;
+                    ALTER TABLE corrections ADD COLUMN evidence_hash TEXT;
+                    CREATE TABLE correction_history(id INTEGER PRIMARY KEY,scope TEXT NOT NULL,prior INTEGER REFERENCES correction_runs,run INTEGER REFERENCES correction_runs);
+                    PRAGMA user_version=6;
+                    COMMIT;""")
+                elif version != 6:
                     raise Failure(409, "invalid_library")
                 if not self.started:
                     db.execute(
@@ -376,7 +385,7 @@ class Catalog:
             ],
             "tasks": tasks,
             "bytes": self.path.stat().st_size,
-            "version": 5,
+            "version": 6,
             "backups": sorted(
                 [
                     p.name

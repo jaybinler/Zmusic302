@@ -82,7 +82,7 @@ def test_v2_backup_and_restore(cat):
         db.execute("INSERT INTO tracks(scope,sid,summary) VALUES('a','old','{}')")
         db.execute("INSERT INTO tasks(kind,scope) VALUES('probe','a')")
     result = cat.run(cat.overview, "a", "", "", False, 0)
-    assert result["version"] == 5 and len(result["backups"]) == 1
+    assert result["version"] == 6 and len(result["backups"]) == 1
     with pytest.raises(Failure):
         cat.run(inv.analyze, library.Command(action="report", scope="a", latest=True))
     cat.run(catalog._put, "a", "2", "getSong", {"title": "new"})
@@ -270,6 +270,7 @@ def test_partial_search_keeps_tag_success_and_previous(cat, monkeypatch):
 
 def test_115_siblings_without_cookie_leak(monkeypatch):
     import httpx
+
     from zmusic import cloud
 
     cfg = load("config.example.yaml")
@@ -325,10 +326,12 @@ def test_115_siblings_without_cookie_leak(monkeypatch):
 
 
 def test_resume_and_playback(cat, monkeypatch):
-    from zmusic import gateway
-    import httpx
-    from zmusic.runtime import Runtime
     from pathlib import Path
+
+    import httpx
+
+    from zmusic import gateway
+    from zmusic.runtime import Runtime
 
     config = cat.path.parent / "config.yaml"
     config.write_bytes(Path("config.example.yaml").read_bytes())
@@ -381,7 +384,7 @@ def test_resume_and_playback(cat, monkeypatch):
             transport=httpx.ASGITransport(app=app), base_url="http://localhost"
         ) as c:
             r = await c.get(
-                "/rest/stream", params=dict(u="u", s="s", t="t", v="v", c="c", id="1")
+                "/rest/stream", params={"u": "u", "s": "s", "t": "t", "v": "v", "c": "c", "id": "1"}
             )
             assert r.status_code == 302 and not r.content
         release.set()
@@ -415,7 +418,7 @@ def test_retry_only_failed_and_count_bytes(cat, monkeypatch):
     monkeypatch.setattr(lib, "_item", item)
 
     async def go():
-        params = dict(scope=scope, user="u", password="tmp")
+        params = {"scope": scope, "user": "u", "password": "tmp"}
         task = await lib.execute(
             library.Command(action="tags", ids=["1", "2"], **params)
         )
@@ -430,7 +433,8 @@ def test_retry_only_failed_and_count_bytes(cat, monkeypatch):
 
 
 def test_synced_and_multiple_images():
-    from mutagen.id3 import ID3, APIC, SYLT
+    from mutagen.id3 import APIC, ID3, SYLT
+
     from zmusic import tags
 
     text = ID3()

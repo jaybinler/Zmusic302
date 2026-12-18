@@ -5,6 +5,7 @@ import io
 import time
 
 import httpx
+from mutagen import MutagenError
 from mutagen.flac import FLAC
 from mutagen.id3 import ID3, ID3NoHeaderError
 from mutagen.mp3 import BitrateMode, HeaderNotFoundError, MPEGInfo
@@ -16,6 +17,15 @@ from .settings import Failure
 LIMIT = 8 * 1024**2
 BLOCK = 65536
 UA = "ZMusic302-Library"
+
+
+class Meter(list):
+    """沿用字节计数接口，向读取线程传递取消状态并回传诊断。"""
+
+    def __init__(self, cancelled):
+        super().__init__([0, 0])
+        self.cancelled = cancelled
+        self.probe = {}
 
 
 class Ranges(io.RawIOBase):
@@ -44,6 +54,8 @@ class Ranges(io.RawIOBase):
         return target
 
     def _block(self, start):
+        if isinstance(self.meter, Meter) and self.meter.cancelled():
+            raise Failure(409, "cancelled")
         if start in self.blocks:
             return self.blocks[start]
         count = min(BLOCK, self.length - start)
@@ -155,7 +167,124 @@ def _sources(stream, names, keys):
     return result
 
 
+def _signature(data):
+    if data.startswith(b"fLaC"):
+        return "flac"
+    if data[4:8] == b"ftyp":
+        return "m4a"
+    if data.startswith(b"RIFF") and data[8:12] == b"WAVE":
+        return "wav"
+    if data.startswith(b"OggS"):
+        return "ogg"
+    if data.startswith(b"ID3"):
+        return "id3"
+    try:
+        if not MPEGInfo(io.BytesIO(data)).sketchy:
+            return "mp3"
+    except HeaderNotFoundError:
+        pass
+    return "未知"
+
+
+def _audio_start(header):
+    if not header.startswith(b"ID3"):
+        return 0
+    if len(header) < 10 or max(header[6:10]) >= 128:
+        raise Failure(422, "invalid_audio_tags")
+    size = 10 + sum(v << (7 * i) for i, v in enumerate(reversed(header[6:10])))
+    if size > LIMIT:
+        raise Failure(422, "range_limit")
+    return size
+
+
+def _duration(stream, header, result, notes, has_tags):
+    stream.seek(0, 2)
+    size = stream.tell()
+    offset = _audio_start(header)
+    start = max(BLOCK - 512, offset)
+    for pos in (0, start):
+        if pos:
+            if pos >= size:
+                break
+            stream.seek(pos)
+            try:
+                data = stream.read(BLOCK)
+            except Failure as exc:
+                if exc.code != "range_limit":
+                    raise
+                notes["duration"] = "二次探测预算不足"
+                if not has_tags:
+                    raise
+                return
+            notes["探测"] += f" · 二次偏移 {pos} · 窗口 {len(data)} 字节"
+        else:
+            data = header
+        try:
+            info = MPEGInfo(io.BytesIO(data))
+        except HeaderNotFoundError:
+            continue
+        if info.sketchy or not info.bitrate:
+            notes["duration"] = "帧数或码率不可靠"
+            continue
+        if info.bitrate_mode == BitrateMode.UNKNOWN:
+            length = (size - pos - info.frame_offset) * 8 / info.bitrate
+        elif pos and pos != offset:
+            notes["duration"] = "非首帧无法验证变码率时长"
+            return
+        else:
+            length = info.length
+        if round(length) > 0:
+            result["duration"] = str(round(length))
+            notes.pop("duration", None)
+            notes["探测"] += f" · MPEG 帧 {pos + info.frame_offset}"
+        else:
+            notes["duration"] = "时长不足或无效"
+        return
+    notes.setdefault("duration", "探测范围内未找到 MPEG 帧")
+    if not has_tags and not header.startswith(b"ID3"):
+        raise Failure(422, "invalid_audio_no_frame")
+
+
 def parse(stream, ext, inspect_id3=False):
+    """识别容器并记录有限探测结果，网络、取消和预算错误按原类型传播。"""
+    meter = getattr(stream, "meter", None)
+    notes = {}
+    if isinstance(meter, Meter):
+        meter.probe = notes
+    try:
+        stream.seek(0)
+        header = stream.read(BLOCK)
+        fmt = _signature(header)
+        notes["探测"] = (
+            f"扩展名 {ext} · 文件头 {fmt} · 偏移 0 · 窗口 {len(header)} 字节"
+        )
+        if fmt not in ("未知", "id3", ext):
+            raise Failure(422, "invalid_audio_format_mismatch")
+        if ext == "mp3":
+            _audio_start(header)
+        stream.seek(0)
+        result = _parse(stream, ext, inspect_id3, header, notes)
+        if "duration" not in result:
+            notes.setdefault("duration", "容器无有效时长")
+        result["_evidence"] = notes
+        return result
+    except (TimeoutError, httpx.TimeoutException):
+        notes["停止"] = "读取超时"
+        raise
+    except MutagenError:
+        notes["停止"] = "标签或容器解析异常"
+        raise Failure(
+            422, "invalid_audio_tags" if ext == "mp3" else "invalid_audio_container"
+        ) from None
+    except Failure as exc:
+        notes["停止"] = exc.code
+        raise
+    finally:
+        if meter is not None:
+            notes["读取字节"] = str(meter[0])
+
+
+def _parse(stream, ext, inspect_id3, header, notes):
     """只返回可比较的标签和限长预览，不将二进制放进曲目列表。"""
     keys = (
         "title",
@@ -220,24 +349,14 @@ def parse(stream, ext, inspect_id3=False):
                 value = value[0]
             result[key] = str(value).strip()[: 32000 if key == "lyrics" else 512]
     if ext == "mp3":
-        # 只在已缓存的首段中尝试估算时长，避免额外读取音频帧。
-        stream.seek(0)
-        header = stream.read(BLOCK)
-        try:
-            info = MPEGInfo(io.BytesIO(header))
-            if not info.sketchy and info.bitrate:
-                if info.bitrate_mode == BitrateMode.UNKNOWN:
-                    length = (stream.length - info.frame_offset) * 8 / info.bitrate
-                else:
-                    length = info.length
-                result["duration"] = str(round(length))
-        except HeaderNotFoundError:
-            if not tags and not header.startswith(b"ID3"):
-                raise Failure(422, "invalid_audio") from None
+        _duration(stream, header, result, notes, bool(tags))
     elif audio.info.length:
         result["duration"] = str(round(audio.info.length))
     if inspect_id3 and ext == "mp3":
-        result["_evidence"] = _sources(stream, names, keys)
+        notes.update(_sources(stream, names, keys))
+        notes["核查"] = "已取样，未检出该字段"
+    else:
+        notes["核查"] = "未取样" if ext == "mp3" else "非 MP3"
     if timed_lyrics:
         result["lyrics"] = timed_lyrics
     if images:

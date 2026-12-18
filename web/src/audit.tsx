@@ -339,7 +339,10 @@ export function Audit({
                 >
                   重试全部匹配曲目
                 </Button>
+                <span>筛选后的失败记录</span>
                 <Download query={{ scope, tid, ...filters, name: "issues" }} />
+                <span>本任务全部曲目（忽略筛选）</span>
+                <Download query={{ scope, tid, name: "task" }} />
               </div>
               {data.recovery.map((t) => (
                 <p key={t.id}>

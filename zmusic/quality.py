@@ -158,6 +158,12 @@ def differences(db, cmd, export=False):
 
             l, r = read(cmd.source), read(cmd.target)
             row = assessment(k, l, r)
+            if (
+                k == "track"
+                and cmd.source in ("search3", "网关搜索")
+                and row["label"] == "可补全"
+            ):
+                row.update(label="待核实候选", rule="搜索轨号仅供参考")
             counts[row["label"]] += 1
             if not cmd.reason or cmd.reason == row["label"]:
                 rows.append(dict(sid=sid, **row))
@@ -300,9 +306,11 @@ def sequences(db, cmd, *, all_rows=False):
         for r, n in zip(group, nums):
             flags = []
             if r["verified"] and not r["refs"][2] and r["refs"][1]:
-                flags.append("详情缺失")
+                flags.extend(["详情缺失", "搜索轨号仅供参考"])
             for source, value in (("文件序号", r["prefix"]), ("原曲", r["refs"][0])):
-                if n and value:
+                if value and rules.validity("track", value) != "有效":
+                    flags.append(source + "无效")
+                elif n and value:
                     flags.append(
                         source + ("相符" if n == _number("track", value) else "不符")
                     )

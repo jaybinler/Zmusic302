@@ -167,6 +167,14 @@ test("初始化、双端口隔离、配置、移动端与会话", async ({
     ] as const) {
       await page.getByRole("button", { name: tab, exact: true }).click();
       await expect(page.getByText(text).first()).toBeVisible();
+      if (tab === "标签修正") {
+        await page.getByLabel("复核范围").selectOption("时长未验证");
+        await expect(page.getByLabel("标签修正字段")).toContainText(
+          "全部格式与原因",
+        );
+        await page.getByLabel("复核范围").selectOption("规则对比");
+        await expect(page.getByLabel("标签修正字段")).toContainText("全部变化");
+      }
       if (tab === "失败排查") {
         await expect(page.getByText("请填写极音乐账号和密码。")).toBeVisible();
         await expect(

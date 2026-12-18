@@ -1,5 +1,6 @@
 """当前分区的离线复核。修正记录与来源、历史快照及专辑决定分表保存。"""
 
+import re
 import time
 from collections import Counter, defaultdict
 from decimal import Decimal
@@ -27,7 +28,7 @@ COMMIT;
 """
 
 
-def _issue(row, source_data):
+def _issue(row):
     key, left, right = row["field"], row["left"], row["right"]
     candidate, confidence, reason = rules.inspect_field(key, left, right)
     if row["label"] == "标准化后一致" and key in rules.NUMERIC:
@@ -35,13 +36,22 @@ def _issue(row, source_data):
     if row["label"] == "疑似错误" and left and rules.validity(key, left) != "有效":
         reason = reason or "原曲数值异常"
         confidence = "待核实"
+    diagnosis = rules.diagnosis(key, left, right, row["evidence"], candidate)
+    if diagnosis:
+        row["diagnosis"] = diagnosis
+        reason = diagnosis + "；" + reason if reason else diagnosis
+        if "保留完整详情" in diagnosis or "版本冲突" in diagnosis:
+            row["protected"] = True
+            confidence = "待核实"
+    if row["label"] == "可补全" and rules.safe_candidate(key, left, right):
+        candidate, confidence, reason = left, "人工确认后补全", "原曲有效且详情缺失"
+        row["reliable"] = True
     if not reason or left == right and candidate:
         return False
     row.update(
         candidate=candidate,
         confidence=confidence,
         reason=reason,
-        evidence=source_data.get(key, "旧记录无标签来源证据"),
     )
     return True
 
@@ -50,14 +60,33 @@ def _search_row(sid, v):
     res = v.get("资源", {})
     trace = v.get("搜索证据", {})
     notes = []
+    branches = {}
     for branch, src in (("直连", "search3"), ("网关", "网关搜索")):
         status = res.get(branch + " search3") or ("已命中" if src in v else "未验证")
         detail = trace.get(branch, "未留查询过程")
+
+        segments = []
+        for part in detail.split("；"):
+            m = re.fullmatch(
+                r"关键词 (.*?) · 偏移 (\d+) · ((?:\d+ 条 · )?(?:无结果|重复页|ID 命中|同名异曲|其他结果|请求异常))",
+                part,
+            )
+            if m:
+                segments.append(f"摘要 {digest(sid, m[1])[:10]} · 偏移 {m[2]} · {m[3]}")
+        branches[branch] = (
+            status
+            + " · "
+            + (
+                "；".join(segments)
+                or ("无查询词" if detail == "无查询词" else "未留可用查询过程")
+            )
+        )
         notes.append(f"{branch} {status} · {detail}")
     return {
         "sid": sid,
         "detail": "详情已验证" if "getSong" in v else "详情未验证",
         "reason": "；".join(notes),
+        **branches,
     }
 
 
@@ -111,6 +140,12 @@ def _data(db, cmd):
     counts = Counter()
     totals = Counter()
     songs = defaultdict(set)
+    formats = dict(
+        db.execute(
+            """SELECT sid,fmt FROM (SELECT w.sid,w.fmt,row_number() OVER(PARTITION BY w.sid ORDER BY task DESC) n FROM work w JOIN tasks t ON t.id=w.task WHERE t.scope=? AND json_type(w.evidence,'$.原曲')='object') WHERE n=1""",
+            (cmd.scope,),
+        )
+    )
     for sid, v, _, state, _ in _samples(db, cmd):
         if state == "待确认":
             continue
@@ -134,6 +169,8 @@ def _data(db, cmd):
                 groups["时长未验证"].append(
                     {
                         "sid": sid,
+                        "fmt": formats.get(sid, "未知"),
+                        "probe": evidence.get("探测", ""),
                         "reason": evidence.get("duration", "旧记录未留时长解析原因"),
                     }
                 )
@@ -157,6 +194,11 @@ def _data(db, cmd):
             )
             right = v["getSong"].get(key, "") if "getSong" in v else None
             row = dict(sid=sid, **quality.assessment(key, left, right))
+            row["evidence"] = evidence.get(
+                key, evidence.get("核查", "旧记录无标签来源证据")
+            )
+            row["format"] = evidence.get("格式", "未知")
+            row["probe"] = evidence.get("探测", "")
             rows.append(row)
             counts[row["label"]] += 1
             if all(rules.validity(key, row[k]) == "有效" for k in ("left", "right")):
@@ -188,7 +230,9 @@ def _data(db, cmd):
                     else "超过 1 秒"
                 )
                 totals[bucket] += 1
-            if _issue(row, evidence):
+            if _issue(row):
+                if row.get("diagnosis"):
+                    totals[row["diagnosis"]] += 1
                 groups["修正候选"].append(row)
                 if row["confidence"] == "待核实":
                     groups["需取样"].append(row)
@@ -216,12 +260,82 @@ def _data(db, cmd):
     return groups, totals, counts, {k: len(v) for k, v in songs.items()}
 
 
-def _record(db, cmd, rows):
+def _prior(db, run):
+    if run is None:
+        return {}
+    return {
+        (r["sid"], r["field"]): dict(r)
+        for r in db.execute(
+            "SELECT c.* FROM corrections c JOIN run_items i ON i.signature=c.signature WHERE i.run=?",
+            (run,),
+        )
+    }
+
+
+def _diff(groups, baseline):
+    for row in groups["修正候选"]:
+        old = baseline.pop((row["sid"], row["field"]), None)
+        if not old:
+            change = "新增"
+        elif (old["original"], old["target"]) != (row["left"], row["right"]) or (
+            old["evidence_hash"]
+            and old["evidence_hash"] != digest(row["evidence"], row["format"])
+        ):
+            change = "证据变化"
+        elif (old["candidate"], old["confidence"], old["reason"]) != (
+            row["candidate"],
+            row["confidence"],
+            row["reason"],
+        ):
+            change = "规则变化"
+        else:
+            change = "未变"
+        row["change"] = change
+        row["previous"] = old["candidate"] if old else None
+        row["previousRule"] = old["reason"] if old else None
+        groups["规则对比"].append(row)
+    for old in baseline.values():
+        groups["规则对比"].append(
+            {
+                "sid": old["sid"],
+                "field": old["field"],
+                "previous": old["candidate"],
+                "previousRule": old["reason"],
+                "change": "撤销",
+                "reason": "当前证据不再产生该候选",
+            }
+        )
+
+
+def _batch(db, cmd, now, current, run, rows):
+    if (
+        not current
+        or not cmd.keys
+        or len(set(cmd.keys)) != len(cmd.keys)
+        or cmd.reason not in ("确认", "撤销")
+    ):
+        raise Failure(409, "selection_changed")
+    for key in cmd.keys:
+        r = rows.get(key)
+        if not r or not r.get("reliable") or r.get("protected"):
+            raise Failure(409, "selection_changed")
+        before, after = ("", "确认") if cmd.reason == "确认" else ("确认", "")
+        if not db.execute(
+            "UPDATE corrections SET decision=?,stamp=? WHERE scope=? AND signature=? AND decision=?",
+            (after, now, cmd.scope, key, before),
+        ).rowcount:
+            raise Failure(409, "selection_changed")
+    db.execute("UPDATE correction_runs SET stamp=? WHERE id=?", (now, run[0]))
+
+
+def _record(db, cmd, groups):
+    rows = groups["修正候选"]
     scope = cmd.scope
     previous = db.execute(
         "SELECT id,signature,stamp FROM correction_runs WHERE scope=? AND active=1",
         (scope,),
     ).fetchone()
+    prior = _prior(db, previous[0] if previous else None)
     fingerprints = {}
     for r in rows:
         key = digest(
@@ -233,34 +347,53 @@ def _record(db, cmd, rows):
             r["right"],
             r["candidate"],
             r["reason"],
+            r["evidence"],
+            r["format"],
+            r["confidence"],
             rules.VERSION,
         )
         fingerprints[key] = r
     signature = digest(scope, rules.VERSION, sorted(fingerprints))
     token = digest(signature, tuple(previous) if previous else None)
-    now = time.time_ns() // 1000000
+    now = max(time.time_ns() // 1000000, previous[2] + 1 if previous else 0)
     if (
-        cmd.action in ("reparse", "undo_corrections", "review_decision")
+        cmd.action in ("reparse", "undo_corrections", "review_decision", "review_batch")
         and cmd.token != token
     ):
         raise Failure(409, "selection_changed")
     if cmd.action == "undo_corrections":
         db.execute("UPDATE correction_runs SET active=0 WHERE scope=?", (scope,))
-        previous = None
-    if cmd.action == "reparse" and rows and (not previous or previous[1] != signature):
+        if previous:
+            history = db.execute(
+                "SELECT id,prior FROM correction_history WHERE scope=? AND run=? ORDER BY id DESC LIMIT 1",
+                (scope, previous[0]),
+            ).fetchone()
+            if history:
+                db.execute(
+                    "UPDATE correction_runs SET active=1,stamp=? WHERE id=? AND scope=?",
+                    (now, history[1], scope),
+                )
+                db.execute("DELETE FROM correction_history WHERE id=?", (history[0],))
+        return {}
+    if (
+        cmd.action == "reparse"
+        and (rows or previous)
+        and (not previous or previous[1] != signature)
+    ):
         db.execute("UPDATE correction_runs SET active=0 WHERE scope=?", (scope,))
         db.execute(
             """INSERT INTO correction_runs(scope,version,signature,stamp,active) VALUES(?,?,?,?,1)
             ON CONFLICT(scope,signature) DO UPDATE SET active=1,stamp=excluded.stamp""",
             (scope, rules.VERSION, signature, now),
         )
+        prior_run = previous[0] if previous else None
         previous = db.execute(
             "SELECT id,signature,stamp FROM correction_runs WHERE scope=? AND active=1",
             (scope,),
         ).fetchone()
         db.executemany(
-            """INSERT OR IGNORE INTO corrections(scope,sid,source,field,signature,version,original,target,candidate,reason,confidence,stamp)
-          VALUES(?,?,'原曲',?,?,?,?,?,?,?,?,?)""",
+            """INSERT OR IGNORE INTO corrections(scope,sid,source,field,signature,version,original,target,candidate,reason,confidence,stamp,evidence_hash)
+          VALUES(?,?,'原曲',?,?,?,?,?,?,?,?,?,?)""",
             [
                 (
                     scope,
@@ -274,6 +407,7 @@ def _record(db, cmd, rows):
                     r["reason"],
                     r["confidence"],
                     now,
+                    digest(r["evidence"], r["format"]),
                 )
                 for k, r in fingerprints.items()
             ],
@@ -282,14 +416,40 @@ def _record(db, cmd, rows):
             "INSERT OR IGNORE INTO run_items VALUES(?,?)",
             [(previous[0], k) for k in fingerprints],
         )
+        db.execute(
+            "INSERT INTO correction_history(scope,prior,run) VALUES(?,?,?)",
+            (scope, prior_run, previous[0]),
+        )
+        for k, r in fingerprints.items():
+            old = prior.get((r["sid"], r["field"]))
+            if (
+                old
+                and old["decision"]
+                and (old["original"], old["target"]) == (r["left"], r["right"])
+            ):
+                decision = (
+                    old["decision"]
+                    if old["candidate"] == r["candidate"] and not r.get("protected")
+                    else "需重新确认"
+                )
+                db.execute(
+                    "UPDATE corrections SET decision=? WHERE signature=? AND decision=''",
+                    (decision, k),
+                )
     current = bool(previous and previous[1] == signature)
+    if cmd.action == "review_batch":
+        _batch(db, cmd, now, current, previous, fingerprints)
+        return {}
     if cmd.action == "review_decision":
         if (
             not current
             or cmd.name not in fingerprints
             or cmd.reason not in ("确认", "拒绝", "")
             or cmd.reason == "确认"
-            and not fingerprints[cmd.name]["candidate"]
+            and (
+                not fingerprints[cmd.name]["candidate"]
+                or fingerprints[cmd.name].get("protected")
+            )
         ):
             raise Failure(409, "selection_changed")
         db.execute(
@@ -303,11 +463,36 @@ def _record(db, cmd, rows):
     for k, r in fingerprints.items():
         r["key"] = k
         r["decision"] = saved.get(k, "")
+        old = prior.get((r["sid"], r["field"]))
+        if (
+            not current
+            and old
+            and (old["original"], old["target"]) == (r["left"], r["right"])
+        ):
+            r["decision"] = old["decision"]
+            if (
+                old["decision"] == "确认"
+                or not old["decision"]
+                and old["confidence"] == "高"
+            ):
+                r["effective"] = old["candidate"]
         if current and (
             r["decision"] == "确认" or not r["decision"] and r["confidence"] == "高"
         ):
             r["effective"] = r["candidate"]
+    baseline = previous[0] if previous else None
+    if current:
+        last = db.execute(
+            "SELECT prior FROM correction_history WHERE scope=? AND run=? ORDER BY id DESC LIMIT 1",
+            (scope, previous[0]),
+        ).fetchone()
+        baseline = last[0] if last else None
+    old_version = db.execute(
+        "SELECT version FROM correction_runs WHERE id=?", (baseline,)
+    ).fetchone()
+    _diff(groups, _prior(db, baseline))
     return {
+        "baseline": old_version[0] if old_version else "无历史批次",
         "token": token,
         "active": current,
         "run": previous[0] if previous else None,
@@ -330,8 +515,8 @@ def overview(db, cmd, export=False):
     ):
         raise Failure(400, "invalid_input")
     groups, totals, counts, songs = _data(db, cmd)
-    status = _record(db, cmd, groups["修正候选"])
-    if cmd.action in ("reparse", "undo_corrections", "review_decision"):
+    status = _record(db, cmd, groups)
+    if cmd.action in ("reparse", "undo_corrections", "review_decision", "review_batch"):
         return {"ok": True}
     confirmed = {
         (r["sid"], r["field"])
@@ -344,17 +529,31 @@ def overview(db, cmd, export=False):
         groups[item["reason"]].append(item)
     totals["生效派生值"] = sum(bool(r.get("effective")) for r in groups["修正候选"])
     totals["已确认补全"] = len(confirmed)
+    for r in groups["修正候选"]:
+        if r.get("reliable") and r["decision"] == "拒绝":
+            totals["已拒绝补全"] += 1
+        if r.get("reliable") and r["decision"] in ("", "确认"):
+            groups["已确认候选" if r["decision"] else "可批量确认"].append(r)
     categories = {
         k: {"fields": len(v), "tracks": len({i["sid"] for i in v})}
         for k, v in groups.items()
     }
     if export:
-        return _export(db, cmd, groups, totals, counts, songs, categories)
+        return _export(db, cmd, groups, totals, counts, songs, categories, status)
     selected = groups.get(cmd.stage or "修正候选", [])
     if cmd.missing:
-        selected = [r for r in selected if r.get("field") == cmd.missing]
+        if cmd.stage == "时长未验证":
+            selected = [
+                r for r in selected if f"{r['fmt']} · {r['reason']}" == cmd.missing
+            ]
+        elif cmd.stage == "规则对比":
+            selected = [r for r in selected if r["change"] == cmd.missing]
+        else:
+            selected = [r for r in selected if r.get("field") == cmd.missing]
     return dict(
         **status,
+        changes=Counter(r["change"] for r in groups["规则对比"]),
+        durations=Counter(f"{r['fmt']} · {r['reason']}" for r in groups["时长未验证"]),
         version=rules.VERSION,
         totals=totals,
         stats=counts,
@@ -365,12 +564,12 @@ def overview(db, cmd, export=False):
     )
 
 
-def _export(db, cmd, groups, totals, counts, songs, categories):
+def _export(db, cmd, groups, totals, counts, songs, categories, status):
     from .investigation import analyze
 
     report = analyze(db, cmd)
     result = [
-        dict(section="汇总", **totals),
+        dict(section="汇总", baseline=status["baseline"], **totals),
         dict(section="字段分类", **counts),
         dict(section="冲突去重曲目", **songs),
     ]
@@ -397,6 +596,7 @@ def _export(db, cmd, groups, totals, counts, songs, categories):
     )
     for section in (
         "全部字段",
+        "规则对比",
         "补全需求",
         "搜索未命中",
         "搜索异常",
@@ -406,8 +606,8 @@ def _export(db, cmd, groups, totals, counts, songs, categories):
         "无标签",
     ):
         for row in groups[section]:
-            clean = {k: v for k, v in row.items() if k not in ("key", "evidence")}
+            clean = {k: v for k, v in row.items() if k != "key"}
             if section.startswith("搜索") and section != "搜索轨号待核实":
-                clean["reason"] = "查询过程仅限后台查看"
+                clean["reason"] = "检索词已脱敏"
             result.append(dict(section=section, **clean))
     return [dict(version=rules.VERSION, **r) for r in result]

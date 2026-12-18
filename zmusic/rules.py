@@ -6,7 +6,7 @@ from datetime import date
 from decimal import Decimal
 from functools import lru_cache
 
-VERSION = "0.3.4-1"
+VERSION = "0.3.5-1"
 NUMERIC = ("duration", "year", "track", "discNumber")
 TEXT = ("title", "artist", "album", "albumArtist")
 FIELDS = TEXT + NUMERIC
@@ -74,6 +74,20 @@ def decoding(text):
     """严格往返检测。文本可逆不等于已证实原文件编码。"""
     if not text:
         return "", ""
+    if text.startswith("ÿ") and len(text) > 1 and ord(text[1]) & 255 == 254:
+        raw = text.encode("utf-16le")
+        # 仅处理 FF 00 FE 模式，补出的尾字节始终需要复核。
+        payload = raw[3:] + b"\0"
+        try:
+            value = payload.decode("utf-16le").removesuffix("\0")
+            if (
+                value.isprintable()
+                and re.fullmatch(r"[\u3400-\u9fff]{2,}|[0-9]{1,3}", value)
+                and payload.decode("utf-16le").encode("utf-16le") == payload
+            ):
+                return value, "UTF-16 字节错位，补尾字节推测，需核实"
+        except UnicodeError:
+            pass
     if text.startswith(("ÿþ", "þÿ")):
         try:
             data = text.encode("latin1")
@@ -126,6 +140,8 @@ def inspect_field(key, left, right):
                 candidate, reason = right, "Latin-1 → GBK 双向核对"
         except UnicodeError:
             pass
+    if "字节错位" in reason:
+        return candidate, "待核实", reason
     if candidate and candidate == right:
         return candidate, "高", reason + "，与目标逐字一致"
     value = candidate or left
@@ -149,6 +165,48 @@ def inspect_field(key, left, right):
     ):
         reason = reason or "疑似定长字段截断，需检查标签来源"
     return candidate, "待核实" if reason else "", reason
+
+
+def diagnosis(key, left, right, evidence, candidate):
+    """结合字段证据判断风险，不据长度或盘别说明推断两首歌曲相同。"""
+    value = candidate or left or ""
+    if not value:
+        return ""
+    if (
+        key in TEXT
+        and evidence.startswith("优先 ID3v1 · 30/30")
+        and right
+        and right != value
+        and right.startswith(value)
+    ):
+        return "ID3v1 满长截断，保留完整详情"
+    if key == "album" and right and value != right:
+        short, long = sorted((value, right), key=len)
+        if long.startswith(short) and long[len(short) :].strip() in (
+            "英文盘",
+            "中文盘",
+            "日文盘",
+            "国语盘",
+        ):
+            suffix = long[len(short) :].strip()
+            if {
+                "英文盘": "english",
+                "中文盘": "chinese",
+                "日文盘": "japanese",
+                "国语盘": "mandarin",
+            }[suffix] in short.lower():
+                return "语言附加说明，保留完整详情"
+        pattern = r"(?:disc|cd|disk)\s*\d+|第\s*\d+\s*[碟盘]|现场|live|重制|remaster|翻唱|伴奏|英文盘|中文盘|日文盘|国语盘"
+        if set(re.findall(pattern, value.lower())) != set(
+            re.findall(pattern, right.lower())
+        ):
+            return "盘别或版本冲突，需人工核对"
+    if candidate and key in TEXT and left and decoding(left)[1].startswith("Latin-1"):
+        if evidence.startswith("优先 ID3v1"):
+            return "ID3v1 无编码声明，GBK 往返"
+        if "LATIN1" in evidence:
+            return "ID3v2 声明 LATIN1，GBK 往返"
+    return ""
 
 
 def safe_candidate(key, left, right):

@@ -6,7 +6,7 @@ import { useMusicAccount } from "./account";
 import type { Snapshot } from "./api";
 import { RefreshCw, DatabaseBackup, ScanSearch } from "lucide-react";
 
-import { Audit, Cleanup, Differences } from "./audit";
+import { Audit, Cleanup, Differences, Download } from "./audit";
 import { Corrections } from "./corrections";
 import { Insights } from "./insights";
 const fields: Record<string, string> = {
@@ -490,6 +490,10 @@ export function Library({
       {tab === "质量总览" && <Insights key={scope} scope={scope} open={B} />}
       {tab === "标签修正" && (
         <Corrections
+          sample={(songs) => {
+            I(songs);
+            B("扫描任务");
+          }}
           key={scope}
           scope={scope}
           fields={fields}
@@ -884,6 +888,12 @@ export function Library({
                 >
                   参数与阶段明细 #{t.id}
                 </Button>
+                {!!t.progress.length && (
+                  <div className="lib-bar">
+                    完整任务明细 #{t.id}
+                    <Download query={{ scope, tid: t.id, name: "task" }} />
+                  </div>
+                )}
               </div>
             ))}
           </Panel>

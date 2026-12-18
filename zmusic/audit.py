@@ -64,7 +64,10 @@ def issues(db, cmd, all_rows=False):
     args = [cmd.tid]
     for key in ("stage", "fmt", "reason", "host"):
         if getattr(cmd, key):
-            where += " AND " + key + "=?"
+            if key == "reason" and cmd.reason == "invalid_audio":
+                where += " AND (reason=? OR reason GLOB 'invalid_audio_*')"
+            else:
+                where += " AND " + key + "=?"
             args.append(getattr(cmd, key))
     rows = [
         dict(r)
@@ -307,6 +310,49 @@ def without_resource(db, scope, selected, part):
     return result
 
 
+def _task_rows(db, cmd):
+    """从指定任务的快照取全量明细，不读取当前曲目。"""
+    from .review import _search_row
+    from .rules import FIELDS
+
+    if (
+        not cmd.tid
+        or not db.execute(
+            "SELECT 1 FROM tasks WHERE scope=? AND id=?", (cmd.scope, cmd.tid)
+        ).fetchone()
+    ):
+        raise Failure(404, "no_task")
+    stages = {}
+    for sid, stage, status, reason in db.execute(
+        "SELECT sid,stage,status,reason FROM stages WHERE task=? ORDER BY stage",
+        (cmd.tid,),
+    ):
+        stages.setdefault(sid, []).append(f"{stage} {status} {reason}".strip())
+    rows = []
+    for w in db.execute("SELECT * FROM work WHERE task=? ORDER BY rowid", (cmd.tid,)):
+        v = json.loads(w["evidence"])
+        sid = w["sid"]
+        tags = v.get("标签证据", {})
+        row = {k: w[k] for k in ("sid", "state", "fmt", "audio", "extra", "stamp")}
+        row.update(
+            stages="；".join(stages.get(sid, [])) or "无阶段记录",
+            errors="；".join(f"{k} {x}" for k, x in json.loads(w["errors"]).items()),
+            **_search_row(sid, v),
+        )
+        row.pop("reason")
+        for k in (*FIELDS, "停止", "读取字节", "格式", "探测", "核查"):
+            if k in tags:
+                row["证据_" + k] = tags[k]
+        for source in ("原曲", "getSong", "search3", "网关搜索", "网关详情"):
+            for k in FIELDS:
+                if k in v.get(source, {}):
+                    row[source + "_" + k] = v[source][k]
+        rows.append(row)
+    if not rows:
+        raise Failure(409, "no_snapshot")
+    return rows
+
+
 def export(db, cmd):
     """白名单字段导出，匿名化曲目标识并清除可执行单元格。"""
     import re
@@ -317,6 +363,8 @@ def export(db, cmd):
         from .review import overview
 
         rows = overview(db, cmd, True)
+    elif cmd.name == "task":
+        rows = _task_rows(db, cmd)
     elif cmd.name == "issues":
         rows = issues(db, cmd, True)
     elif cmd.name == "differences":
@@ -351,7 +399,8 @@ def export(db, cmd):
         if not isinstance(v, str):
             return v
         if re.search(
-            r"(?i)(://|[/\\].*[/\\]|token=|password=|cookie|^[a-z]:|^/|[?&]sig=)", v
+            r"(?i)(://|authorization|bearer |api_key=|secret=|signature=|access_key=|[?&](?:u|p|s|t|auth)=|[/\\].*[/\\]|token=|password=|cookie|^[a-z]:|^/|[?&]sig=)",
+            v,
         ):
             return "已隐藏"
         return (
@@ -366,7 +415,7 @@ def export(db, cmd):
         for raw, normalized in (("left", "a"), ("right", "b")):
             if raw in row and safe(raw, row[raw]) == "已隐藏":
                 row[normalized] = "已隐藏"
-                for name in ("candidate", "effective"):
+                for name in ("candidate", "effective", "previous"):
                     if name in row:
                         row[name] = "已隐藏"
     return [

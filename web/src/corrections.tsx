@@ -19,8 +19,18 @@ type Row = {
   reason?: string;
   evidence?: string;
   delta?: string;
+  fmt?: string;
+  format?: string;
+  probe?: string;
+  protected?: boolean;
+  change?: string;
+  previous?: string;
+  previousRule?: string;
 };
 type Result = {
+  baseline: string;
+  changes: Record<string, number>;
+  durations: Record<string, number>;
   totals: Record<string, number>;
   songs: Record<string, number>;
   stats: Record<string, number>;
@@ -35,6 +45,9 @@ type Result = {
 };
 const sections = [
   "修正候选",
+  "规则对比",
+  "可批量确认",
+  "已确认候选",
   "需取样",
   "编码还原",
   "格式一致",
@@ -60,11 +73,14 @@ export function Corrections({
   scope,
   fields,
   busy,
+  sample,
 }: {
+  sample: (songs: string[]) => void;
   scope: string;
   fields: Record<string, string>;
   busy: boolean;
 }) {
+  const [selected, setSelected] = useState<string[]>([]);
   const [stage, S] = useState("修正候选"),
     [page, P] = useState(0),
     [missing, F] = useState("");
@@ -74,6 +90,7 @@ export function Corrections({
   useEffect(() => {
     let live = true;
     D(undefined);
+    setSelected([]);
     E("");
     if (scope)
       api<Result>("library", {
@@ -107,8 +124,33 @@ export function Corrections({
       </Panel>
     );
   const { token, totals: t, categories: c } = data;
+  const bulk = stage === "可批量确认" || stage === "已确认候选";
+  const sampling = [
+    "时长未验证",
+    "原曲未验证",
+    "需取样",
+    "搜索未命中",
+  ].includes(stage);
+  const keys = Array.from(
+    new Set(data.rows.map((r) => (bulk ? r.key! : r.sid))),
+  );
+  const chosen = Array.from(
+    new Set(
+      data.rows
+        .filter((r) => selected.includes(bulk ? r.key! : r.sid))
+        .map((r) => r.sid),
+    ),
+  );
+  const operation = stage === "可批量确认" ? "确认" : "撤销";
   async function change(action: string, name = "", reason = "") {
-    await api("library", { action, scope, token, name, reason });
+    await api("library", {
+      action,
+      scope,
+      token,
+      name,
+      reason,
+      keys: action === "review_batch" ? selected : [],
+    });
     R((x) => x + 1);
     notify("已更新修正记录，原始数据保持不变");
   }
@@ -124,7 +166,7 @@ export function Corrections({
         </p>
         <p>
           {data.changed
-            ? "证据已变化，请重新计算。"
+            ? "规则或证据已变化，请先核对差异，再执行离线重解析。"
             : data.active
               ? "当前使用批次 #" + data.run + " 的派生值。"
               : "当前为预览。"}{" "}
@@ -132,7 +174,9 @@ export function Corrections({
         </p>
         <div className="lib-bar">
           <Button
-            disabled={busy || data.active || !c.修正候选.fields}
+            disabled={
+              busy || data.active || (!data.changed && !c.修正候选.fields)
+            }
             job={async () => {
               if (
                 confirm(
@@ -210,6 +254,31 @@ export function Corrections({
           </p>
         </details>
       </Panel>
+      <Panel title="规则对比与批量复核">
+        <p>
+          {data.baseline} → {data.version}　
+          {Object.entries(data.changes)
+            .map(([k, n]) => k + " " + n)
+            .join(" · ")}{" "}
+          · 待核实 {c.需取样?.fields || 0} 项
+        </p>
+        <div className="lib-bar">
+          {["规则对比", "可批量确认", "已确认候选", "时长未验证"].map((k) => (
+            <Button
+              key={k}
+              variant={stage === k ? "primary" : "outline"}
+              onClick={() => select(k)}
+            >
+              {k} {c[k]?.fields || 0} 项 · {c[k]?.tracks || 0} 首
+            </Button>
+          ))}
+        </div>
+        <p>
+          仅纳入原曲有效且详情缺失的字段。异常、已拒绝（{t.已拒绝补全 || 0}{" "}
+          项）、未验证及已有详情的字段不参与批量确认。
+          {!data.active && "请先执行离线重解析。"}
+        </p>
+      </Panel>
       <Panel title="补全需求">
         <div className="lib-bar">
           {[
@@ -255,18 +324,87 @@ export function Corrections({
               P(0);
             }}
           >
-            <option value="">全部字段</option>
-            {Object.entries(fields).map(([k, v]) => (
-              <option key={k} value={k}>
-                {v}
-              </option>
-            ))}
+            <option value="">
+              {stage === "时长未验证"
+                ? "全部格式与原因"
+                : stage === "规则对比"
+                  ? "全部变化"
+                  : "全部字段"}
+            </option>
+            {stage === "时长未验证" || stage === "规则对比"
+              ? Object.entries(
+                  stage === "时长未验证" ? data.durations : data.changes,
+                ).map(([k, n]) => (
+                  <option value={k} key={k}>
+                    {k} · {n}
+                  </option>
+                ))
+              : Object.entries(fields).map(([k, v]) => (
+                  <option key={k} value={k}>
+                    {v}
+                  </option>
+                ))}
           </select>
         </div>
         <p>
           可复用封面 {t.可复用封面} 首 / {t.候选专辑}{" "}
           张专辑。需取样的曲目可在「扫描任务」按 ID 调查，并勾选 ID3 来源核查。
         </p>
+        {stage === "时长未验证" && (
+          <p>
+            {Object.entries(data.durations)
+              .map(([k, n]) => k + " " + n + " 首")
+              .join("　")}
+          </p>
+        )}
+        {(bulk || sampling) && !!keys.length && (
+          <div className="lib-bar">
+            <Button
+              variant="outline"
+              onClick={() =>
+                setSelected(selected.length === keys.length ? [] : keys)
+              }
+            >
+              {selected.length === keys.length ? "清空本页" : "全选本页"}
+            </Button>
+            {bulk ? (
+              <Button
+                disabled={!data.active || busy || !selected.length}
+                job={async () => {
+                  if (
+                    confirm(
+                      operation +
+                        "所选 " +
+                        selected.length +
+                        " 项，涉及 " +
+                        chosen.length +
+                        " 首？仅更改本分区派生值。",
+                    )
+                  )
+                    await change("review_batch", "", operation);
+                }}
+              >
+                {operation}所选 {selected.length} 项 · {chosen.length} 首
+              </Button>
+            ) : (
+              <Button
+                disabled={busy || !chosen.length}
+                onClick={() => {
+                  if (
+                    confirm(
+                      "用所选 " +
+                        chosen.length +
+                        " 首替换扫描选曲？进入扫描任务后再手动开始。",
+                    )
+                  )
+                    sample(chosen);
+                }}
+              >
+                选取 {chosen.length} 首到扫描任务
+              </Button>
+            )}
+          </div>
+        )}
         {data.total === 0 ? (
           <p>当前条件没有匹配记录。</p>
         ) : (
@@ -290,7 +428,24 @@ export function Corrections({
                 <tbody>
                   {data.rows.map((r) => (
                     <tr key={r.sid + "-" + r.field}>
-                      <td>{r.sid}</td>
+                      <td>
+                        {(bulk || sampling) && (
+                          <input
+                            type="checkbox"
+                            aria-label={"选择 " + r.sid + " " + (r.field || "")}
+                            checked={selected.includes(bulk ? r.key! : r.sid)}
+                            onChange={(e) => {
+                              const id = bulk ? r.key! : r.sid;
+                              setSelected(
+                                e.target.checked
+                                  ? [...selected, id]
+                                  : selected.filter((x) => x !== id),
+                              );
+                            }}
+                          />
+                        )}
+                        {r.sid}
+                      </td>
                       <td>{fields[r.field || ""] || "—"}</td>
                       <td>{"left" in r ? display(r.left) : "—"}</td>
                       <td>
@@ -306,7 +461,25 @@ export function Corrections({
                         {r.delta !== undefined && (
                           <small>相差 {r.delta} 秒</small>
                         )}
-                        {r.evidence && <small>{r.evidence}</small>}
+                        {r.evidence && (
+                          <small>
+                            {r.format} · {r.evidence}
+                          </small>
+                        )}
+                        {r.fmt && (
+                          <small>
+                            {r.fmt} · {r.probe}
+                          </small>
+                        )}
+                        {stage === "规则对比" && (
+                          <div>
+                            {r.change} · 原候选 {r.previous || "—"} · 新候选{" "}
+                            {r.candidate || "—"}
+                            {r.previousRule && (
+                              <small>原依据 {r.previousRule}</small>
+                            )}
+                          </div>
+                        )}
                       </td>
                       <td>
                         {r.label || "—"}
@@ -314,16 +487,18 @@ export function Corrections({
                         {r.effective && <small>派生值 {r.effective}</small>}
                         {r.key && data.active && (
                           <div className="lib-bar">
-                            {r.candidate && r.decision !== "确认" && (
-                              <Button
-                                disabled={busy}
-                                job={() =>
-                                  change("review_decision", r.key, "确认")
-                                }
-                              >
-                                确认
-                              </Button>
-                            )}
+                            {r.candidate &&
+                              !r.protected &&
+                              r.decision !== "确认" && (
+                                <Button
+                                  disabled={busy}
+                                  job={() =>
+                                    change("review_decision", r.key, "确认")
+                                  }
+                                >
+                                  确认
+                                </Button>
+                              )}
                             {r.decision !== "拒绝" && (
                               <Button
                                 variant="outline"

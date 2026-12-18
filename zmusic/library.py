@@ -12,8 +12,9 @@ import httpx
 from mutagen import MutagenError
 from pydantic import Field
 
-from . import audit, cloud, companions, quality, review as corrections, tags
+from . import audit, cloud, companions, quality, tags
 from . import investigation as inv
+from . import review as corrections
 from .catalog import FIELDS, Catalog, _put, clean, detail
 from .credentials import MusicAuth
 from .diagnostics import _params
@@ -70,7 +71,9 @@ class Command(MusicAuth):
         "reparse",
         "undo_corrections",
         "review_decision",
+        "review_batch",
     ]
+    keys: list[str] = Field(default_factory=list, max_length=100)
     inspect_id3: bool = False
     stage: str = ""
     reason: str = ""
@@ -407,7 +410,7 @@ class Library:
         a = cmd.action
         if a == "corrections":
             return await self.db(corrections.overview, cmd)
-        if a in ("reparse", "undo_corrections", "review_decision"):
+        if a in ("reparse", "undo_corrections", "review_decision", "review_batch"):
             async with self.control:
                 if self.job and not self.job.done():
                     raise Failure(409, "busy")
@@ -881,7 +884,7 @@ class Library:
                 tags.extract, url, size, ext, meter, deadline, *extra
             )
         evidence = values.pop("_evidence", {})
-        if "duration" not in values:
+        if "duration" not in values and "duration" not in evidence:
             evidence["duration"] = (
                 "首段未取得可靠 MPEG 时长" if ext == "mp3" else "容器无可用时长"
             )
@@ -982,7 +985,7 @@ class Library:
                 )
                 async for sid, hit in items:
                     await self._checkpoint(cfg)
-                    meter = [0, 0]
+                    meter = tags.Meter(lambda: self.cancelled)
                     reason = ""
                     self.record = {
                         "fmt": "-",
@@ -1014,6 +1017,8 @@ class Library:
                                 scope,
                                 sid,
                             )
+                        if self.record["active"] == "原曲" and meter.probe:
+                            self.record["values"]["标签证据"] = dict(meter.probe)
                         self.record["errors"][self.record["active"]] = reason
                         status = "部分失败"
                         streak += 1
