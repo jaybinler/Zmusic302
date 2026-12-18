@@ -115,11 +115,12 @@ test("初始化、双端口隔离、配置、移动端与会话", async ({
     await expect(page.getByText("*.115cdn.net", { exact: true })).toBeVisible();
     await page.getByRole("button", { name: "保存配置", exact: true }).click();
     await expect(page.getByText("保存成功", { exact: true })).toBeVisible();
-    await page.reload();
     await expect(page.getByText("覆盖 1 个已发现主机")).toBeVisible();
     await expect(page.getByText("fake115cdn.net")).toBeVisible();
     await expect(page.getByText("x.edge.115cdn.net")).toHaveCount(0);
-    await page.unroute("**/api/stats?hours=*");
+    // 保存会异步刷新统计。等所有模拟响应完成后，再重载验证真实配置。
+    await page.unrouteAll({ behavior: "wait" });
+    await page.reload();
     await expect(page.getByText("*.115cdn.net", { exact: true })).toBeVisible();
     await page
       .getByRole("button", { name: "移除", exact: true })
