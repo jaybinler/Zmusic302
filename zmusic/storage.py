@@ -34,6 +34,7 @@ class Store:
               seq INTEGER PRIMARY KEY, ts INTEGER, rid TEXT, route TEXT, media INTEGER,
               song TEXT, title TEXT, status INTEGER, code TEXT, ms INTEGER, hit INTEGER);
             CREATE INDEX IF NOT EXISTS by_time ON events(ts);
+            CREATE TABLE IF NOT EXISTS host_sources(host TEXT,source TEXT,PRIMARY KEY(host,source));
             CREATE TABLE IF NOT EXISTS hosts(host TEXT PRIMARY KEY, seen INTEGER);
             CREATE TABLE IF NOT EXISTS admin(id INTEGER PRIMARY KEY CHECK(id=1),
               username TEXT, salt BLOB, verifier BLOB);
@@ -102,10 +103,14 @@ class Store:
         )
         return dict(total=count, entries=list(map(dict, rows)))
 
-    def discover(self, host):
+    def discover(self, host, source="未知"):
         """仅登记候选主机名，不自动信任。"""
         self.db.execute(
             "INSERT OR REPLACE INTO hosts VALUES(?,?)", (host, int(time.time()))
+        )
+
+        self.db.execute(
+            "INSERT OR IGNORE INTO host_sources VALUES(?,?)", (host, source)
         )
 
     def cleanup(self, days):
@@ -117,6 +122,9 @@ class Store:
                 self.db.execute(
                     f"DELETE FROM {table} WHERE {column}<?", (now - days * 86400,)
                 )
+            self.db.execute(
+                "DELETE FROM host_sources WHERE host NOT IN (SELECT host FROM hosts)"
+            )
             self.next_cleanup = now + 3600
 
     def record(self, cfg, rid, route, media, details, status, code, ms):
@@ -233,7 +241,9 @@ class Store:
             hosts=list(
                 map(
                     dict,
-                    self.db.execute("SELECT * FROM hosts ORDER BY seen DESC LIMIT 100"),
+                    self.db.execute(
+                        "SELECT hosts.*,(SELECT group_concat(source) FROM host_sources WHERE host=hosts.host) sources FROM hosts ORDER BY seen DESC"
+                    ),
                 )
             ),
         )

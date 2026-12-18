@@ -109,9 +109,7 @@ async def diagnose(runtime, data):
         locks=runtime.locks,
     )
     mark("115 授权、文件核验与直链签发")
-    host = cloud.hostname(url)
-    if host not in cfg.playback.cdn_hosts:
-        runtime.store.discover(host)
+    host = cloud.discover(url, cfg, runtime.store, "诊断")
     await cloud.validate(url, [host])
     mark("HTTPS 及公网地址校验")
     return dict(

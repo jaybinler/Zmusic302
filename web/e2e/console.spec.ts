@@ -112,6 +112,16 @@ test("初始化、双端口隔离、配置、移动端与会话", async ({
     await expect(page.getByText("入选 1 首")).toBeVisible();
     await page.getByRole("button", { name: "曲名", exact: true }).click();
     await expect(page.getByText("曲名 · 逐曲证据")).toBeVisible();
+    for (const [tab, text] of [
+      ["质量总览", /当前分区 · 1 首/],
+      ["专辑曲序", "曲序可信度检查"],
+      ["冲突复核", "字段冲突复核"],
+      ["失败排查", "全部阶段"],
+      ["全部阶段", "返回失败记录"],
+    ] as const) {
+      await page.getByRole("button", { name: tab, exact: true }).click();
+      await expect(page.getByText(text).first()).toBeVisible();
+    }
     await page.getByRole("button", { name: "专辑复核" }).click();
     await page.getByRole("button", { name: "查找同名候选" }).click();
     await expect(page.getByText("共 0 首")).toBeVisible();

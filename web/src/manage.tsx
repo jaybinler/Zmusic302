@@ -347,7 +347,9 @@ function Hosts({
           <div className="check" key={h.host}>
             <div>
               {h.host}
-              <small>{when(h.seen)}</small>
+              <small>
+                {when(h.seen)} · {h.sources || "来源未知"}
+              </small>
             </div>
             <div className="actions">
               <Button

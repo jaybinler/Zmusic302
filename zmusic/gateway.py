@@ -258,9 +258,7 @@ async def _resolve_checked(cfg, path, size, ua, resolver, runtime, details):
             details=details,
             locks=runtime.locks,
         )
-        host = cloud.hostname(url)
-        if host not in cfg.playback.cdn_hosts:
-            runtime.store.discover(host)
+        cloud.discover(url, cfg, runtime.store, "播放")
     else:
         url = await resolver(cfg, path, size, ua)
     await cloud.validate(url, cfg.playback.cdn_hosts)

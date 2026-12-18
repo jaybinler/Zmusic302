@@ -96,7 +96,7 @@ def local_tags(path, size, ext, meter):
         )
 
 
-async def _remote(cfg, path, names, meter):
+async def _remote(cfg, path, names, meter, store, record):
     opts = {"trust_env": False, "timeout": cfg.server.timeout_seconds}
     async with httpx.AsyncClient(**opts) as auth:
         cookie, uid = await cloud._authorize(auth, cfg.tgtodrive)
@@ -118,6 +118,7 @@ async def _remote(cfg, path, names, meter):
                     yield name, None
                     continue
                 url = await cloud._sign(drive, row, size, uid)
+                cloud.discover(url, cfg, store, "伴随", record)
                 await cloud.validate(url, cfg.playback.cdn_hosts)
                 async with auth.stream(
                     "GET",
@@ -138,9 +139,9 @@ async def _remote(cfg, path, names, meter):
                     yield name, bytes(buf) if len(buf) == size else None
 
 
-async def _files(cfg, path, names, meter, local):
+async def _files(cfg, path, names, meter, local, store, record):
     if not local:
-        async for pair in _remote(cfg, path, names, meter):
+        async for pair in _remote(cfg, path, names, meter, store, record):
             yield pair
         return
 
@@ -163,14 +164,19 @@ async def _files(cfg, path, names, meter, local):
         yield name, data if data and len(data) <= names[name] else None
 
 
-async def inspect_files(cfg, path, meter, local):
+async def inspect_files(cfg, path, meter, local, part="both", store=None, record=None):
     """仅匹配同名 LRC 及常用封面文件。保留多图状态与独立歌词。"""
     names = {k.casefold(): v for k, v in _names(path[-1]).items()}
     result = {"LRC": "无资源", "伴随封面": "无资源"}
+    if part != "both":
+        names = {
+            k: v for k, v in names.items() if k.endswith(".lrc") == (part == "lrc")
+        }
+        result.pop("LRC" if part == "cover" else "伴随封面")
     values = {}
     covers = []
     async with asyncio.timeout(45):
-        async for name, data in _files(cfg, path, names, meter, local):
+        async for name, data in _files(cfg, path, names, meter, local, store, record):
             if name.endswith(".lrc"):
                 if data is None:
                     result["LRC"] = "读取失败"
@@ -188,6 +194,8 @@ async def inspect_files(cfg, path, meter, local):
                     else "无效或超限"
                 )
 
+    if part != "both":
+        result.pop("LRC" if part == "cover" else "伴随封面", None)
     if covers:
         result["伴随封面"] = "可用" if "可用" in covers else "无效或超限"
         result["伴随图片明细"] = "、".join(covers)

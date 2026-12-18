@@ -1,3 +1,4 @@
+import { Download } from "./audit";
 import { useState } from "react";
 import { api, when, size, messages } from "./api";
 import { Panel, Button, notify } from "./ui";
@@ -94,6 +95,18 @@ export function Reports({
         }
       >
         <div className="lib-bar">
+          {data && (
+            <Download
+              query={{
+                scope,
+                name: "report",
+                ids: mode === "selected" ? ids : [],
+                tid: Number(mode) || 0,
+                latest: mode === "latest",
+                sources: common,
+              }}
+            />
+          )}
           <select
             aria-label="报告范围"
             value={mode}
@@ -115,6 +128,8 @@ export function Reports({
                       tags: "标签",
                       full: "全量",
                       incremental: "增量",
+                      companions: "伴随文件",
+                      search: "搜索回查",
                     } as Info
                   )[t.kind]
                 }{" "}

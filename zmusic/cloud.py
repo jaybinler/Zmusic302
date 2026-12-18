@@ -273,6 +273,20 @@ def hostname(url):
     return u.hostname
 
 
+def discover(url, cfg, store, source, record=None):
+    """所有签发入口只登记未批准的合法主机，不授予访问权限。"""
+    host = hostname(url)
+    if host not in cfg.playback.cdn_hosts:
+        if record is not None:
+            record.setdefault("hosts", {})[source] = host
+        if hasattr(store, "discover"):
+            try:
+                store.discover(host, source)
+            except sqlite3.Error:
+                pass
+    return host
+
+
 @timed("cdn")
 async def validate(url, hosts):
     """限定精确域名，并拒绝解析到非公网地址的目标。"""

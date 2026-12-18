@@ -4,6 +4,8 @@ import { api, size, when, messages } from "./api";
 import { Panel, Button, Field, notify } from "./ui";
 import { RefreshCw, DatabaseBackup, ScanSearch } from "lucide-react";
 
+import { Audit, Cleanup, Differences } from "./audit";
+import { Insights } from "./insights";
 const fields: Record<string, string> = {
   title: "曲名",
   artist: "歌手",
@@ -21,6 +23,8 @@ const kinds: Record<string, string> = {
   full: "全量扫描",
   incremental: "增量扫描",
   tags: "读取标签",
+  companions: "伴随扫描",
+  search: "搜索回查",
   probe: "对照调查",
 };
 const sources = [
@@ -54,7 +58,6 @@ type Task = {
     audio: number;
     extra: number;
   }[];
-  failures: { sid: string; reason: string }[];
 };
 type Overview = {
   history: Task[];
@@ -266,6 +269,9 @@ export function Library({ passive }: { passive: boolean }) {
     [sidecars, Sidecars] = useState(false),
     [tab, B] = useState("曲目");
   const [sample, setSample] = useState("");
+  const [part, Part] = useState("both"),
+    [resource, Resource] = useState(""),
+    [initial, Init] = useState(0);
   const seq = useRef(0);
   async function refresh(partition = scope) {
     const id = ++seq.current;
@@ -304,11 +310,19 @@ export function Library({ passive }: { passive: boolean }) {
     I([]);
     P(0);
   }
-  async function run(action: string, tid = 0, single = false, batch = false) {
+  async function run(
+    action: string,
+    tid = 0,
+    single = false,
+    batch = false,
+    filters: Record<string, string> = {},
+  ) {
+    const name = action === "companions" && batch ? resource : "";
     let token = "";
     if (batch) {
       const info = await call<{ count: number; token: string }>("preview", {
         scope,
+        name,
         q,
         missing,
         source,
@@ -327,7 +341,7 @@ export function Library({ passive }: { passive: boolean }) {
             " 首？来源为" +
             (local ? "NAS 只读目录" : "115") +
             "，" +
-            (sidecars ? "包含" : "不含") +
+            (action === "companions" ? "仅扫描" : sidecars ? "包含" : "不含") +
             "伴随文件。每首原曲最多 8 MiB，跳过待确认曲目。",
         )
       )
@@ -341,13 +355,16 @@ export function Library({ passive }: { passive: boolean }) {
       sidecars,
       batch,
       token,
+      name,
+      part,
+      ...filters,
       q,
       missing,
       source,
       review,
       ids: single
         ? [sample.trim()]
-        : ["probe", "tags"].includes(action)
+        : ["probe", "tags", "companions"].includes(action)
           ? ids
           : [],
       scope: single ? "" : scope,
@@ -400,7 +417,16 @@ export function Library({ passive }: { passive: boolean }) {
   return (
     <div className="library">
       <div className="lib-bar">
-        {["曲目", "扫描任务", "调查报告", "专辑复核", "资料库维护"].map((t) => (
+        {[
+          "曲目",
+          "质量总览",
+          "扫描任务",
+          "失败排查",
+          "调查报告",
+          "冲突复核",
+          "专辑复核",
+          "资料库维护",
+        ].map((t) => (
           <Button
             key={t}
             variant={tab === t ? "primary" : "outline"}
@@ -415,6 +441,7 @@ export function Library({ passive }: { passive: boolean }) {
             value={scope}
             onChange={(e) => {
               reset();
+              Init(0);
               S(e.target.value);
               D(undefined);
             }}
@@ -439,6 +466,34 @@ export function Library({ passive }: { passive: boolean }) {
           </div>
         ))}
       </section>
+      {tab === "质量总览" && <Insights key={scope} scope={scope} open={B} />}
+      {tab === "冲突复核" && (
+        <Differences
+          key={scope}
+          scope={scope}
+          history={data.history}
+          fields={fields}
+        />
+      )}
+      {tab === "失败排查" && (
+        <>
+          <Panel title="重试授权">
+            <p>
+              仅启动重试时需要极音乐凭据。未批准域名需先在 CDN
+              域名页面核验并保存。
+            </p>
+            {creds}
+          </Panel>
+          <Audit
+            key={scope}
+            initial={initial}
+            scope={scope}
+            history={data.history}
+            disabled={disabled}
+            retry={(id, f) => run("retry", id, false, false, f)}
+          />
+        </>
+      )}
       {tab === "曲目" && (
         <>
           {detail && (
@@ -665,17 +720,19 @@ export function Library({ passive }: { passive: boolean }) {
               <small>使用本次填写的账号，先验证接口与 115 局部读取。</small>
             </div>
             <div className="lib-bar">
-              {Object.entries(kinds).map(([k, v], i) => (
-                <Button
-                  key={k}
-                  variant={i === 0 ? "primary" : "outline"}
-                  disabled={disabled || (i >= 2 && !ids.length)}
-                  job={() => run(k)}
-                >
-                  {v}
-                  {i >= 2 ? " · " + ids.length : ""}
-                </Button>
-              ))}
+              {Object.entries(kinds)
+                .filter(([k]) => !["companions", "search"].includes(k))
+                .map(([k, v], i) => (
+                  <Button
+                    key={k}
+                    variant={i === 0 ? "primary" : "outline"}
+                    disabled={disabled || (i >= 2 && !ids.length)}
+                    job={() => run(k)}
+                  >
+                    {v}
+                    {i >= 2 ? " · " + ids.length : ""}
+                  </Button>
+                ))}
               {!!ids.length && (
                 <Button variant="ghost" onClick={() => I([])}>
                   清空选择
@@ -686,6 +743,44 @@ export function Library({ passive }: { passive: boolean }) {
               被动采集{passive ? "已开启" : "已关闭，跟随运行日志歌名开关"} ·
               本次运行丢弃 {data.dropped} 条
             </small>
+          </Panel>
+          <Panel title="独立伴随文件扫描">
+            <p>
+              沿用上方账号及原曲来源，只查询曲目信息和同目录文件，原曲正文读取量为零。
+            </p>
+            <div className="lib-bar">
+              <select
+                aria-label="伴随类型"
+                value={part}
+                onChange={(e) => Part(e.target.value)}
+              >
+                <option value="both">封面和 LRC</option>
+                <option value="cover">仅封面</option>
+                <option value="lrc">仅 LRC</option>
+              </select>
+              <Button
+                disabled={disabled || !ids.length}
+                job={() => run("companions")}
+              >
+                仅扫所选 · {ids.length}
+              </Button>
+              <select
+                aria-label="伴随范围"
+                value={resource}
+                onChange={(e) => Resource(e.target.value)}
+              >
+                <option value="">当前跨页范围</option>
+                <option value="cover">范围内缺封面</option>
+                <option value="lrc">范围内缺歌词</option>
+                <option value="both">缺封面或歌词</option>
+              </select>
+              <Button
+                disabled={disabled || !scope}
+                job={() => run("companions", 0, false, true)}
+              >
+                预览并扫描匹配曲目
+              </Button>
+            </div>
           </Panel>
           <Panel title="最近任务">
             {data.active && (
@@ -705,7 +800,7 @@ export function Library({ passive }: { passive: boolean }) {
                 </strong>
                 　{when(t.started)}　已处理 {t.done} 首 · 文件读取量{" "}
                 {size(t.bytes)}　{explain(t.error)}
-                {["tags", "probe"].includes(t.kind) && (
+                {["tags", "probe", "companions"].includes(t.kind) && (
                   <Progress rows={t.progress} />
                 )}
                 {["失败", "中断", "已取消"].includes(t.status) &&
@@ -717,19 +812,15 @@ export function Library({ passive }: { passive: boolean }) {
                       重新授权续扫
                     </Button>
                   )}
-                {!!t.failures.length && (
-                  <details>
-                    <summary>查看失败记录（最多 100 条）</summary>
-                    {t.failures.map((f) => (
-                      <p key={f.sid}>
-                        {f.sid} · {explain(f.reason)}
-                      </p>
-                    ))}
-                    <Button disabled={disabled} job={() => run("retry", t.id)}>
-                      重试失败曲目
-                    </Button>
-                  </details>
-                )}
+                <Button
+                  variant="outline"
+                  onClick={() => {
+                    Init(t.id);
+                    B("失败排查");
+                  }}
+                >
+                  参数与阶段明细 #{t.id}
+                </Button>
               </div>
             ))}
           </Panel>
@@ -746,6 +837,15 @@ export function Library({ passive }: { passive: boolean }) {
         />
       )}
       {tab === "专辑复核" && <Albums key={scope} scope={scope} />}
+      {tab === "资料库维护" && (
+        <Cleanup
+          key={scope}
+          scope={scope}
+          history={data.history}
+          disabled={data.active}
+          refresh={() => refresh()}
+        />
+      )}
       {tab === "资料库维护" && (
         <Panel title="备份与恢复">
           <p>

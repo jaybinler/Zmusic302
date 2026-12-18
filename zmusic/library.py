@@ -2,15 +2,17 @@
 
 import asyncio
 import json
+import re
 import sqlite3
 import time
 from typing import Literal
 from xml.etree import ElementTree
 
 import httpx
+from mutagen import MutagenError
 from pydantic import Field
 
-from . import cloud, companions, tags
+from . import audit, cloud, companions, quality, tags
 from . import investigation as inv
 from .catalog import FIELDS, Catalog, _put, clean, detail
 from .diagnostics import _params
@@ -53,10 +55,28 @@ class Command(Model):
         "albums",
         "decide",
         "preview",
+        "issues",
+        "differences",
+        "estimate",
+        "cleanup",
+        "companions",
+        "sequences",
+        "insights",
+        "covers",
+        "export",
+        "stages",
     ]
+    stage: str = ""
+    reason: str = ""
+    fmt: str = ""
+    host: str = ""
+    target: str = "getSong"
+    part: Literal["cover", "lrc", "both"] = "both"
+    before: int = Field(default=0, ge=0, le=2**63 - 1)
     latest: bool = False
     sources: list[str] = Field(default_factory=list, max_length=10)
     source: str = ""
+    duplicates_only: bool = False
     batch: bool = False
     token: str = ""
     local: bool = False
@@ -148,6 +168,10 @@ def _error(exc):
         return exc.code
     if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
         return "timeout"
+    if isinstance(exc, MutagenError):
+        return "invalid_audio"
+    if isinstance(exc, OSError):
+        return "file_read_failed"
     return "read_failed"
 
 
@@ -172,7 +196,7 @@ async def _request(client, auth, route, **args):
         if route == "getCoverArt" and not data.lstrip().startswith(b"{"):
             if not await asyncio.to_thread(companions.image_ok, bytes(data)):
                 raise Failure(422, "invalid_image")
-            return True
+            return bytes(data)
         result = json.loads(data)["subsonic-response"]
         if result.get("status") != "ok":
             code = str(result.get("error", {}).get("code"))
@@ -188,7 +212,7 @@ async def _request(client, auth, route, **args):
         return result
 
 
-async def _resources(client, auth, song):
+async def _resources(client, auth, song, extra=None, errors=None):
     out = {}
     for route, args in (
         ("getCoverArt", {"id": song.get("coverArt")}),
@@ -201,8 +225,14 @@ async def _resources(client, auth, song):
         try:
             value = await _request(client, auth, route, **args)
             if route == "getCoverArt":
-                out[route] = "可用" if value is True else "无资源"
+                out[route] = (
+                    "可用" if value is True or isinstance(value, bytes) else "无资源"
+                )
+                if extra is not None and isinstance(value, bytes):
+                    extra["image"] = value
             elif route == "getLyrics":
+                if extra is not None:
+                    extra[route] = value.get("lyrics", {}).get("value") or ""
                 out[route] = companions.lyric_type(
                     value.get("lyrics", {}).get("value") or ""
                 )
@@ -212,6 +242,18 @@ async def _resources(client, auth, song):
                     for x in value.get("lyricsList", {}).get("structuredLyrics", [])
                     if any(line.get("value", "").strip() for line in x.get("line", []))
                 ]
+                if extra is not None and entries:
+                    entry = max(entries, key=lambda x: bool(x.get("synced")))
+
+                    def line_text(line, entry=entry):
+                        ms = int(line.get("start") or 0)
+                        return (
+                            f"[{ms // 60000:02d}:{ms // 1000 % 60:02d}.{ms % 1000:03d}]"
+                            if entry.get("synced")
+                            else ""
+                        ) + line.get("value", "")
+
+                    extra[route] = "".join(map(line_text, entry["line"]))
                 out[route] = (
                     "同步歌词"
                     if any(x.get("synced") for x in entries)
@@ -220,12 +262,56 @@ async def _resources(client, auth, song):
                     else "无资源"
                 )
         except READ_ERRORS as exc:
+            if errors is not None and _error(exc) not in (
+                "unsupported",
+                "song_missing",
+            ):
+                errors[route] = _error(exc)
             out[route] = {
                 "invalid_image": "无效图片",
                 "unsupported": "不支持",
                 "song_missing": "无资源",
             }.get(_error(exc), "读取失败")
     return out
+
+
+async def _search(client, auth, song):
+    title = str(song.get("title") or "")
+    normalized = quality.title_query(title)
+    queries = dict.fromkeys(
+        (title, normalized, (str(song.get("artist") or "") + " " + normalized).strip())
+    )
+    calls = 0
+    for query in queries:
+        if not query:
+            continue
+        seen = set()
+        offset = 0
+        for _ in range(3):
+            if calls:
+                await asyncio.sleep(0.2)
+            calls += 1
+            result = await _request(
+                client,
+                auth,
+                "search3",
+                query=query,
+                artistCount=0,
+                albumCount=0,
+                songCount=100,
+                songOffset=offset,
+            )
+            rows = result["searchResult3"].get("song", [])
+            page = tuple(str(x["id"]) for x in rows)
+            if not page or page in seen:
+                break
+            seen.add(page)
+            if _sid(song) in page:
+                return rows[
+                    page.index(_sid(song))
+                ], "首次命中" if calls == 1 else "回查命中"
+            offset += len(page)
+    raise Failure(404, "未命中 ID")
 
 
 class Library:
@@ -273,6 +359,30 @@ class Library:
     async def execute(self, cmd):
         """管理端唯一命令入口，互斥保护启动与恢复。"""
         a = cmd.action
+        if a == "issues":
+            info = await self.db(audit.issues, cmd)
+            for row in info["hosts"]:
+                row["approved"] = row["host"] in self.rt.cfg.playback.cdn_hosts
+            return info
+        if a in ("differences", "covers", "insights", "sequences", "stages", "export"):
+            fn = {
+                "differences": quality.differences,
+                "covers": quality.covers,
+                "sequences": quality.sequences,
+                "insights": quality.insights,
+                "stages": audit.stages,
+                "export": audit.export,
+            }[a]
+            if a in ("insights", "covers", "sequences") and (
+                cmd.tid or cmd.latest or cmd.ids
+            ):
+                raise Failure(400, "invalid_input")
+            return await self.db(fn, cmd)
+        if a in ("estimate", "cleanup"):
+            async with self.control:
+                if self.job and not self.job.done():
+                    raise Failure(409, "busy")
+                return await self.db(audit.cleanup, cmd, self.catalog)
         if a in ("albums", "decide"):
             return await self.db(inv.albums, cmd)
         if a == "preview" or cmd.batch:
@@ -288,10 +398,18 @@ class Library:
                 cmd.source,
                 True,
             )
+            if cmd.name in ("cover", "lrc", "both"):
+                selected = await self.db(
+                    audit.without_resource, cmd.scope, selected, cmd.name
+                )
             token = digest(cmd.scope, selected)
             if a == "preview":
                 return {"count": len(selected), "token": token}
-            if not cmd.scope or cmd.token != token or a not in ("probe", "tags"):
+            if (
+                not cmd.scope
+                or cmd.token != token
+                or a not in ("probe", "tags", "companions")
+            ):
                 raise Failure(409, "selection_changed")
             cmd.ids = selected
         if a == "list":
@@ -352,7 +470,20 @@ class Library:
                 raise Failure(400, "invalid_input")
             if any(not sid or len(sid) > 256 or "://" in sid for sid in cmd.ids):
                 raise Failure(400, "invalid_input")
-            self.options = {"local": cmd.local, "sidecars": cmd.sidecars}
+            self.options = {
+                "local": cmd.local,
+                "sidecars": cmd.sidecars or a == "companions",
+                "part": cmd.part,
+                "range": "跨页筛选" if cmd.batch else "指定曲目" if cmd.ids else "全库",
+                "field": cmd.missing if cmd.missing in FIELDS else "",
+                "source": cmd.source
+                if cmd.source
+                in (*FIELDS, "原曲", "getSong", "search3", "网关搜索", "网关详情")
+                else "",
+                "keyword": bool(cmd.q),
+                "resource": cmd.name if cmd.name in ("cover", "lrc", "both") else "",
+                "review": cmd.review,
+            }
             restart = a == "restart"
             if restart and cmd.scope and scope != cmd.scope:
                 raise Failure(400, "scope_mismatch")
@@ -360,37 +491,19 @@ class Library:
                 self.task = cmd.tid
                 a, cmd.ids, self.options = await self.db(inv.restart, scope, cmd.tid)
             if a == "retry":
-
-                def retry(db):
-                    row = db.execute(
-                        "SELECT kind,options FROM tasks WHERE scope=? AND id=?",
-                        (scope, cmd.tid),
-                    ).fetchone()
-                    if not row:
-                        raise Failure(404, "no_task")
-                    self.options = {
-                        "local": False,
-                        "sidecars": False,
-                        **json.loads(row[1]),
-                    }
-                    return row[0], [
-                        r[0]
-                        for r in db.execute(
-                            "SELECT DISTINCT sid FROM failures WHERE task=? AND sid!=''",
-                            (cmd.tid,),
-                        )
-                    ]
-
-                a, cmd.ids = await self.db(retry)
-                if not cmd.ids:
-                    raise Failure(400, "no_task")
-                if a not in ("tags", "probe"):
-                    a = "full"
-            if a in ("tags", "probe") and (
-                not cmd.ids or (cmd.scope and cmd.scope != scope)
+                a, cmd.ids, self.options = await self.db(
+                    audit.retry, cmd, scope, cfg.playback.cdn_hosts
+                )
+            if a in ("tags", "probe", "companions", "search") and (
+                not cmd.ids or cmd.scope and cmd.scope != scope
             ):
                 raise Failure(400, "scope_mismatch")
             if not restart:
+                self.options.update(
+                    count=len(set(cmd.ids)),
+                    audio_limit=8388608 if a in ("tags", "probe") else 0,
+                    extra_limit=8388608 if self.options.get("sidecars") else 0,
+                )
                 self.task = await self.db(
                     inv.prepare, scope, a, list(dict.fromkeys(cmd.ids)), self.options
                 )
@@ -462,12 +575,17 @@ class Library:
                     yield sid, None
 
     async def _save(self, scope, sid, source, data, identity=None):
-        if not await self.db(_put, scope, sid, source, data, identity):
+        current = data
+        if source == "资源" and self.record.get("preserved"):
+            current = {**self.record["preserved"], **data}
+        if not await self.db(_put, scope, sid, source, current, identity):
             raise Failure(409, "identity_changed")
-        self.record["values"][source] = dict(data) if source == "资源" else clean(data)
+        self.record["values"][source] = (
+            dict(data) if source in ("资源", "歌词指纹") else clean(data)
+        )
         return True
 
-    async def _investigate(self, cfg, scope, client, auth, song):
+    async def _investigate(self, cfg, scope, client, auth, song, search_only=False):
         sid = _sid(song)
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=create_app(cfg)),
@@ -475,25 +593,33 @@ class Library:
         ) as gateway:
             resources = {}
             for label, c in (("直连", client), ("网关", gateway)):
-                for name, status in (await _resources(c, auth, song)).items():
-                    resources[label + " " + name] = status
-                    if status == "读取失败":
-                        self.record["errors"][label + " " + name] = status
+                if not search_only:
+                    extra = {}
+                    failures = {}
+                    for name, status in (
+                        await _resources(c, auth, song, extra, failures)
+                    ).items():
+                        resources[label + " " + name] = status
+                        if status in ("读取失败", "无效图片"):
+                            self.record["errors"][label + " " + name] = failures.get(
+                                name, status
+                            )
+                    if label == "直连":
+                        image = extra.pop("image", None)
+                        await self.db(audit.cache_cover, scope, sid, image)
+                        await self._save(
+                            scope,
+                            sid,
+                            "歌词指纹",
+                            {
+                                k: quality.lyric_signature(v)
+                                for k, v in extra.items()
+                                if v
+                            },
+                        )
+                stage = label + " search3"
                 try:
-                    result = await _request(
-                        c,
-                        auth,
-                        "search3",
-                        query=song.get("title", ""),
-                        artistCount=0,
-                        albumCount=0,
-                        songCount=100,
-                    )
-                    hit = next(
-                        s
-                        for s in result["searchResult3"]["song"]
-                        if str(s["id"]) == sid
-                    )
+                    hit, outcome = await _search(c, auth, song)
                     await self._save(
                         scope,
                         sid,
@@ -501,15 +627,15 @@ class Library:
                         hit,
                         _identity(hit),
                     )
+                    self.record["stages"][stage] = outcome
                 except READ_ERRORS as exc:
-                    resources[label + " search3"] = (
-                        "未命中 ID"
-                        if isinstance(exc, (StopIteration, KeyError))
-                        else _error(exc)
-                    )
-                    self.record["errors"][label + " search3"] = resources[
-                        label + " search3"
-                    ]
+                    resources[stage] = _error(exc)
+                    self.record["errors"][stage] = _error(exc)
+            if search_only:
+                await self._merge(
+                    scope, sid, "资源", resources, ["直连 search3", "网关 search3"]
+                )
+                return
             try:
                 item = (await _request(gateway, auth, "getSong", id=sid))["song"]
                 if _sid(item) != sid:
@@ -519,6 +645,60 @@ class Library:
                 resources["网关 getSong"] = _error(exc)
                 self.record["errors"]["网关 getSong"] = _error(exc)
             await self._save(scope, sid, "资源", resources)
+
+    async def _merge(self, scope, sid, source, data, keys):
+        previous = await self.db(
+            lambda db: db.execute(
+                "SELECT value FROM observations JOIN tracks ON track=tracks.id WHERE scope=? AND sid=? AND source=? AND verified=1",
+                (scope, sid, source),
+            ).fetchone()
+        )
+        old = json.loads(previous[0]) if previous else {}
+        for k in keys:
+            old.pop(k, None)
+        await self.db(_put, scope, sid, source, {**old, **data})
+        self.record["values"][source] = data
+        return json.loads(previous[0]) if previous else {}
+
+    async def _companions(self, cfg, scope, sid, path, meter):
+        part = self.options.get("part", "both")
+        self.record["active"] = "伴随"
+        states, files = await companions.inspect_files(
+            cfg, path, meter, self.options["local"], part, self.rt.store, self.record
+        )
+        for name, v in states.items():
+            if v in ("读取失败", "编码异常", "无效或超限"):
+                self.record["errors"][name] = v
+        await self._merge(
+            scope,
+            sid,
+            "伴随",
+            files,
+            [k for k, p in (("lyrics", "cover"), ("coverArt", "lrc")) if part != p],
+        )
+        before = await self._merge(
+            scope,
+            sid,
+            "资源",
+            states,
+            list(states) + ["伴随"] + (["伴随图片明细"] if part != "lrc" else []),
+        )
+
+        if (
+            states.get("伴随封面") == "可用"
+            and before.get("直连 getCoverArt") in ("缺少引用", "无效图片", "无资源")
+            and not any("封面" in k and v == "可用" for k, v in before.items())
+        ):
+            self.record["stages"]["新增覆盖封面"] = "成功"
+        checked = [
+            v for k, v in before.items() if "Lyrics" in k or k in ("内嵌歌词", "LRC")
+        ]
+        if (
+            states.get("LRC") in ("同步歌词", "纯文本")
+            and checked
+            and all(v == "无资源" for v in checked)
+        ):
+            self.record["stages"]["新增覆盖歌词"] = "成功"
 
     async def _invalidate(self, scope, sid, *sources):
         # 旧观察值保留，重新核验成功后才恢复统计。
@@ -531,8 +711,29 @@ class Library:
 
     async def _item(self, cfg, scope, kind, client, auth, sid, hit, meter):
         if kind == "probe":
+            if not self.options.get("sidecars"):
+                previous = await self.db(
+                    lambda db: db.execute(
+                        "SELECT value FROM observations JOIN tracks ON track=tracks.id WHERE scope=? AND sid=? AND source='资源' AND verified=1",
+                        (scope, sid),
+                    ).fetchone()
+                )
+                if previous:
+                    self.record["preserved"] = {
+                        k: v
+                        for k, v in json.loads(previous[0]).items()
+                        if k in ("LRC", "伴随封面", "伴随图片明细")
+                    }
             await self._invalidate(
-                scope, sid, "原曲", "资源", "网关详情", "网关搜索", "search3", "getSong"
+                scope,
+                sid,
+                "原曲",
+                "资源",
+                "歌词指纹",
+                "网关详情",
+                "网关搜索",
+                "search3",
+                "getSong",
             )
         elif kind == "tags":
             await self._invalidate(scope, sid, "原曲")
@@ -562,19 +763,39 @@ class Library:
         if _sid(song) != sid:
             raise Failure(409, "song_mismatch")
         await self._save(scope, sid, "getSong", song, _identity(song))
+        match = re.match(
+            r"^(\d{1,3})[ .、_-]", str(song.get("path", "")).rsplit("/", 1)[-1]
+        )
+        await self._save(scope, sid, "文件序号", {"track": match[1]} if match else {})
+        if kind == "search":
+            await self._invalidate(scope, sid, "search3", "网关搜索")
+            await self._investigate(cfg, scope, client, auth, song, True)
+            return
+        if kind == "companions":
+            self.record["active"] = "伴随"
+            path = cfg.remote(song.get("path"))
+            self.record["fmt"] = (
+                path[-1].rsplit(".", 1)[-1].lower()[:10] if "." in path[-1] else "-"
+            )
+            await self._companions(cfg, scope, sid, path, meter)
+            return
         if kind == "probe":
+            suffix = str(song.get("path") or "").rsplit(".", 1)[-1].lower()
+            if re.fullmatch("[a-z0-9]{1,10}", suffix):
+                self.record["fmt"] = suffix
             await self._investigate(cfg, scope, client, auth, song)
             await self._checkpoint(cfg)
         if kind not in ("tags", "probe"):
             return
+        self.record["active"] = "原曲"
         path = cfg.remote(song.get("path"))
         size = song.get("size")
         if type(size) != int or size <= 0:
             raise Failure(422, "unknown_size")
         ext = path[-1].rsplit(".", 1)[-1].lower()
+        self.record["fmt"] = ext if re.fullmatch("[a-z0-9]{1,10}", ext) else "-"
         if ext not in ("mp3", "flac", "m4a"):
             raise Failure(422, "unsupported_format")
-        self.record["fmt"] = ext
         local = self.options["local"]
         if local:
             values = await asyncio.to_thread(
@@ -584,6 +805,7 @@ class Library:
             deadline = time.monotonic() + 30
             async with asyncio.timeout(30):
                 url = await cloud.resolve(cfg, path, size, tags.UA)
+                cloud.discover(url, cfg, self.rt.store, "原曲", self.record)
                 await cloud.validate(url, cfg.playback.cdn_hosts)
             await self._checkpoint(cfg)
             values = await asyncio.to_thread(
@@ -603,7 +825,9 @@ class Library:
             await self._invalidate(scope, sid, "伴随")
             await self._checkpoint(cfg)
             try:
-                states, files = await companions.inspect_files(cfg, path, meter, local)
+                states, files = await companions.inspect_files(
+                    cfg, path, meter, local, "both", self.rt.store, self.record
+                )
                 resources.update(states)
                 if files.get("lyrics") and values.get("lyrics"):
                     resources["歌词对照"] = (
@@ -687,6 +911,14 @@ class Library:
                     reason = ""
                     self.record = {
                         "fmt": "-",
+                        "active": "getSong",
+                        "hosts": {},
+                        "stages": {
+                            "伴随": "未验证"
+                            if self.options.get("sidecars")
+                            else "未启用",
+                            "原曲": "未验证" if kind in ("tags", "probe") else "未启用",
+                        },
                         "values": {},
                         "errors": {},
                         "meter": meter,
@@ -707,7 +939,7 @@ class Library:
                                 scope,
                                 sid,
                             )
-                        self.record["errors"]["任务"] = reason
+                        self.record["errors"][self.record["active"]] = reason
                         status = "部分失败"
                         streak += 1
                     if self.record["errors"] and not reason:

@@ -4,6 +4,7 @@ import json
 import time
 from collections import Counter, defaultdict
 
+from . import audit
 from .catalog import compare, quality
 from .settings import Failure
 
@@ -15,6 +16,8 @@ def prepare(db, scope, kind, ids, options):
         (scope, kind, int(time.time()), json.dumps(options)),
     ).lastrowid
     db.executemany("INSERT INTO work(task,sid) VALUES(?,?)", ((task, s) for s in ids))
+    if options.get("parent"):
+        db.execute("INSERT INTO retry_links VALUES(?,?)", (task, options["parent"]))
     return task
 
 
@@ -37,6 +40,7 @@ def finish(db, task, sid, item, reason):
         ),
     ).rowcount:
         return
+    audit.record(db, task, sid, item)
     if reason:
         db.execute("INSERT INTO failures VALUES(?,?,?)", (task, sid, reason))
     db.execute(
@@ -52,7 +56,7 @@ def restart(db, scope, tid):
     ).fetchone()
     if (
         not row
-        or row[0] not in ("tags", "probe")
+        or row[0] not in ("tags", "probe", "companions", "search")
         or row[1] not in ("中断", "失败", "已取消")
     ):
         raise Failure(409, "no_task")

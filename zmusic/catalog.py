@@ -145,7 +145,7 @@ def _put(db, scope, sid, source, value, identity=None, seen=None):
         db.execute("DELETE FROM assets WHERE track=?", (tid,))
         if value.get("preview"):
             db.execute("INSERT INTO assets VALUES(?,?)", (tid, value["preview"]))
-    data = clean(value) if source != "资源" else value
+    data = clean(value) if source not in ("资源", "歌词指纹") else value
     if source in ("音流", "极音乐界面"):
         data.update({k: "" for k, v in value.items() if not v})
     db.execute(
@@ -204,7 +204,7 @@ def _put(db, scope, sid, source, value, identity=None, seen=None):
 
 def _check(db):
     if (
-        db.execute("PRAGMA user_version").fetchone()[0] not in (1, 2, 3)
+        db.execute("PRAGMA user_version").fetchone()[0] not in (1, 2, 3, 4)
         or db.execute("PRAGMA integrity_check").fetchone()[0] != "ok"
         or db.execute("PRAGMA foreign_key_check").fetchone()
     ):
@@ -239,7 +239,7 @@ class Catalog:
                 db.row_factory = sqlite3.Row
                 db.execute("PRAGMA foreign_keys=ON")
                 version = db.execute("PRAGMA user_version").fetchone()[0]
-                if version in (1, 2):
+                if version in (1, 2, 3):
                     self.maintain(db, "backup", "")
                 if version == 0:
                     db.executescript(SCHEMA)
@@ -249,7 +249,12 @@ class Catalog:
                     version = 2
                 if version == 2:
                     db.executescript(MIGRATE_3)
-                elif version != 3:
+                    version = 3
+                if version == 3:
+                    from .audit import MIGRATION
+
+                    db.executescript(MIGRATION)
+                elif version != 4:
                     raise Failure(409, "invalid_library")
                 if not self.started:
                     db.execute(
@@ -357,13 +362,6 @@ class Catalog:
                     (task["id"],),
                 )
             ]
-            task["failures"] = [
-                dict(r)
-                for r in db.execute(
-                    "SELECT sid,reason FROM failures WHERE task=? LIMIT 100",
-                    (task["id"],),
-                )
-            ]
         return {
             "rows": rows,
             "scope": scope,
@@ -381,7 +379,7 @@ class Catalog:
             ],
             "tasks": tasks,
             "bytes": self.path.stat().st_size,
-            "version": 3,
+            "version": 4,
             "backups": sorted(
                 [
                     p.name

@@ -88,7 +88,7 @@ export type Stats = {
   checks: Record<string, { ts: number; code: string; ms: number }>;
   count: number;
   bytes: number;
-  hosts: { host: string; seen: number }[];
+  hosts: { host: string; seen: number; sources?: string }[];
 };
 export const messages: Record<string, string> = {
   no_snapshot: "没有可用的逐曲快照，旧版任务无法还原",
