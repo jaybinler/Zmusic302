@@ -9,7 +9,7 @@ from typing import Literal
 from pydantic import Field
 
 from . import enrichment as store
-from . import matching, providers
+from . import domestic, matching, providers
 from .settings import Failure, Model
 
 
@@ -23,6 +23,7 @@ class Request(Model):
         "detail",
         "search",
         "cover",
+        "resources",
         "save",
         "reject",
         "undo",
@@ -30,12 +31,12 @@ class Request(Model):
     scope: str = Field(default="", pattern=r"^[0-9a-f]{0,64}$")
     sid: str = Field(default="", max_length=256)
     version: str = Field(default="", max_length=64)
-    source: Literal["mb", "caa", "lrc", "tencent"] = "mb"
+    source: Literal["mb", "caa", "lrc", "tencent", "netease", "qq", "kugou"] = "mb"
     enabled: bool = False
     timeout: int = Field(default=10, ge=2, le=30)
     query: str = Field(default="", max_length=256)
     token: str = Field(default="", max_length=64)
-    index: int = Field(default=0, ge=0, le=100)
+    index: int = Field(default=0, ge=0, le=128)
     fields: list[str] = Field(default_factory=list, max_length=8)
     auto: bool = False
 
@@ -48,6 +49,7 @@ class Online:
         self.db = library.db
         self.cache = {}
         self.locks = {s: asyncio.Lock() for s in providers.SOURCES}
+        self.active = {}
         self.last = {}
         self.generation = 0
 
@@ -61,7 +63,22 @@ class Online:
             if not enabled:
                 raise Failure(409, "source_disabled")
             self.last[src] = time.monotonic()
-            return await providers.fetch(src, query, timeout)
+            task = asyncio.create_task(providers.fetch(src, query, timeout))
+            self.active[src] = task
+            try:
+                return await task
+            except asyncio.CancelledError:
+                if asyncio.current_task().cancelling():
+                    raise
+                raise Failure(409, "source_disabled") from None
+            finally:
+                self.active.pop(src, None)
+
+    async def _resources(self, cmd, local, row):
+        items = await self._read(cmd, row["source"], row)
+        if not items:
+            raise Failure(404, "not_found")
+        return matching.assess(local, items[0])
 
     async def _match(self, cmd, snapshot, prefs):
         local = snapshot["local"]
@@ -90,8 +107,30 @@ class Online:
             else query
         )
         generation = self.generation
+
+        async def candidates(src):
+            items = await self._read(cmd, src, mb_query if src == "mb" else query)
+            ranked = [matching.assess(local, r) for r in items]
+            ranked.sort(key=lambda r: r["score"], reverse=True)
+            error = None
+            if src in domestic.SOURCES and ranked:
+                for item in ranked:
+                    item["loaded"] = False
+                    item["eligible"] = False
+                # 快速搜索缺少专辑与时长。只对首个曲名、歌手都吻合的候选追加一次详情核查。
+                if (
+                    cmd.auto
+                    and ranked[0]["points"]["曲名"]
+                    and ranked[0]["points"]["歌手"]
+                ):
+                    try:
+                        ranked[0] = await self._resources(cmd, local, ranked[0])
+                    except Failure as exc:
+                        error = exc.code
+            return ranked, error
+
         results = await asyncio.gather(
-            *(self._read(cmd, s, mb_query if s == "mb" else query) for s in sources),
+            *(candidates(s) for s in sources),
             return_exceptions=True,
         )
         if generation != self.generation:
@@ -103,9 +142,24 @@ class Online:
                     items.code if isinstance(items, Failure) else "upstream_error"
                 )
             else:
-                rows.extend(matching.assess(local, r) for r in items)
+                ranked, problem = items
+                rows.extend(ranked)
+                if problem:
+                    errors[src] = problem
         rows.sort(key=lambda r: (r["score"], bool(r.get("synced"))), reverse=True)
-        chosen = matching.automatic(local, rows) if cmd.auto and not errors else []
+        # 同名歌手的未核实版本可能与首选同分，不能凭搜索顺序自动决定。
+        ambiguous = any(
+            r.get("loaded") is False
+            and r["points"]["曲名"]
+            and r["points"]["歌手"]
+            and not any(x.endswith("不一致") for x in r["conflicts"])
+            for r in rows
+        )
+        chosen = (
+            matching.automatic(local, rows)
+            if cmd.auto and not errors and not ambiguous
+            else []
+        )
         if chosen:
             snapshot = await self.db(
                 store.commit, cmd.model_copy(update={"fields": chosen}), rows[0], "自动"
@@ -117,6 +171,10 @@ class Online:
         key = secrets.token_hex(24)
         if len(self.cache) >= 12:
             self.cache.pop(next(iter(self.cache)))
+        # 每组预览最多缓存一份图片，其余可按需重新获取。
+        for r in rows[1:]:
+            for k in ("image", "coverArt", "coverSource"):
+                r.pop(k, None)
         self.cache[key] = (
             time.monotonic() + 600,
             (cmd.scope, cmd.sid, snapshot["version"]),
@@ -145,6 +203,12 @@ class Online:
             self.generation += 1
             self.cache.clear()
         prefs = await self.db(store.preferences, cmd)
+        if cmd.action == "configure" and not cmd.enabled:
+            # 停用时中断正在执行的详情链，等待原生子进程结束。排队请求在锁内再检查开关。
+            active = self.active.get(cmd.source)
+            if active is not None:
+                active.cancel()
+                await asyncio.gather(active, return_exceptions=True)
         if cmd.action in ("overview", "configure"):
             stats = await self.db(store.summary, cmd.scope) if cmd.scope else {}
             return {
@@ -166,6 +230,8 @@ class Online:
                 if cmd.source == "caa"
                 else "Imagine John Lennon"
             )
+            if cmd.source in domestic.SOURCES:
+                q = "遇见 孙燕姿"
             rows = await self._read(cmd, cmd.source, q)
             return {"count": len(rows)}
         if not cmd.sid or not cmd.scope or self.library.restoring:
@@ -187,21 +253,49 @@ class Online:
         ):
             raise Failure(409, "selection_changed")
         row = cached[2][cmd.index]
+        if cmd.action == "resources":
+            if row["source"] not in domestic.SOURCES:
+                raise Failure(400, "invalid_input")
+            updated = await self._resources(cmd, state["local"], row)
+            latest = await self.db(store.snapshot, cmd.scope, cmd.sid)
+            if (
+                latest["version"] != cmd.version
+                or self.cache.get(cmd.token) is not cached
+                or cached[0] < time.monotonic()
+            ):
+                raise Failure(409, "selection_changed")
+            # 刷新后轮换令牌，避免并发预览导致提交未展示的图片或歌词。
+            rows = [
+                {
+                    k: v
+                    for k, v in item.items()
+                    if k not in ("image", "coverArt", "coverSource")
+                }
+                for item in cached[2]
+            ]
+            rows[cmd.index] = updated
+            key = secrets.token_hex(24)
+            del self.cache[cmd.token]
+            self.cache[key] = (cached[0], cached[1], rows)
+            return {"token": key, "rows": rows}
+        if cmd.action == "save" and row.get("loaded") is False:
+            raise Failure(409, "preview_required")
         if cmd.action == "cover":
             if row["source"] != "mb" or not row.get("release"):
                 raise Failure(400, "invalid_input")
             result = await self._read(cmd, "caa", row["release"])
             if not result:
                 raise Failure(404, "not_found")
-            if cmd.token not in self.cache:
+            if self.cache.get(cmd.token) is not cached or cached[0] < time.monotonic():
                 raise Failure(409, "selection_changed")
             for item in cached[2]:
                 item.pop("coverArt", None)
                 item.pop("image", None)
+                item.pop("coverSource", None)
             row.update(result[0], coverSource="caa")
             return row
         result = await self.db(
-            store.commit, cmd, row, "确认" if cmd.action == "save" else "拒绝"
+            store.commit, cmd, row.copy(), "确认" if cmd.action == "save" else "拒绝"
         )
         self.cache.pop(cmd.token, None)
         return result

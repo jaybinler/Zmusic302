@@ -68,6 +68,7 @@ jobs:
             --tmpfs /data:rw,uid=10001,gid=10001,mode=0700 \
             -v "$PWD/config.example.yaml:/config/config.yaml:ro" "$IMAGE:sha-$GITHUB_SHA"
           trap 'docker stop smoke || true' EXIT
+          docker exec smoke python -c "import asyncio; from zmusic.domestic import _worker; from qqmusic_api import Client; [asyncio.run(_worker(s,None)) for s in ('kugou','netease')]"
           for i in {1..20}; do
             sleep 1
             if docker exec smoke python -c "from urllib.request import urlopen; import json; assert urlopen('http://127.0.0.1:18025/healthz',timeout=2).status == 200; assert b'id=' in urlopen('http://127.0.0.1:18026/').read(); assert json.load(urlopen('http://127.0.0.1:18026/api/session'))['setup']"; then

@@ -10,3 +10,5 @@ Pillow==13.0.0
 opencc-python-reimplemented==0.1.7
 publicsuffixlist==1.1.2.20261216
 cryptography==51.0.1
+pymusiclibrary==0.0.4
+qqmusic-api-python==0.9.1

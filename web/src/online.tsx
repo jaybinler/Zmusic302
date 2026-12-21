@@ -23,6 +23,10 @@ type Candidate = {
   id: string;
   source: string;
   release?: string;
+  loaded?: boolean;
+  coverSource?: string;
+  coverError?: string;
+  lyricError?: string;
   country?: string;
   edition?: string;
   date?: string;
@@ -206,9 +210,8 @@ export function Online({
             {sources.length}
           </summary>
           <p>
-            查询仅发送检索词或发行
-            ID。图片和歌词请按来源许可使用。腾讯云需配置音速达授权文件。网易云、QQ
-            音乐和酷狗直连接口授权未确认，未启用。
+            网易云音乐、QQ
+            音乐和酷狗音乐启用后免登录。查询会发送检索词或平台曲目、专辑标识。图片和歌词请按来源许可使用。腾讯云音速达需另配授权文件。
           </p>
           {sources.map((s) => (
             <Provider
@@ -285,7 +288,11 @@ export function Online({
       </Panel>
       {sid && (
         <Song
-          key={sid}
+          key={JSON.stringify([
+            scope,
+            sid,
+            sources.map((s) => [s.id, s.enabled, s.timeout]),
+          ])}
           scope={scope}
           sid={sid}
           fields={fields}
@@ -514,7 +521,45 @@ function Song({
                     ? "待复核 · " + row.conflicts.join("、")
                     : "请核实所选录音与发行版本"}
                 </p>
-                {row.release && (
+                {row.loaded !== undefined && (
+                  <>
+                    <Button
+                      variant="outline"
+                      disabled={busy}
+                      job={() =>
+                        perform(async () => {
+                          const updated = await request("resources", {
+                            token: result.token,
+                            index,
+                          });
+                          C([]);
+                          R({ ...result, ...updated });
+                        })
+                      }
+                    >
+                      {row.loaded
+                        ? "重新读取详情、封面和歌词"
+                        : "读取详情、封面和歌词"}
+                    </Button>
+                    {row.loaded && !row.coverArt && (
+                      <p>
+                        封面 ·{" "}
+                        {row.coverError
+                          ? messages[row.coverError] || row.coverError
+                          : "未取得，可重新读取"}
+                      </p>
+                    )}
+                    {row.loaded && !row.lyrics && (
+                      <p>
+                        歌词 ·{" "}
+                        {row.lyricError
+                          ? messages[row.lyricError] || row.lyricError
+                          : "未取得"}
+                      </p>
+                    )}
+                  </>
+                )}
+                {row.source === "mb" && row.release && (
                   <Button
                     variant="outline"
                     disabled={
@@ -570,7 +615,7 @@ function Song({
                       <input
                         type="checkbox"
                         aria-label={"采纳" + fields[k]}
-                        disabled={busy || !row?.[k]}
+                        disabled={busy || row?.loaded === false || !row?.[k]}
                         checked={selected.includes(k)}
                         onChange={(e) =>
                           C(
@@ -609,7 +654,9 @@ function Song({
                       {k === "lyrics"
                         ? row?.lyricType
                         : k === "coverArt" && row?.image
-                          ? "Cover Art Archive · " + row.image
+                          ? name(row.coverSource || row.source) +
+                            " · " +
+                            row.image
                           : ""}
                     </small>
                     <strong>{row?.blocked[k]}</strong>

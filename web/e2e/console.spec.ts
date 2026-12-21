@@ -59,6 +59,11 @@ test("初始化、双端口隔离、配置、移动端与会话", async ({
       `import runpy
 from zmusic import providers
 async def sample(source, query, timeout):
+    if source == "qq":
+        row = dict(source="qq", id="mock-mid", title="测试单曲", artist="测试歌手")
+        if isinstance(query,dict):
+            row.update(album="快速搜索专辑",loaded=True,lyrics="匿名歌词样本")
+        return [row]
     assert source == "lrc"
     return [dict(source="lrc", id="mock-1", title="测试单曲", artist="测试歌手", album="模拟专辑", lyrics="歌词预览样本")]
 providers.fetch = sample
@@ -201,6 +206,27 @@ runpy.run_module("zmusic", run_name="__main__")`,
     resumeStats();
     await expect(page.getByRole("button", { name: "检索候选" })).toBeEnabled();
     await page.unroute("**/api/online");
+    const qq = page.locator(".lib-task").filter({ hasText: "QQ 音乐" });
+    page.once("dialog", (d) => d.accept());
+    await qq.getByRole("button", { name: "启用", exact: true }).click();
+    await expect(qq.getByRole("button", { name: "停用" })).toBeVisible();
+    await page.getByLabel("高置信度自动补缺").uncheck();
+    await page.getByRole("button", { name: "检索候选" }).click();
+    await page
+      .getByRole("button", { name: "读取详情、封面和歌词", exact: true })
+      .click();
+    await expect(page.getByText("匿名歌词样本").first()).toBeVisible();
+    await page.getByLabel("采纳专辑", { exact: true }).check();
+    page.once("dialog", (d) => d.accept());
+    await page.getByRole("button", { name: "保存所选 1 项" }).click();
+    await expect(undoAlbum).toBeVisible();
+    page.once("dialog", (d) => d.accept());
+    await undoAlbum.click();
+    await expect(undoAlbum).toHaveCount(0);
+    await qq.getByRole("button", { name: "停用" }).click();
+    await expect(
+      qq.getByRole("button", { name: "启用", exact: true }),
+    ).toBeVisible();
     await expect(
       lrc.getByRole("button", { name: "启用", exact: true }),
     ).toBeVisible();

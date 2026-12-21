@@ -13,17 +13,19 @@ from pathlib import Path
 import httpx
 from PIL import Image
 
+from . import domestic
 from .companions import image_ok
 from .settings import Failure
 
 SOURCES = {
+    **domestic.SOURCES,
     "mb": ("MusicBrainz", "录音、发行版本、日期、曲序"),
     "caa": ("Cover Art Archive", "指定发行版正面封面，需同时启用 MusicBrainz 搜索"),
     "lrc": ("LRCLIB", "同步及纯文本歌词、曲名、歌手、专辑"),
     "tencent": ("腾讯云音速达", "授权曲库检索、歌手、专辑、时长"),
 }
 KEY_FILE = Path("/run/secrets/yinsuda.json")
-UA = "ZMusic302/0.4.0 ( https://github.com/jaybinler/Zmusic302 )"
+UA = "ZMusic302/0.4.1 ( https://github.com/jaybinler/Zmusic302 )"
 UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
 LIMIT = 2 * 1024**2
 
@@ -157,6 +159,8 @@ def _image(raw):
 
 async def fetch(src, query, timeout):
     """取回已启用来源的有限候选或封面，错误只公开分类。"""
+    if src in domestic.SOURCES:
+        return await domestic.fetch(src, query, timeout)
     try:
         options = {}
         if src == "caa":

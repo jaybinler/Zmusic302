@@ -1,8 +1,14 @@
-# ZMusic-302 0.4.0 · 极音乐助手
+# ZMusic-302 0.4.1 · 极音乐助手
 
 保留极音乐媒体库和极空间原生挂载，音流通过播放端口访问 Subsonic。网关用当前用户的 getSong 鉴权，匹配 115 文件，仅返回短时 HTTPS 直链或错误。播放首跳 302 不代表完整播放。无需挂载音乐盘、Docker 套接字或运行额外数据库。
 
-## 0.4.0 单曲在线补全
+## 0.4.1 单曲在线补全
+
+从 v0.4.0 升级沿用版本 7 资料库和原有来源设置。三个新来源默认停用，分别启用后即可免登录检索，无需提供账号或 Cookie。第三方接口的可用性和内容许可需分别核实。批量补全计划在 v0.4.2 开发。
+
+在候选列表选中录音后，点击「读取详情、封面和歌词」。高置信度模式会对每个新来源至多追加一次详情查询，遇到合辑、多个难以区分的版本或来源失败时请人工核对。每组预览只保留一张图片，切回其他候选可重新读取。酷狗详情需分步核对音频、专辑和歌词，超时可将该来源调至 20 秒后重试。
+
+网易云和酷狗的每次搜索或单曲核查都启动独立 Python 子进程，超时、取消或输出超过 256 KiB 会终止并回收。进程隔离用于限制原生崩溃影响，子进程与服务使用相同系统账号。建议使用项目 Linux AMD64 镜像。手动部署该架构需安装 libcurl4，并按 Dockerfile 校验 [MusicLibrary v0.0.9](https://github.com/2061360308/MusicLibrary/releases/tag/v0.0.9) 的 Linux x64 包，将三个动态库放入 MusicLibrary/lib 并配置动态链接器。实测 pymusiclibrary 0.0.4 的 Linux wheel 仅带 Windows DLL。
 
 升级前停容器备份 config、data、Compose 和 .env。首次打开旧资料库会在 data 下创建 library-时间戳.bak 并将结构升级到版本 7。无需重新扫描曲库。回滚时停止服务，恢复升级前的库和配置，使用 v0.3.5 收尾镜像 `ghcr.io/jaybinler/zmusic302:sha-11dbbddaf440962d7d1fd2f009456e8eb4913943`。版本 7 的新增决定不能由旧程序读取。
 
@@ -14,12 +20,15 @@
 
 | 来源 | 使用范围 | 接入要求 |
 | --- | --- | --- |
+| [网易云音乐](https://github.com/2061360308/MusicLibrary) | 歌曲 ID、发行信息、封面、同步歌词 | 免登录，注意合辑版本 |
+| [QQ 音乐](https://github.com/L-1124/QQMusicApi) | 快速搜索、歌曲 MID、专辑封面、同步歌词 | 免登录，候选数可能受限 |
+| [酷狗音乐](https://github.com/2061360308/MusicLibrary) | 音频哈希、专辑、封面、同步歌词 | 免登录，逐次独立进程 |
 | [MusicBrainz](https://musicbrainz.org/doc/MusicBrainz_API) | 录音、发行、日期及曲序 | 按服务和数据许可使用，检索可能受共享出口限流影响 |
 | [Cover Art Archive](https://musicbrainz.org/doc/Cover_Art_Archive) | 按 MusicBrainz 发行 ID 获取正面封面 | 需允许访问 archive.org，图片授权需单独确认 |
 | [LRCLIB](https://lrclib.net/docs) | 同步歌词与纯文本歌词 | 启用前核实歌词使用权限 |
 | [腾讯云音速达](https://cloud.tencent.com/document/api/1592/76186) | 已获授权应用的歌曲检索 | 按合同范围和配额使用，需挂载授权文件 |
 
-腾讯云仅在具备相应授权时配置。在宿主机 secrets/yinsuda.json 中提供 SecretId、SecretKey、AppName、UserId 四个非空字符串，使用专用应用用户标识和最小权限的密钥。Compose 已将 secrets 只读挂载至 /run/secrets。仅允许容器运行用户读取，不提交文件。请求包含应用标识、应用用户标识和检索词。国内其他平台的直接接口未确认授权，未接入。无需向在线平台提供极音乐或 115 凭据。
+腾讯云仅在具备相应授权时配置。在宿主机 secrets/yinsuda.json 中提供 SecretId、SecretKey、AppName、UserId 四个非空字符串，使用专用应用用户标识和最小权限的密钥。Compose 已将 secrets 只读挂载至 /run/secrets。仅允许容器运行用户读取，不提交文件。请求包含应用标识、应用用户标识和检索词。无需向在线平台提供极音乐或 115 凭据。
 
 ## 0.3.5 调查功能
 

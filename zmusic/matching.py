@@ -25,7 +25,7 @@ LABELS = {
     "year": "年份",
 }
 VERSION = re.compile(
-    r"现场|演唱会|翻唱|重制|重录|混音|伴奏|原声|合辑|精选|纪念|豪华|清唱|不插电|[国粤]语版|(?<![a-z])(?:live|cover|remaster(?:ed)?|remix|instrumental|deluxe|acoustic|karaoke|version|edit|demo|unplugged|mono|stereo|compilation)(?![a-z])",
+    r"现场|演唱会|翻唱|重制|重录|混音|伴奏|原声|合辑|精选|典藏|金曲|群星|纪念|豪华|清唱|不插电|[国粤]语版|(?<![a-z])(?:live|cover|remaster(?:ed)?|remix|instrumental|deluxe|acoustic|karaoke|version|edit|demo|unplugged|mono|stereo|compilation)(?![a-z])",
     re.IGNORECASE,
 )
 STAMP = re.compile(r"\[(\d{1,3}):([0-5]\d)(?:[.:](\d{1,3}))?\]")
@@ -131,6 +131,8 @@ def assess(local, row):
         eligible=score >= 95
         and not conflicts
         and not row.get("edition")
+        and not row.get("coverError")
+        and not row.get("lyricError")
         and not local.get("multi")
         and (not row.get("discNumber") or bool(local.get("discNumber"))),
     )
@@ -155,6 +157,7 @@ def automatic(local, rows):
         and k in local["missing"]
         and k not in local["manual"]
         and (k != "lyrics" or best.get("synced"))
+        and (k != "coverArt" or bool(best.get("release")))
         and (
             k not in ("year", "track", "discNumber", "albumArtist")
             or best.get("release")
