@@ -797,6 +797,12 @@ class Library:
                         for k, v in json.loads(previous[0]).items()
                         if k in ("LRC", "伴随封面", "伴随图片明细")
                     }
+            self.record["verified_raw"] = await self.db(
+                lambda db: db.execute(
+                    "SELECT value FROM observations JOIN tracks ON track=tracks.id WHERE scope=? AND sid=? AND source='原曲' AND verified=1",
+                    (scope, sid),
+                ).fetchone()
+            )
             await self._invalidate(
                 scope,
                 sid,
@@ -904,7 +910,7 @@ class Library:
             if not set(values) - {"duration"}:
                 self.record["errors"]["原曲"] = "invalid_audio_tags"
                 self.record["state"] = "仅时长成功"
-            previous = await self.db(
+            previous = self.record.get("verified_raw") or await self.db(
                 lambda db: db.execute(
                     "SELECT value FROM observations JOIN tracks ON track=tracks.id WHERE scope=? AND sid=? AND source='原曲' AND verified=1",
                     (scope, sid),
@@ -980,7 +986,7 @@ class Library:
         # 已完成项仅比对上游身份。重扫后发生变化的 ID 进入人工确认。
         completed = await self.db(
             lambda db: db.execute(
-                "SELECT w.sid,t.identity FROM work w JOIN tracks t ON t.sid=w.sid AND t.scope=? WHERE task=? AND state IN ('成功','无标签')",
+                "SELECT w.sid,t.identity FROM work w JOIN tracks t ON t.sid=w.sid AND t.scope=? WHERE task=? AND state IN ('成功','无标签','仅时长成功')",
                 (scope, self.task),
             ).fetchall()
         )

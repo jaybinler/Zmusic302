@@ -491,13 +491,14 @@ export function Progress({
         const group = rows.filter((r) => f === "全部" || r.fmt === f);
         const n = (s: string) =>
           group.filter((r) => r.state === s).reduce((v, r) => v + r.n, 0);
-        const tried = n("成功") + n("无标签") + n("失败");
+        const tried = n("成功") + n("无标签") + n("仅时长成功") + n("失败");
         return (
           <p key={f}>
             {f} · 尝试 {tried} · 成功 {n("成功")}（{ratio(n("成功"), tried)}）·
-            无标签 {n("无标签")} · 失败 {n("失败")} · 跳过 {n("跳过")} · 待处理{" "}
-            {n("待处理")} · 原曲 {size(group.reduce((v, r) => v + r.audio, 0))}{" "}
-            · 伴随 {size(group.reduce((v, r) => v + r.extra, 0))}
+            无标签 {n("无标签")} · 仅时长成功 {n("仅时长成功")} · 失败{" "}
+            {n("失败")} · 跳过 {n("跳过")} · 待处理 {n("待处理")} · 原曲{" "}
+            {size(group.reduce((v, r) => v + r.audio, 0))} · 伴随{" "}
+            {size(group.reduce((v, r) => v + r.extra, 0))}
           </p>
         );
       })}

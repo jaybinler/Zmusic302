@@ -54,7 +54,17 @@ test("初始化、双端口隔离、配置、移动端与会话", async ({
   );
   const server = spawn(
     process.env.TEST_PYTHON || "python",
-    ["-m", "zmusic", config],
+    [
+      "-c",
+      `import runpy
+from zmusic import providers
+async def sample(source, query, timeout):
+    assert source == "lrc"
+    return [dict(source="lrc", id="mock-1", title="测试单曲", artist="测试歌手", album="模拟专辑", lyrics="歌词预览样本")]
+providers.fetch = sample
+runpy.run_module("zmusic", run_name="__main__")`,
+      config,
+    ],
     { cwd: "..", env: { ...process.env, ZMUSIC_DATA: dir }, stdio: "inherit" },
   );
   const url = "http://127.0.0.1:" + admin;
@@ -143,6 +153,34 @@ test("初始化、双端口隔离、配置、移动端与会话", async ({
     await expect(page.getByText(/对照调查 · 部分失败/)).toBeVisible({
       timeout: 10000,
     });
+    await page.getByRole("button", { name: "曲目", exact: true }).click();
+    await page.getByRole("button", { name: "补全本曲" }).click();
+    await expect(page.getByLabel("在线检索词")).toHaveValue(/测试单曲/);
+    await expect(page.getByText("逐字段核对")).toBeVisible();
+    await page.getByRole("button", { name: "检索候选" }).click();
+    await expect(page.getByText("请先启用至少一个检索来源")).toBeVisible();
+    const lrc = page.locator(".lib-task").filter({ hasText: "LRCLIB" });
+    page.once("dialog", (d) => d.accept());
+    await lrc.getByRole("button", { name: "启用", exact: true }).click();
+    await expect(lrc.getByRole("button", { name: "停用" })).toBeVisible();
+    await page.getByRole("button", { name: "检索候选" }).click();
+    await expect(page.getByText("歌词预览样本").first()).toBeVisible();
+    await page.getByLabel("采纳专辑", { exact: true }).check();
+    page.once("dialog", (d) => d.accept());
+    await page.getByRole("button", { name: "保存所选 1 项" }).click();
+    const undoAlbum = page.getByRole("button", {
+      name: "撤销专辑",
+      exact: true,
+    });
+    await expect(undoAlbum).toBeVisible();
+    await expect(page.getByRole("button", { name: "撤销歌词" })).toHaveCount(0);
+    page.once("dialog", (d) => d.accept());
+    await undoAlbum.click();
+    await expect(undoAlbum).toHaveCount(0);
+    await lrc.getByRole("button", { name: "停用" }).click();
+    await expect(
+      lrc.getByRole("button", { name: "启用", exact: true }),
+    ).toBeVisible();
     await page.getByRole("button", { name: "曲目", exact: true }).click();
     await page.getByRole("button", { name: "测试单曲" }).click();
     await expect(page.getByText("现场核验")).toBeVisible();

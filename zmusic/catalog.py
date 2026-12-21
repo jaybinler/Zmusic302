@@ -193,7 +193,7 @@ def _put(db, scope, sid, source, value, identity=None, seen=None):
 
 def _check(db):
     if (
-        db.execute("PRAGMA user_version").fetchone()[0] not in (1, 2, 3, 4, 5, 6)
+        db.execute("PRAGMA user_version").fetchone()[0] not in (1, 2, 3, 4, 5, 6, 7)
         or db.execute("PRAGMA integrity_check").fetchone()[0] != "ok"
         or db.execute("PRAGMA foreign_key_check").fetchone()
     ):
@@ -209,7 +209,15 @@ def _check(db):
         "failures",
     ):
         db.execute(f"SELECT 1 FROM {name} LIMIT 1")
-    if db.execute("PRAGMA user_version").fetchone()[0] == 6:
+    if db.execute("PRAGMA user_version").fetchone()[0] == 7:
+        for name in (
+            "online_events",
+            "online_current",
+            "online_resources",
+            "online_sources",
+        ):
+            db.execute(f"SELECT 1 FROM {name} LIMIT 1")
+    if db.execute("PRAGMA user_version").fetchone()[0] >= 6:
         db.execute("SELECT 1 FROM correction_history LIMIT 1")
     if db.execute("PRAGMA user_version").fetchone()[0] >= 5:
         for name in ("correction_runs", "corrections", "run_items"):
@@ -233,7 +241,7 @@ class Catalog:
                 db.row_factory = sqlite3.Row
                 db.execute("PRAGMA foreign_keys=ON")
                 version = db.execute("PRAGMA user_version").fetchone()[0]
-                if version in (1, 2, 3, 4, 5):
+                if version in (1, 2, 3, 4, 5, 6):
                     self.maintain(db, "backup", "")
                 if version == 0:
                     db.executescript(SCHEMA)
@@ -260,7 +268,12 @@ class Catalog:
                     CREATE TABLE correction_history(id INTEGER PRIMARY KEY,scope TEXT NOT NULL,prior INTEGER REFERENCES correction_runs,run INTEGER REFERENCES correction_runs);
                     PRAGMA user_version=6;
                     COMMIT;""")
-                elif version != 6:
+                    version = 6
+                if version == 6:
+                    from .enrichment import MIGRATION as online_upgrade
+
+                    db.executescript(online_upgrade)
+                elif version != 7:
                     raise Failure(409, "invalid_library")
                 if not self.started:
                     db.execute(
@@ -385,7 +398,7 @@ class Catalog:
             ],
             "tasks": tasks,
             "bytes": self.path.stat().st_size,
-            "version": 6,
+            "version": 7,
             "backups": sorted(
                 [
                     p.name

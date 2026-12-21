@@ -69,16 +69,19 @@ const sections = [
   "内部可靠候选",
   "待核实",
   "仍需在线补全",
+  "在线已补全",
   "未完全验证",
 ];
 
 /** 离线比较仅加载当前分区，变更需携带服务端预览版本。 */
 export function Corrections({
+  openOnline,
   scope,
   fields,
   busy,
   sample,
 }: {
+  openOnline: (sid: string) => void;
   sample: (songs: string[]) => void;
   scope: string;
   fields: Record<string, string>;
@@ -304,7 +307,8 @@ export function Corrections({
         <p>
           按详情字段、直连封面与去重歌词统计。未完全验证单列。原始调查报告保留源值口径，本页另计人工确认的{" "}
           {t.已确认补全 || 0} 个补全候选。当前生效派生值 {t.生效派生值 || 0}{" "}
-          个。已拒绝 {t.已拒绝补全 || 0} 项，待确认 {c.可批量确认?.fields || 0} 项。
+          个。已拒绝 {t.已拒绝补全 || 0} 项，待确认 {c.可批量确认?.fields || 0}{" "}
+          项。
         </p>
       </Panel>
       <Panel title="待处理明细">
@@ -463,6 +467,19 @@ export function Corrections({
                             .join(" · ")}
                         </small>
                         <small>{r.sid}</small>
+                        {[
+                          "补全需求",
+                          "仍需在线补全",
+                          "在线已补全",
+                          "内部可靠候选",
+                        ].includes(stage) && (
+                          <Button
+                            variant="ghost"
+                            onClick={() => openOnline(r.sid)}
+                          >
+                            补全本曲
+                          </Button>
+                        )}
                       </td>
                       <td>{fields[r.field || ""] || "—"}</td>
                       <td>{"left" in r ? display(r.left) : "—"}</td>

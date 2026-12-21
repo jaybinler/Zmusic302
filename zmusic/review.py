@@ -556,9 +556,18 @@ def overview(db, cmd, export=False):
         for r in groups["修正候选"]
         if r.get("effective") and r["decision"] == "确认" and r["right"] == ""
     }
+    online = {
+        (s, k)
+        for s, k in db.execute(
+            "SELECT t.sid,c.field FROM online_current c JOIN tracks t ON t.id=c.track WHERE t.scope=?",
+            (cmd.scope,),
+        )
+    }
     for item in groups["补全需求"]:
         if (item["sid"], item["field"]) in confirmed:
             item["reason"] = "内部可靠候选"
+        if (item["sid"], item["field"]) in online:
+            item["reason"] = "在线已补全"
         groups[item["reason"]].append(item)
     totals["生效派生值"] = sum(bool(r.get("effective")) for r in groups["修正候选"])
     totals["已确认补全"] = len(confirmed)

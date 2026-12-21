@@ -7,6 +7,7 @@ import type { Snapshot } from "./api";
 import { RefreshCw, DatabaseBackup, ScanSearch } from "lucide-react";
 
 import { Audit, Cleanup, Differences, Download } from "./audit";
+import { Online } from "./online";
 import { Corrections } from "./corrections";
 import { Insights } from "./insights";
 const fields: Record<string, string> = {
@@ -291,6 +292,12 @@ export function Library({
     [inspectId3, Inspect] = useState(false),
     [sidecars, Sidecars] = useState(false),
     [tab, B] = useState("曲目");
+  const [onlineSid, selectSong] = useState("");
+  function openOnline(sid: string) {
+    selectSong(sid);
+    B("在线补全");
+    document.querySelector(".library")?.scrollIntoView();
+  }
   const [sample, setSample] = useState("");
   const [part, Part] = useState("both"),
     [resource, Resource] = useState(""),
@@ -444,6 +451,7 @@ export function Library({
           "失败排查",
           "调查报告",
           "标签修正",
+          "在线补全",
           "冲突复核",
           "专辑复核",
           "资料库维护",
@@ -462,6 +470,7 @@ export function Library({
             value={scope}
             onChange={(e) => {
               reset();
+              selectSong("");
               Init(0);
               S(e.target.value);
               D(undefined);
@@ -488,8 +497,12 @@ export function Library({
         ))}
       </section>
       {tab === "质量总览" && <Insights key={scope} scope={scope} open={B} />}
+      {tab === "在线补全" && (
+        <Online key={scope} scope={scope} initial={onlineSid} fields={fields} />
+      )}
       {tab === "标签修正" && (
         <Corrections
+          openOnline={openOnline}
           sample={(songs) => {
             I(songs);
             B("扫描任务");
@@ -670,6 +683,13 @@ export function Library({
                             {t.summary.title || t.sid}
                           </Button>
                           <small>{t.sid}</small>
+                          <Button
+                            variant="ghost"
+                            disabled={!!t.review}
+                            onClick={() => openOnline(t.sid)}
+                          >
+                            补全本曲
+                          </Button>
                         </td>
                         <td>{t.summary.artist || "—"}</td>
                         <td>{t.summary.album || "—"}</td>

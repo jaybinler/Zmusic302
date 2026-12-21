@@ -22,6 +22,7 @@ from .cloud import validate
 from .credentials import MusicAuth
 from .diagnostics import diagnose, benchmark
 from .library import Command, Library
+from .online import Online, Request as OnlineRequest
 from .scheduler import SERVICES, check, schedule
 from .settings import Failure, Model, Settings
 
@@ -189,6 +190,13 @@ def admin_app(runtime, static=None):
     @app.exception_handler(sqlite3.Error)
     async def unavailable(request, exc):
         return _err("storage_error", 503)
+
+    online = Online(library)
+
+    @app.post("/api/online")
+    async def online_command(data: OnlineRequest):
+        """在现有管理登录与来源检查后操作补全资料。"""
+        return await online.execute(data)
 
     @app.post("/api/library")
     async def library_command(data: Command):

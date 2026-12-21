@@ -1,0 +1,646 @@
+import { useState, useEffect } from "react";
+import { api, messages, when } from "./api";
+import { Button, Panel, notify } from "./ui";
+
+type Values = Record<string, string>;
+type Source = {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  timeout: number;
+};
+type Summary = {
+  unknown: Record<string, number>;
+  total: number;
+  priority: number;
+  before: Record<string, number>;
+  after: Record<string, number>;
+  songs: { sid: string; title: string; artist: string; missing: string[] }[];
+};
+type View = { sources: Source[]; stats: Summary };
+type Candidate = {
+  id: string;
+  source: string;
+  release?: string;
+  country?: string;
+  edition?: string;
+  date?: string;
+  score: number;
+  points: Record<string, number>;
+  blocked: Values;
+  conflicts: string[];
+  lyricType?: string;
+  image?: string;
+  title: string;
+  artist?: string;
+  album?: string;
+  duration?: string;
+  discNumber?: string;
+  track?: string;
+  lyrics?: string;
+  coverArt?: string;
+  year?: string;
+  albumArtist?: string;
+};
+type State = {
+  sid: string;
+  version: string;
+  local: Values & { missing: string[] };
+  detail: Values;
+  raw: Values;
+  internal: Values;
+  origins: Values;
+  current: Record<string, number>;
+  events: {
+    id: number;
+    field: string;
+    stamp: number;
+    decision: string;
+    value?: string;
+    evidence: Partial<Candidate>;
+  }[];
+};
+type Search = {
+  state: State;
+  token: string;
+  rows: Candidate[];
+  errors: Values;
+  adopted: string[];
+};
+const keys = [
+  "artist",
+  "album",
+  "year",
+  "albumArtist",
+  "discNumber",
+  "track",
+  "coverArt",
+  "lyrics",
+] as const;
+
+function value(k: string, v?: string) {
+  if (!v) return "—";
+  if (k === "coverArt" && v.startsWith("data:image/"))
+    return <img width="144" src={v} alt="封面预览" />;
+  if (k === "lyrics") return <pre>{v}</pre>;
+  return v;
+}
+
+function Provider({
+  source,
+  change,
+}: {
+  source: Source;
+  change: (s: Source) => Promise<void>;
+}) {
+  const [timeout, T] = useState(source.timeout);
+  return (
+    <div className="lib-task">
+      <strong>{source.name}</strong> · {source.description}
+      <div className="lib-bar">
+        <span>{source.enabled ? "已启用" : "已停用"} · 每秒最多 1 次</span>
+        <label>
+          超时（秒）{" "}
+          <input
+            aria-label={source.name + " 超时"}
+            type="number"
+            min="2"
+            max="30"
+            value={timeout}
+            onChange={(e) => T(Number(e.target.value))}
+          />
+        </label>
+        <Button
+          variant="outline"
+          disabled={timeout === source.timeout}
+          job={() => change({ ...source, timeout })}
+        >
+          保存超时
+        </Button>
+        <Button
+          variant={source.enabled ? "outline" : "primary"}
+          job={async () => {
+            if (
+              source.enabled ||
+              confirm(
+                "请确认具备 " +
+                  source.name +
+                  " 的查询、预览与保存权限。启用后仅在主动检索或测试时联网。",
+              )
+            )
+              await change({ ...source, timeout, enabled: !source.enabled });
+          }}
+        >
+          {source.enabled ? "停用" : "启用"}
+        </Button>
+        <Button
+          variant="ghost"
+          disabled={!source.enabled}
+          job={async () => {
+            const r = await api("online", {
+              action: "test",
+              source: source.id,
+            });
+            notify(
+              r.count
+                ? "连接成功 · 返回 " + r.count + " 项"
+                : "服务可达，测试样本无结果",
+            );
+          }}
+        >
+          测试连接
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+/** 分区汇总与来源管理，选择单曲之前不发出外部请求。 */
+export function Online({
+  scope,
+  initial,
+  fields,
+}: {
+  scope: string;
+  initial: string;
+  fields: Values;
+}) {
+  const [data, D] = useState<View>(),
+    [settingsOpen, setSettingsOpen] = useState<boolean>(),
+    [sid, S] = useState(initial),
+    [filter, F] = useState(""),
+    [error, E] = useState("");
+  async function refresh() {
+    D(await api("online", { action: "overview", scope }));
+    E("");
+  }
+  useEffect(() => {
+    refresh().catch((e) => E(String(e)));
+  }, [scope]);
+  if (!data)
+    return (
+      <Panel title="在线补全">
+        {error || "读取本地资料…"}{" "}
+        {error && <Button job={refresh}>重试</Button>}
+      </Panel>
+    );
+  const { sources, stats } = data;
+  const songs = (stats.songs || []).filter((r) =>
+    [r.sid, r.title, r.artist]
+      .join(" ")
+      .toLowerCase()
+      .includes(filter.trim().toLowerCase()),
+  );
+  return (
+    <>
+      <Panel title="单曲在线补全">
+        <details
+          open={settingsOpen ?? !sources.some((s) => s.enabled)}
+          onToggle={(e) => setSettingsOpen(e.currentTarget.open)}
+        >
+          <summary>
+            在线平台设置 · 已启用 {sources.filter((s) => s.enabled).length} /{" "}
+            {sources.length}
+          </summary>
+          <p>
+            查询仅发送检索词或发行
+            ID。图片和歌词请按来源许可使用。腾讯云需配置音速达授权文件。网易云、QQ
+            音乐和酷狗直连接口授权未确认，未启用。
+          </p>
+          {sources.map((s) => (
+            <Provider
+              key={s.id + String(s.timeout)}
+              source={s}
+              change={async (v) => {
+                D(
+                  await api("online", {
+                    action: "configure",
+                    scope,
+                    source: v.id,
+                    enabled: v.enabled,
+                    timeout: v.timeout,
+                  }),
+                );
+                notify("来源设置已更新");
+              }}
+            />
+          ))}
+        </details>
+        {stats.songs && (
+          <>
+            <p>
+              优先补全 {stats.priority} 首 · 全部待在线补全 {stats.songs.length}{" "}
+              首 · 当前分区 {stats.total} 首
+            </p>
+            <details>
+              <summary>缺失统计与覆盖率</summary>
+              <p>
+                对照原始缺失与补全后的缺失。未完全验证的字段单列，不计入已验证覆盖率。
+              </p>
+              {keys.map((k) => (
+                <div key={k}>
+                  {fields[k]}　{stats.before[k] || 0} → {stats.after[k] || 0} 首
+                  · {coverage(stats, k)} · 未完全验证 {stats.unknown[k] || 0} 首
+                </div>
+              ))}
+            </details>
+            <div className="lib-bar">
+              <input
+                placeholder="筛选曲名、歌手或 ID"
+                aria-label="筛选待补曲目"
+                value={filter}
+                onChange={(e) => F(e.target.value)}
+              />
+              <select
+                value={sid}
+                aria-label="选择待补曲目"
+                onChange={(e) => S(e.target.value)}
+              >
+                <option value="">选择单曲</option>
+                {sid && !songs.some((s) => s.sid === sid) && (
+                  <option value={sid}>当前曲目 · {sid}</option>
+                )}
+                {songs.map((s) => (
+                  <option value={s.sid} key={s.sid}>
+                    {s.title} · {s.artist} · {s.sid}　
+                    {s.missing.map((k) => fields[k]).join(" / ")}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </>
+        )}
+      </Panel>
+      {sid && (
+        <Song
+          key={sid}
+          scope={scope}
+          sid={sid}
+          fields={fields}
+          sources={sources}
+          refresh={refresh}
+        />
+      )}
+    </>
+  );
+}
+
+function coverage(s: Summary, k: string) {
+  const n = s.total - (s.unknown[k] || 0);
+  return n
+    ? "覆盖率 " +
+        [s.before, s.after]
+          .map((x) => (((n - (x[k] || 0)) * 100) / n).toFixed(1) + "%")
+          .join(" → ")
+    : "暂无可核实样本";
+}
+
+function Song({
+  scope,
+  sid,
+  fields,
+  sources,
+  refresh,
+}: {
+  scope: string;
+  sid: string;
+  fields: Values;
+  sources: Source[];
+  refresh: () => Promise<void>;
+}) {
+  const [state, D] = useState<State>(),
+    [query, Q] = useState(""),
+    [auto, A] = useState(true),
+    [error, E] = useState(""),
+    [result, R] = useState<Search>(),
+    [index, I] = useState(0),
+    [selected, C] = useState<string[]>([]),
+    [busy, B] = useState(false);
+  const request = (action: string, extra: object = {}) =>
+    api("online", { scope, sid, action, version: state?.version, ...extra });
+  function reset() {
+    R(undefined);
+    C([]);
+    I(0);
+  }
+  async function reload() {
+    const r: State = await request("detail");
+    D(r);
+    reset();
+    Q([r.local.title, r.local.artist].filter(Boolean).join(" "));
+    E("");
+  }
+  useEffect(() => {
+    reload().catch((e) => E(String(e)));
+  }, [sid]);
+  if (!state)
+    return (
+      <Panel title="单曲资料">
+        {error || "读取曲目…"}
+        <Button job={reload}>重新加载</Button>
+      </Panel>
+    );
+  const { local, detail, internal, raw, origins, current, events } = state;
+  const row = result?.rows[index];
+  const name = (id?: string) => sources.find((s) => s.id === id)?.name || id;
+  async function perform(job: () => Promise<void>) {
+    B(true);
+    E("");
+    try {
+      await job();
+    } catch (e) {
+      E(String(e));
+    } finally {
+      B(false);
+    }
+  }
+  async function decide(action: string, list: string[]) {
+    if (
+      !confirm(
+        (action === "save" && row?.conflicts.length
+          ? "存在差异（" +
+            row.conflicts.join("、") +
+            "）。已核对录音与专辑版本？\n"
+          : "") +
+          ({ undo: "撤销", reject: "拒绝", save: "确认保存" } as Values)[
+            action
+          ] +
+          " · " +
+          list.map((k) => fields[k]).join("、") +
+          "？仅更新本曲的独立补全记录。",
+      )
+    )
+      return;
+    await perform(async () => {
+      D(await request(action, { fields: list, index, token: result?.token }));
+      reset();
+      notify("补全记录已更新");
+      await refresh();
+    });
+  }
+  return (
+    <>
+      <Panel
+        title={local.title || sid}
+        action={
+          <Button variant="ghost" disabled={busy} job={reload}>
+            刷新本曲
+          </Button>
+        }
+      >
+        <p>
+          {[
+            local.artist,
+            local.album,
+            local.duration && local.duration + " 秒",
+            sid,
+          ]
+            .filter(Boolean)
+            .join(" · ")}
+        </p>
+        <div className="lib-bar">
+          <span>
+            待补字段 ·{" "}
+            {local.missing.map((k) => fields[k]).join("、") || "无明确缺失"}
+          </span>
+          <input
+            aria-label="在线检索词"
+            maxLength={256}
+            value={query}
+            onChange={(e) => Q(e.target.value)}
+            disabled={busy}
+          />
+          <Button
+            disabled={busy || !query.trim()}
+            job={() =>
+              perform(async () => {
+                reset();
+                const r: Search = await request("search", { query, auto });
+                D(r.state);
+                R(r);
+                if (r.adopted.length) await refresh();
+              })
+            }
+          >
+            检索候选
+          </Button>
+          <label>
+            <input
+              type="checkbox"
+              checked={auto}
+              disabled={busy}
+              onChange={(e) => A(e.target.checked)}
+            />{" "}
+            高置信度自动补缺
+          </label>
+        </div>
+        {busy && <p role="status">正在处理本曲…</p>}
+        {error && <p role="alert">{error}</p>}
+        {result && (
+          <>
+            {Object.entries(result.errors).map(([k, v]) => (
+              <p key={k} role="alert">
+                {name(k)} · {messages[v] || v}
+              </p>
+            ))}
+            {!!result.adopted.length && (
+              <p role="status">
+                自动采纳了 {result.adopted.map((k) => fields[k]).join("、")}
+                ，可逐项撤销。
+              </p>
+            )}
+            {!row ? (
+              <p>没有可用候选，请调整检索词或检查来源。</p>
+            ) : (
+              <>
+                <div className="lib-bar">
+                  <select
+                    aria-label="选择录音版本"
+                    value={index}
+                    disabled={busy}
+                    onChange={(e) => {
+                      I(Number(e.target.value));
+                      C([]);
+                    }}
+                  >
+                    {result.rows.map((r, i) => (
+                      <option key={i} value={i}>
+                        {r.score} 分 · {name(r.source)} ·{" "}
+                        {[
+                          r.title,
+                          r.artist,
+                          r.album,
+                          r.date,
+                          r.edition,
+                          r.country,
+                          r.duration && r.duration + " 秒",
+                          r.release || r.id,
+                        ]
+                          .filter(Boolean)
+                          .join(" / ")}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <p>
+                  <strong>
+                    {row.title} · {row.artist}
+                  </strong>
+                  　{row.album} · {row.duration || "—"} 秒 · {row.date}{" "}
+                  {row.edition} {row.country}
+                </p>
+                <p>
+                  {name(row.source)} · {row.id}{" "}
+                  {row.release && " / " + row.release}
+                </p>
+                <p>
+                  {Object.entries(row.points)
+                    .map(([k, n]) => k + " " + n)
+                    .join(" · ")}
+                  　
+                  {row.conflicts.length
+                    ? "待复核 · " + row.conflicts.join("、")
+                    : "请核实所选录音与发行版本"}
+                </p>
+                {row.release && (
+                  <Button
+                    variant="outline"
+                    disabled={
+                      busy || !sources.find((s) => s.id === "caa")?.enabled
+                    }
+                    job={() =>
+                      perform(async () => {
+                        const updated = await request("cover", {
+                          token: result.token,
+                          index,
+                        });
+                        R({
+                          ...result,
+                          rows: result.rows.map((r, i) =>
+                            i === index
+                              ? updated
+                              : { ...r, coverArt: undefined, image: undefined },
+                          ),
+                        });
+                      })
+                    }
+                  >
+                    预览本发行版封面
+                  </Button>
+                )}
+              </>
+            )}
+          </>
+        )}
+      </Panel>
+      <Panel title="逐字段核对">
+        <div className="lib-scroll">
+          <table>
+            <thead>
+              <tr>
+                {[
+                  "字段",
+                  "极音乐详情",
+                  "原曲 / 内部候选",
+                  "当前展示",
+                  "在线候选",
+                  "保存后",
+                ].map((k) => (
+                  <th key={k}>{k}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {keys.map((k) => (
+                <tr key={k}>
+                  <td>
+                    <label>
+                      <input
+                        type="checkbox"
+                        aria-label={"采纳" + fields[k]}
+                        disabled={busy || !row?.[k]}
+                        checked={selected.includes(k)}
+                        onChange={(e) =>
+                          C(
+                            e.target.checked
+                              ? [...selected, k]
+                              : selected.filter((x) => x !== k),
+                          )
+                        }
+                      />{" "}
+                      {fields[k]}
+                    </label>
+                    {current[k] && (
+                      <Button
+                        variant="ghost"
+                        disabled={busy}
+                        job={() => decide("undo", [k])}
+                      >
+                        撤销{fields[k]}
+                      </Button>
+                    )}
+                  </td>
+                  <td>{value(k, detail[k])}</td>
+                  <td>
+                    {value(k, raw[k])}
+                    {internal[k] && internal[k] !== raw[k] && (
+                      <div>内部候选 {value(k, internal[k])}</div>
+                    )}
+                  </td>
+                  <td>
+                    {value(k, local[k])}
+                    <small>{origins[k]}</small>
+                  </td>
+                  <td>
+                    {value(k, row?.[k])}
+                    <small>
+                      {k === "lyrics"
+                        ? row?.lyricType
+                        : k === "coverArt" && row?.image
+                          ? "Cover Art Archive · " + row.image
+                          : ""}
+                    </small>
+                    <strong>{row?.blocked[k]}</strong>
+                  </td>
+                  <td>
+                    {selected.includes(k) ? value(k, row?.[k]) : "保留当前值"}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        {row && (
+          <div className="lib-bar">
+            <Button
+              disabled={
+                busy || !selected.length || selected.some((k) => row.blocked[k])
+              }
+              job={() => decide("save", selected)}
+            >
+              保存所选 {selected.length} 项
+            </Button>
+            <Button
+              variant="outline"
+              disabled={busy || !selected.length}
+              job={() => decide("reject", selected)}
+            >
+              拒绝所选
+            </Button>
+          </div>
+        )}
+        <details>
+          <summary>最近变更 · {events.length} 项</summary>
+          {events.map((e) => (
+            <div className="lib-task" key={e.id}>
+              {when(e.stamp)} · {fields[e.field]} · {e.decision}　{e.value}{" "}
+              {name(e.evidence.source)} {e.evidence.title} {e.evidence.date}{" "}
+              {e.evidence.edition} {e.evidence.id} {e.evidence.release}
+            </div>
+          ))}
+        </details>
+      </Panel>
+    </>
+  );
+}

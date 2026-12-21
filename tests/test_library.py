@@ -290,7 +290,7 @@ def test_migration_and_recheck(rt):
         db.execute("INSERT INTO observations VALUES(1,'原曲','{}',1)")
         db.execute("INSERT INTO tasks(scope,status) VALUES('a','运行中')")
     data = cat.run(cat.overview, "a", "", "", False, 0)
-    assert data["version"] == 6 and data["tasks"][0]["status"] == "中断"
+    assert data["version"] == 7 and data["tasks"][0]["status"] == "中断"
     assert cat.run(catalog.report, "a")["原曲"]["title"] == [1, 1, 0]
     asyncio.run(rt.library._invalidate("a", "1", "原曲"))
     assert cat.run(catalog.report, "a") == {}
