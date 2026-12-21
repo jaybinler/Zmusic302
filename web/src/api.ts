@@ -109,6 +109,7 @@ export const messages: Record<string, string> = {
   lyric_mismatch: "歌词与曲名、歌手或时长不符",
   preview_required: "请先读取该候选的详情",
   source_restricted: "平台限制匿名访问，请稍后重试或选用其他来源",
+  source_cooling: "来源暂时退避，稍后可重试",
   source_rate: "来源暂时限流或不可用，请稍后重试",
   source_disabled: "请先启用至少一个检索来源",
   invalid_keyword: "请使用曲名和歌手检索，移除路径或敏感参数",

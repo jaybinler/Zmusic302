@@ -8,7 +8,7 @@ from typing import Literal
 from pydantic import Field
 
 from . import batch_store as data
-from . import enrichment, matching
+from . import enrichment, matching, replay, rescore
 from .online import Request
 from .settings import Failure, Model
 
@@ -19,6 +19,9 @@ class BatchRequest(Model):
     action: Literal[
         "options",
         "preview",
+        "rescore_preview",
+        "rescore_start",
+        "report",
         "start",
         "pause",
         "resume",
@@ -40,6 +43,7 @@ class BatchRequest(Model):
     token: str = Field(default="", max_length=64)
     delay: int = Field(default=2, ge=1, le=60)
     auto: bool = False
+    resources: bool = False
     incremental: bool = True
     source: str = Field(default="", max_length=20)
     score: int = Field(default=0, ge=0, le=100)
@@ -67,23 +71,32 @@ class Batches:
                 return await self.db(data.view, cmd)
             if cmd.action == "options":
                 return await self.db(data.options, cmd.scope)
+            if cmd.action == "report":
+                return await self.db(replay.report, cmd)
+            if cmd.action == "rescore_preview":
+                return await self.db(replay.plan, cmd)
             if cmd.action == "preview":
                 return await self.db(data.plan, cmd)
             if cmd.action == "reviewed":
                 await self.db(data.reviewed, cmd)
                 return {"ok": True}
             running = self.job and not self.job.done()
-            if running and cmd.action in ("start", "resume", "retry"):
+            if running and cmd.action in ("start", "rescore_start", "resume", "retry"):
                 raise Failure(409, "busy")
             result = await self.db(
-                data.plan if cmd.action == "start" else data.transition, cmd
+                replay.plan
+                if cmd.action == "rescore_start"
+                else data.plan
+                if cmd.action == "start"
+                else data.transition,
+                cmd,
             )
             if cmd.action == "rollback":
                 return result
             if cmd.action in ("pause", "cancel") and running and self.current == result:
                 self.job.cancel()
                 await asyncio.gather(self.job, return_exceptions=True)
-            if cmd.action in ("start", "resume", "retry"):
+            if cmd.action in ("start", "rescore_start", "resume", "retry"):
                 self.current = result
                 self.job = asyncio.create_task(self._run(cmd.scope, result))
                 self.library.batch_job = self.job
@@ -94,14 +107,15 @@ class Batches:
         try:
             while work := await self.db(data.next_item, scope, bid):
                 item, opt, prefs = work
-                status = await self._item(scope, item, opt, prefs)
+                status, requested = await self._item(scope, item, opt, prefs)
                 failures = failures + 1 if status == "失败" else 0
                 if not await self.db(data.has_pending, bid):
                     return
                 if failures >= 3:
                     await self.db(data.halt, bid, "连续三首失败，请检查来源后继续")
                     return
-                await asyncio.sleep(opt["delay"] * (2**failures))
+                if requested:
+                    await asyncio.sleep(opt["delay"] * (2**failures))
         except Exception as exc:  # noqa: BLE001 — 后台任务只暴露安全分类
             reason = exc.code if isinstance(exc, Failure) else "storage_error"
             try:
@@ -118,36 +132,58 @@ class Batches:
             version=item["version"],
             auto=opt["auto"],
         )
+        requested = not opt.get("parent")
         try:
             snap = await self.db(enrichment.snapshot, scope, cmd.sid)
-            if snap["version"] != cmd.version:
-                raise Failure(409, "selection_changed")
-            rows, errors, allowed = await self.online.candidates(
-                cmd, snap, prefs, batch=True
-            )
+            if snap["version"] != cmd.version or not item.get("valid", True):
+                await self.db(data.finish, cmd, item, [], {}, "跳过", "记录已变化")
+                return "跳过", False
             targets = json.loads(item["fields"])
-            fields = [k for k in allowed if k in targets]
-            reason = "、".join(f"{s} · {code}" for s, code in errors.items())
+            local = snap["local"]
+            if opt.get("parent"):
+                rows = rescore.rank(local, json.loads(item["candidates"]))
+                errors = {}
+                cached, _ = rescore.decide(local, rows, targets)
+                target = rescore.detail_target(
+                    local, rows, set(targets) - set(cached), prefs
+                )
+                if target:
+                    requested = True
+                    try:
+                        detail = await self.online.resources(cmd, local, target)
+                        # 补封面时由 SDK 一并返回的歌词不参与已有歌词的重新竞争。
+                        if "lyrics" in cached:
+                            detail.pop("lyrics", None)
+                        rows = rescore.rank(
+                            local, [detail if r is target else r for r in rows]
+                        )
+                    except Failure as exc:
+                        errors[target["source"]] = exc.code
+            else:
+                rows, errors, _ = await self.online.candidates(
+                    cmd, snap, prefs, batch=True
+                )
+                rows = rescore.rank(local, rows)
+            fields, reasons = rescore.decide(local, rows, targets)
+            if not opt["auto"]:
+                fields = {}
+            notes = [f"{s} · {code}" for s, code in errors.items()]
             if not rows:
                 status = "失败" if errors else "跳过"
-                reason = reason or "没有匹配候选"
+                if not errors:
+                    notes.append("没有匹配候选")
             elif not fields or set(fields) != set(targets):
                 status = "待复核"
+                notes.extend(sorted(set(reasons.values())))
+                if not opt["auto"]:
+                    notes.append("仅生成候选")
             else:
                 status = "成功"
             if fields:
-                reason = "已补 " + "、".join(
-                    matching.LABELS.get(
-                        k,
-                        {
-                            "lyrics": "歌词",
-                            "coverArt": "封面",
-                            "albumArtist": "专辑艺术家",
-                        }.get(k, k),
-                    )
-                    for k in fields
-                )
-            await self.db(data.finish, cmd, item, rows, fields, status, reason)
+                notes.insert(0, "已补 " + "、".join(rescore.LABELS[k] for k in fields))
+            await self.db(
+                data.finish, cmd, item, rows, fields, status, "；".join(notes)
+            )
         except Failure as exc:
             if exc.code == "selection_changed" and cmd.version == (
                 await self.db(_version, scope, cmd.sid)
@@ -156,7 +192,7 @@ class Batches:
                 raise
             status = "跳过" if exc.code == "selection_changed" else "失败"
             await self.db(data.finish, cmd, item, [], [], status, exc.code)
-        return status
+        return status, requested
 
 
 def _version(db, scope, sid):

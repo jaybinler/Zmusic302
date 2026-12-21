@@ -1,0 +1,246 @@
+"""对本地候选逐字段重新评估。纯函数，不访问网络或资料库。"""
+
+import re
+from collections import defaultdict
+
+from . import domestic, matching, quality, rules
+
+RESOURCE = {"coverArt", "lyrics"}
+LABELS = {
+    **matching.LABELS,
+    "lyrics": "歌词",
+    "coverArt": "封面",
+    "albumArtist": "专辑艺术家",
+}
+_DERIVED = {
+    "eligible",
+    "score",
+    "points",
+    "conflicts",
+    "blocked",
+    "lyricType",
+    "corroborated",
+    "synced",
+}
+
+
+def title(text):
+    """只在查询和比较时移除明确的序号和音频文件扩展名。"""
+    text = re.sub(
+        r"(?i)\.(mp3|flac|m4a|wav|ogg|opus|aac|ape|wma|alac|dsf|dff)$", "", text.strip()
+    )
+    return quality.title_query(
+        re.sub(r"(?i)^(?:cd\s*\d+\s*[-_. ]+)?track\s*\d{1,3}\s*[-_. ]+", "", text)
+    )
+
+
+def rank(local, rows):
+    """移除历史评分，以本地实际可用证据为分母。相同平台、录音和发行下的重复条目只计一次。"""
+    base = dict(local, title=title(local.get("title", "")))
+    denominator = 100 - sum(
+        w
+        for k, w in (("album", 15), ("artist", 25), ("duration", 20))
+        if not local.get(k)
+    )
+    unique = {}
+    for raw in rows:
+        row = {k: v for k, v in raw.items() if k not in _DERIVED}
+        if not row.get("id") or not row.get("title") or not row.get("source"):
+            continue
+        if row.get("lyrics"):
+            row["synced"] = bool(matching.STAMP.search(row["lyrics"]))
+        scored = matching.assess(base, dict(row, title=title(row["title"])))
+        scored["title"] = row["title"]
+        scored["score"] = min(
+            100, round(100 * sum(scored["points"].values()) / denominator)
+        )
+        if not local.get("duration") or not (local.get("artist") or local.get("album")):
+            scored["score"] = min(scored["score"], 89)
+        ident = tuple(
+            row.get(k)
+            for k in (
+                "source",
+                "id",
+                "release",
+                "title",
+                "artist",
+                "album",
+                "duration",
+                "edition",
+                "year",
+                "track",
+                "discNumber",
+                "albumArtist",
+                "lyrics",
+                "coverArt",
+            )
+        )
+        unique.setdefault(ident, scored)
+    return sorted(
+        unique.values(),
+        key=lambda r: (r["score"], bool(r.get("release")), bool(r.get("loaded"))),
+        reverse=True,
+    )
+
+
+def _recording(local, row):
+    p = row["points"]
+    return (
+        row["score"] >= 95
+        and p["曲名"]
+        and p["时长"]
+        and (p["歌手"] if local.get("artist") else p["专辑"] and row.get("artist"))
+        and not local.get("multi")
+        and not row.get("edition")
+        and not any(
+            c.startswith("核对版本") or c in ("碟号不一致", "轨号不一致", "专辑不一致")
+            for c in row["conflicts"]
+        )
+        and (
+            not row.get("discNumber")
+            or local.get("discNumber")
+            or rules.number("discNumber", row["discNumber"]) == "1"
+        )
+    )
+
+
+def _norm(k, v):
+    if k in RESOURCE:
+        return v
+    return quality.normalize(k, v)[0]
+
+
+def _value(k, rows):
+    choices = defaultdict(list)
+    for r in rows:
+        if not r.get(k) or k in r["blocked"]:
+            continue
+        if k == "lyrics" and (not r.get("synced") or r.get("lyricError")):
+            continue
+        if k == "coverArt" and (not r.get("coverSource") or r.get("coverError")):
+            continue
+        if k not in ("lyrics", "artist", "album") and not r.get("release"):
+            continue
+        value = _norm(k, r[k])
+        if value:
+            choices[value].append(r)
+    return choices
+
+
+def decide(local, rows, targets):
+    """逐字段选择可追溯的候选。缺少歌手或发行锚点时要求独立平台交叉验证。"""
+    strong = [r for r in rows if _recording(local, r)]
+    needs_artist = not local.get("artist")
+    needs_album = not local.get("album")
+    artists = _value("artist", strong)
+    albums = _value("album", strong)
+
+    def confirmed(group):
+        return (
+            len(group) == 1
+            and len({r["source"] for r in next(iter(group.values()))}) >= 2
+        )
+
+    selected = {}
+    reasons = {}
+    for k in targets:
+        if local.get(k) or k in local["manual"] or k not in local["missing"]:
+            reasons[k] = "已有值或受保护"
+            continue
+        if not strong:
+            reasons[k] = "版本冲突或录音证据不足" if rows else "无候选"
+            continue
+        if needs_artist and not confirmed(artists):
+            reasons[k] = "歌手缺少跨平台佐证"
+            continue
+        if k not in ("artist", "lyrics") and needs_album and not confirmed(albums):
+            reasons[k] = "专辑缺少跨平台佐证"
+            continue
+        evidence = (
+            strong
+            if k in ("lyrics", "artist")
+            else [
+                r
+                for r in strong
+                if r.get("album") and "年份不一致" not in r["conflicts"]
+            ]
+        )
+        values = _value(k, evidence)
+        if not values:
+            reasons[k] = (
+                "资源正文未缓存"
+                if k in RESOURCE
+                and any(
+                    r["source"] in domestic.SOURCES and r.get("loaded") is False
+                    for r in evidence
+                )
+                else "候选值未通过校验"
+                if any(r.get(k) for r in rows)
+                else "无字段候选"
+            )
+            continue
+        if len(values) > 1:
+            reasons[k] = "候选值不一致"
+            continue
+        group = next(iter(values.values()))
+        if k not in ("artist", "lyrics", "album") and any(
+            len(_value(key, evidence)) > 1
+            for key in ("year", "track", "discNumber", "albumArtist")
+        ):
+            reasons[k] = "发行版本有分歧"
+            continue
+        if (
+            k in ("discNumber", "track")
+            and not local.get("discNumber")
+            and not confirmed(values)
+        ):
+            reasons[k] = "碟轨缺少跨平台佐证"
+            continue
+        chosen = group[0].copy()
+        chosen["corroborated"] = sorted({r["source"] for r in group})
+        selected[k] = chosen
+    return selected, reasons
+
+
+def detail_target(local, rows, remaining, enabled):
+    """每首最多选一个已知标识补取缺少的资源，拒绝用关键词重新搜索。"""
+    if (
+        not remaining & RESOURCE
+        or local.get("multi")
+        or not local.get("artist")
+        or not local.get("duration")
+    ):
+        return None
+    for row in rows:
+        src = row["source"]
+        if (
+            src not in enabled
+            or src not in domestic.SOURCES
+            or row.get("loaded") is not False
+        ):
+            continue
+        if (
+            row.get("discNumber")
+            and not local.get("discNumber")
+            and rules.number("discNumber", row["discNumber"]) != "1"
+        ):
+            continue
+        if not row["points"]["曲名"] or not row["points"]["歌手"] or row.get("edition"):
+            continue
+        if any(
+            x.endswith("不一致") or x.startswith("核对版本") for x in row["conflicts"]
+        ):
+            continue
+        if (
+            not row.get("duration")
+            and sum(
+                r["source"] == src
+                and r["points"]["曲名"] > 0
+                and r["points"]["歌手"] > 0
+                for r in rows
+            )
+            > 1
+        ):
+            continue
+        return row
+    return None

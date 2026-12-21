@@ -6,7 +6,7 @@ import time
 from collections import Counter
 
 from . import enrichment as store
-from . import matching, rules
+from . import matching, rescore, rules
 from .online import Request
 from .settings import Failure
 from .storage import digest
@@ -182,6 +182,8 @@ def _job(db, scope, bid):
 
 def view(db, cmd):
     """按状态分页返回任务，不在轮询中传输资源。"""
+    from .replay import explain
+
     jobs = [
         dict(r)
         for r in db.execute(
@@ -216,7 +218,10 @@ def view(db, cmd):
         "counts": counts,
         "options": json.loads(job["options"]),
         "more": len(rows) > 30,
-        "items": [dict(dict(r), fields=json.loads(r["fields"])) for r in rows[:30]],
+        "items": [
+            dict(dict(r), fields=json.loads(r["fields"]), reason=explain(r["reason"]))
+            for r in rows[:30]
+        ],
     }
 
 
@@ -257,6 +262,19 @@ def transition(db, cmd):
 
 
 def _check_sources(db, opt):
+    if opt.get("parent"):
+        # 离线重评不依赖开关，补取只允许原先选定且当前仍启用的来源。
+        return (
+            {
+                s: True
+                for (s,) in db.execute(
+                    "SELECT source FROM online_sources WHERE enabled=1"
+                )
+                if s in opt["details"]
+            }
+            if opt["details"]
+            else {}
+        )
     prefs = store.preferences(db, Request(action="overview"))
     if not all(prefs.get(s, (False,))[0] for s in opt["sources"]):
         raise Failure(409, "source_disabled")
@@ -277,7 +295,15 @@ def next_item(db, scope, bid):
         db.execute("UPDATE batches SET state='完成' WHERE id=?", (bid,))
         return None
     opt = json.loads(job["options"])
-    return dict(r), opt, _check_sources(db, opt)
+    item = dict(r)
+    if opt.get("parent"):
+        item["valid"] = bool(
+            db.execute(
+                "SELECT 1 FROM batch_items WHERE batch=? AND track=? AND state='待复核' AND version=?",
+                (opt["parent"], item["track"], item["version"]),
+            ).fetchone()
+        )
+    return item, opt, _check_sources(db, opt)
 
 
 def halt(db, bid, reason):
@@ -324,15 +350,32 @@ def finish(db, cmd, item, rows, fields, status, reason):
     version = item["version"]
     sig = item["signature"]
     if rows:
+        opt = json.loads(_job(db, cmd.scope, bid)["options"])
+        if (
+            opt.get("parent")
+            and not db.execute(
+                "SELECT 1 FROM batch_items WHERE batch=? AND track=? AND state='待复核' AND version=?",
+                (opt["parent"], tid, version),
+            ).fetchone()
+        ):
+            db.execute(
+                "UPDATE batch_items SET state='跳过',reason='原记录已复核' WHERE batch=? AND track=?",
+                (bid, tid),
+            )
+            return
         snap = store.snapshot(db, cmd.scope, cmd.sid)
         if snap["version"] != version:
             raise Failure(409, "selection_changed")
         if fields:
-            snap = store.commit(
-                db, cmd.model_copy(update={"fields": fields}), rows[0], "自动"
-            )
+            # 字段可以来自不同录音来源，各自写入真实证据；同一事务中任一步失败全部回滚。
+            for k, row in fields.items():
+                snap = store.commit(
+                    db,
+                    cmd.model_copy(update={"fields": [k], "version": snap["version"]}),
+                    row,
+                    "自动",
+                )
             version = snap["version"]
-            opt = json.loads(_job(db, cmd.scope, bid)["options"])
             remaining = [k for k in json.loads(item["fields"]) if k not in fields]
             sig = digest(version, opt["sources"], remaining, opt["auto"])
             db.executemany(
@@ -355,7 +398,7 @@ def review_rows(db, cmd):
     ).fetchone()
     if not r or snap["version"] != cmd.version or r[1] != cmd.version:
         raise Failure(409, "selection_changed")
-    return [matching.assess(snap["local"], row) for row in json.loads(r[0])]
+    return rescore.rank(snap["local"], json.loads(r[0]))
 
 
 def reviewed(db, cmd):

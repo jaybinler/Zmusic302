@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from "react";
+import { Replay } from "./replay";
 import { api, messages, when } from "./api";
 import { Button, Panel, notify } from "./ui";
 import { Song, keys, type Source } from "./online";
@@ -25,7 +26,13 @@ type View = {
   counts: Record<string, number>;
   items: Item[];
   more: boolean;
-  options: { sources: string[]; auto: boolean; delay: number };
+  options: {
+    parent?: number;
+    details?: string[];
+    sources: string[];
+    auto: boolean;
+    delay: number;
+  };
 };
 type Preview = {
   total: number;
@@ -69,6 +76,7 @@ export function Batch({
     [view, D] = useState<View>(),
     [batch, B] = useState(0),
     [filters, F] = useState(initial),
+    [picked, pick] = useState<string[]>([]),
     [review, R] = useState<Item>(),
     [error, E] = useState(""),
     [tick, update] = useState(0);
@@ -140,6 +148,7 @@ export function Batch({
   const name = (id: string) => sources.find((s) => s.id === id)?.name || id;
   const select = (id: number) => {
     R(undefined);
+    pick([]);
     B(id);
     F(initial);
     update((x) => x + 1);
@@ -168,6 +177,7 @@ export function Batch({
     change({});
   }
   const filter = (v: Partial<typeof filters>) => {
+    pick([]);
     R(undefined);
     F({ ...filters, page: 0, ...v });
   };
@@ -391,14 +401,34 @@ export function Batch({
                 ))}
             </div>
             <p>
-              {view.options.auto ? "高置信度自动补缺" : "仅生成候选"} ·{" "}
-              {view.options.sources.map(name).join("、")} · 每曲间隔{" "}
-              {view.options.delay} 秒
+              {view.options.parent
+                ? "重评自 #" +
+                  view.options.parent +
+                  (view.options.details?.length ? " · 按需补取" : " · 全程离线")
+                : view.options.auto
+                  ? "高置信度自动补缺"
+                  : "仅生成候选"}{" "}
+              · {view.options.sources.map(name).join("、")}
+              {view.options.delay > 0 &&
+                " · 每曲间隔 " + view.options.delay + " 秒"}
             </p>
             <strong>
               {job.state} · 已处理 {done} / {total} 首　
               {messages[job.reason] || job.reason}
             </strong>
+            {closed && (
+              <Replay
+                key={job.id}
+                scope={scope}
+                batch={job.id}
+                count={counts["待复核"] || 0}
+                fields={fields}
+                name={name}
+                onStart={select}
+                ids={picked}
+                clear={() => pick([])}
+              />
+            )}
             <progress
               style={{ width: "100%", accentColor: "var(--accent)" }}
               value={done}
@@ -466,6 +496,14 @@ export function Batch({
                   {view.items.map((i) => (
                     <tr key={i.sid}>
                       <td>
+                        {closed && i.state === "待复核" && (
+                          <input
+                            type="checkbox"
+                            aria-label={"选择重评 " + i.title}
+                            checked={picked.includes(i.sid)}
+                            onChange={() => pick(checked(picked, i.sid))}
+                          />
+                        )}{" "}
                         {i.title}
                         <small>{i.sid}</small>
                       </td>
@@ -526,6 +564,7 @@ export function Batch({
           complete={
             review.state === "待复核"
               ? async (token) => {
+                  pick([]);
                   await call("reviewed", {
                     batch: job.id,
                     sid: review.sid,

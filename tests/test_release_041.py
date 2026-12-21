@@ -91,7 +91,8 @@ def test_partial_results(lib, monkeypatch):  # noqa: F811
             cmd.model_copy(update={"action": "search", "version": v, "auto": True})
         )
         assert result["errors"] == {"qq": "source_restricted"}
-        assert not result["adopted"]
+        assert result["adopted"] == ["lyrics"]
+        assert result["state"]["local"]["lyrics"] == LRC
         assert result["rows"][0]["eligible"]
 
     asyncio.run(flow())

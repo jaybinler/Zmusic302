@@ -8,7 +8,7 @@ from typing import Literal
 
 from pydantic import Field
 
-from . import domestic, matching, providers
+from . import domestic, matching, providers, rescore
 from . import enrichment as store
 from .settings import Failure, Model
 
@@ -58,9 +58,12 @@ class Online:
         self.active = {}
         self.last = {}
         self.generation = 0
+        self.cooldown = {}
 
     async def _read(self, cmd, src, query):
         async with self.locks[src]:
+            if self.cooldown.get(src, (0, 0))[1] > time.monotonic():
+                raise Failure(429, "source_cooling")
             delay = self.last.get(src, 0) + 1.05 - time.monotonic()
             if delay > 0:
                 await asyncio.sleep(delay)
@@ -72,7 +75,26 @@ class Online:
             task = asyncio.create_task(providers.fetch(src, query, timeout))
             self.active[src] = task
             try:
-                return await task
+                result = await task
+                self.cooldown.pop(src, None)
+                return result
+            except Failure as exc:
+                if exc.code in (
+                    "source_rate",
+                    "source_restricted",
+                    "timeout",
+                    "upstream_error",
+                    "worker_failed",
+                ):
+                    count = min(6, self.cooldown.get(src, (0, 0))[0] + 1)
+                    seconds = (
+                        min(300, 10 * 2 ** (count - 1))
+                        if count >= 3
+                        or exc.code in ("source_rate", "source_restricted")
+                        else 0
+                    )
+                    self.cooldown[src] = (count, time.monotonic() + seconds)
+                raise
             except asyncio.CancelledError:
                 if asyncio.current_task().cancelling():
                     raise
@@ -80,7 +102,8 @@ class Online:
             finally:
                 self.active.pop(src, None)
 
-    async def _resources(self, cmd, local, row):
+    async def resources(self, cmd, local, row):
+        """仅使用服务端选定的曲目证据读取详情，保留统一的开关和限流校验。"""
         items = await self._read(cmd, row["source"], row)
         if not items:
             raise Failure(404, "not_found")
@@ -89,9 +112,11 @@ class Online:
     async def candidates(self, cmd, snapshot, prefs, *, batch=False):
         """共享来源限速及版本判断，仅返回候选和允许补缺的字段。"""
         local = snapshot["local"]
-        query = cmd.query.strip() or " ".join(
-            filter(None, [local.get("title"), local.get("artist")])
-        )
+        original, artist = local.get("title", ""), local.get("artist", "")
+        title = rescore.title(original)
+        query = cmd.query.strip()
+        if not query or query == " ".join(filter(None, [original, artist])):
+            query = " ".join(filter(None, [title, artist]))
         if (
             not query.strip()
             or len(query) > 256
@@ -107,7 +132,6 @@ class Online:
         if not sources:
             raise Failure(409, "source_disabled")
         # 仅默认检索使用结构化字段，手动修改的关键词按自由搜索处理。
-        title, artist = local.get("title", ""), local.get("artist", "")
         mb_query = (
             (title, artist)
             if title and artist and query == title + " " + artist and '"' not in query
@@ -117,7 +141,11 @@ class Online:
 
         async def candidates(src):
             items = await self._read(cmd, src, mb_query if src == "mb" else query)
-            ranked = [matching.assess(local, r) for r in items]
+            ranked = (
+                rescore.rank(local, items)
+                if batch
+                else [matching.assess(local, r) for r in items]
+            )
             ranked.sort(key=lambda r: r["score"], reverse=True)
             error = None
             if src in domestic.SOURCES and ranked:
@@ -131,7 +159,7 @@ class Online:
                     and ranked[0]["points"]["歌手"]
                 ):
                     try:
-                        ranked[0] = await self._resources(cmd, local, ranked[0])
+                        ranked[0] = await self.resources(cmd, local, ranked[0])
                     except Failure as exc:
                         error = exc.code
             return ranked, error
@@ -154,6 +182,8 @@ class Online:
                 if problem:
                     errors[src] = problem
         rows.sort(key=lambda r: (r["score"], bool(r.get("synced"))), reverse=True)
+        if batch:
+            return rows, errors, []
         # 同名歌手的未核实版本可能与首选同分，不能凭搜索顺序自动决定。
         ambiguous = any(
             r.get("loaded") is False
@@ -162,17 +192,7 @@ class Online:
             and not any(x.endswith("不一致") for x in r["conflicts"])
             for r in rows
         )
-        chosen = (
-            matching.automatic(local, rows)
-            if cmd.auto and not errors and not ambiguous
-            else []
-        )
-        if batch and cmd.auto and not chosen and not errors and not ambiguous:
-            chosen = matching.consensus(local, rows)
-            if chosen:
-                rows[0]["corroborated"] = [
-                    r["source"] for r in rows if rows[0]["score"] - r["score"] < 10
-                ]
+        chosen = matching.automatic(local, rows) if cmd.auto and not ambiguous else []
         return rows, errors, chosen
 
     async def _match(self, cmd, snapshot, prefs):
@@ -222,6 +242,7 @@ class Online:
                 raise Failure(403, "source_credentials")
             self.generation += 1
             self.cache.clear()
+            self.cooldown.pop(cmd.source, None)
         prefs = await self.db(store.preferences, cmd)
         if cmd.action == "configure" and not cmd.enabled:
             # 停用时中断正在执行的详情链，等待原生子进程结束。排队请求在锁内再检查开关。
@@ -285,7 +306,7 @@ class Online:
         if cmd.action == "resources":
             if row["source"] not in domestic.SOURCES:
                 raise Failure(400, "invalid_input")
-            updated = await self._resources(cmd, state["local"], row)
+            updated = await self.resources(cmd, state["local"], row)
             latest = await self.db(store.snapshot, cmd.scope, cmd.sid)
             if (
                 latest["version"] != cmd.version

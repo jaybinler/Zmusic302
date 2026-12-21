@@ -250,6 +250,13 @@ runpy.run_module("zmusic", run_name="__main__")`,
       (await request.get("http://127.0.0.1:" + player + "/healthz")).status(),
     ).toBe(200);
     await expect(button("复核候选")).toBeVisible({ timeout: 8000 });
+    await button("离线预览重评").click();
+    await expect(
+      page.getByText(/可处理 1 首 · 预计按标识补取 0 首/),
+    ).toBeVisible();
+    page.once("dialog", (d) => d.accept());
+    await button("离线重评并自动采纳").click();
+    await expect(page.getByText(/重评自 #1/)).toBeVisible();
     await button("复核候选").click();
     await button("读取详情、封面和歌词").click();
     await expect(page.getByText("匿名歌词样本").first()).toBeVisible();
