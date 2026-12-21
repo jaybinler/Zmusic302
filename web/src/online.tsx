@@ -172,7 +172,9 @@ export function Online({
     [filter, F] = useState(""),
     [error, E] = useState("");
   async function refresh() {
-    D(await api("online", { action: "overview", scope }));
+    const view = await api<View>("online", { action: "overview", scope });
+    // 曲目保存后的统计可能晚于来源设置返回，只合并本次负责的统计。
+    D((current) => (current ? { ...current, stats: view.stats } : view));
     E("");
   }
   useEffect(() => {
@@ -213,14 +215,23 @@ export function Online({
               key={s.id + String(s.timeout)}
               source={s}
               change={async (v) => {
-                D(
-                  await api("online", {
-                    action: "configure",
-                    scope,
-                    source: v.id,
-                    enabled: v.enabled,
-                    timeout: v.timeout,
-                  }),
+                const view = await api<View>("online", {
+                  action: "configure",
+                  source: v.id,
+                  enabled: v.enabled,
+                  timeout: v.timeout,
+                });
+                D((current) =>
+                  current
+                    ? {
+                        ...current,
+                        sources: current.sources.map((s) =>
+                          s.id === v.id
+                            ? (view.sources.find((f) => f.id === v.id) ?? s)
+                            : s,
+                        ),
+                      }
+                    : view,
                 );
                 notify("来源设置已更新");
               }}

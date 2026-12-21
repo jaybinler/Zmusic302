@@ -175,9 +175,32 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await expect(undoAlbum).toBeVisible();
     await expect(page.getByRole("button", { name: "撤销歌词" })).toHaveCount(0);
     page.once("dialog", (d) => d.accept());
+    // 模拟旧统计最后到达，不能把已停用来源恢复为启用。
+    let resumeStats!: () => void, statsReady!: () => void;
+    const holdStats = new Promise<void>((resolve) => {
+      resumeStats = resolve;
+    });
+    const ready = new Promise<void>((resolve) => {
+      statsReady = resolve;
+    });
+    await page.route("**/api/online", async (route) => {
+      if (route.request().postDataJSON().action !== "overview")
+        return route.continue();
+      const response = await route.fetch();
+      statsReady();
+      await holdStats;
+      await route.fulfill({ response });
+    });
     await undoAlbum.click();
+    await ready;
     await expect(undoAlbum).toHaveCount(0);
     await lrc.getByRole("button", { name: "停用" }).click();
+    await expect(
+      lrc.getByRole("button", { name: "启用", exact: true }),
+    ).toBeVisible();
+    resumeStats();
+    await expect(page.getByRole("button", { name: "检索候选" })).toBeEnabled();
+    await page.unroute("**/api/online");
     await expect(
       lrc.getByRole("button", { name: "启用", exact: true }),
     ).toBeVisible();
