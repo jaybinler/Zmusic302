@@ -169,6 +169,15 @@ test("初始化、双端口隔离、配置、移动端与会话", async ({
       await page.getByRole("button", { name: tab, exact: true }).click();
       await expect(page.getByText(text).first()).toBeVisible();
       if (tab === "标签修正") {
+        await page.getByLabel("复核范围").selectOption("全部字段");
+        const song = page
+          .locator(".lib-scroll tbody tr")
+          .first()
+          .locator("td")
+          .first();
+        await expect(song).toContainText("测试单曲");
+        await expect(song).toContainText("测试歌手");
+        await expect(song).toContainText("fixture");
         await page.getByLabel("复核范围").selectOption("时长未验证");
         await expect(page.getByLabel("标签修正字段")).toContainText(
           "全部格式与原因",

@@ -81,7 +81,22 @@ def _search_row(sid, v):
                 or ("无查询词" if detail == "无查询词" else "未留可用查询过程")
             )
         )
-        notes.append(f"{branch} {status} · {detail}")
+        outcome = (
+            "恢复命中"
+            if status == "已命中"
+            else "请求异常"
+            if "请求异常" in detail or status not in ("未命中 ID", "未验证")
+            else "同名异曲"
+            if "同名异曲" in detail
+            else "分页限制"
+            if "重复页" in detail
+            or re.search(r"偏移 [1-9]\d* · [1-9]\d* 条 · 其他结果", detail)
+            else "无结果"
+            if "无结果" in detail and "其他结果" not in detail
+            else "未知"
+        )
+        branches[branch] = outcome + " · " + branches[branch]
+        notes.append(f"{branch} {branches[branch]}")
     return {
         "sid": sid,
         "detail": "详情已验证" if "getSong" in v else "详情未验证",
@@ -185,6 +200,8 @@ def _data(db, cmd):
                 else "搜索异常"
             )
             groups[category].append(item)
+        if v.get("搜索证据", {}).get("模式") == "独立回查":
+            groups["搜索回查结果"].append(_search_row(sid, v))
         rows = []
         for key in rules.FIELDS:
             left = (
@@ -500,6 +517,22 @@ def _record(db, cmd, groups):
     }
 
 
+def _page_rows(groups, selected, cmd):
+    """用本分区已核验的字段补充当前页显示信息，不改动证据、导出或选曲 ID。"""
+    page = selected[cmd.page * 40 : cmd.page * 40 + 40]
+    songs = {row["sid"]: {} for row in page}
+    for cell in groups["全部字段"]:
+        song = songs.get(cell["sid"])
+        if song is None:
+            continue
+        field = cell["field"]
+        if field in ("title", "artist", "album"):
+            song[field] = cell["right"] or cell["left"] or ""
+        elif field == "duration" and cmd.stage == "时长未验证":
+            song.update(field=field, left=None, right=cell["right"], label="待取样")
+    return [{**row, **songs[row["sid"]]} for row in page]
+
+
 def overview(db, cmd, export=False):
     """用同一分区的完整样本做预览、批量记录和可撤销复核。"""
     if (
@@ -560,7 +593,7 @@ def overview(db, cmd, export=False):
         songs=songs,
         categories=categories,
         total=len(selected),
-        rows=selected[cmd.page * 40 : cmd.page * 40 + 40],
+        rows=_page_rows(groups, selected, cmd),
     )
 
 
@@ -600,6 +633,7 @@ def _export(db, cmd, groups, totals, counts, songs, categories, status):
         "补全需求",
         "搜索未命中",
         "搜索异常",
+        "搜索回查结果",
         "搜索轨号待核实",
         "原曲未验证",
         "时长未验证",

@@ -101,6 +101,7 @@ export const messages: Record<string, string> = {
   scope_mismatch: "请使用当前分区对应的极音乐账号，并选择曲目",
   invalid_audio: "旧记录未区分音频解析失败原因",
   invalid_audio_format_mismatch: "文件头与扩展名不符",
+  missing_verified_detail: "请先核实当前分区的曲目详情",
   invalid_audio_tags: "标签解析异常",
   invalid_audio_container: "音频容器解析异常",
   invalid_audio_no_frame: "有限探测范围内未找到音频帧",

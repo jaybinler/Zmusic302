@@ -123,19 +123,8 @@ class Ranges(io.RawIOBase):
         return bytes(out)
 
 
-def _sources(stream, names, keys):
-    """只读取受限流中的标签区，保留格式和长度，不保存标签字节。"""
-    stream.seek(0)
-    try:
-        v2 = ID3(stream, load_v1=False)
-    except ID3NoHeaderError:
-        v2 = {}
-    stream.seek(0, 2)
-    if stream.tell() >= 128:
-        stream.seek(-128, 2)
-        tail = stream.read(128)
-    else:
-        tail = b""
+def _sources(v2, tail, names, keys):
+    """按标签版本列出可追溯字段，不保留原始字节。"""
     v1 = tail.startswith(b"TAG")
     result = {
         "格式": (
@@ -200,7 +189,7 @@ def _audio_start(header):
 def _duration(stream, header, result, notes, has_tags):
     stream.seek(0, 2)
     size = stream.tell()
-    offset = _audio_start(header)
+    offset = 0 if notes.get("标签异常") else _audio_start(header)
     start = max(BLOCK - 512, offset)
     for pos in (0, start):
         if pos:
@@ -218,7 +207,7 @@ def _duration(stream, header, result, notes, has_tags):
                 return
             notes["探测"] += f" · 二次偏移 {pos} · 窗口 {len(data)} 字节"
         else:
-            data = header
+            data = (b"\0" * 3 + header[3:]) if notes.get("标签异常") else header
         try:
             info = MPEGInfo(io.BytesIO(data))
         except HeaderNotFoundError:
@@ -260,8 +249,6 @@ def parse(stream, ext, inspect_id3=False):
         )
         if fmt not in ("未知", "id3", ext):
             raise Failure(422, "invalid_audio_format_mismatch")
-        if ext == "mp3":
-            _audio_start(header)
         stream.seek(0)
         result = _parse(stream, ext, inspect_id3, header, notes)
         if "duration" not in result:
@@ -284,6 +271,67 @@ def parse(stream, ext, inspect_id3=False):
             notes["读取字节"] = str(meter[0])
 
 
+def _mp3_tags(stream, header, notes, inspect):
+    """独立读取两个标签区。异常声明长度不参与 seek 或分配。"""
+    stream.seek(0, 2)
+    size = stream.tell()
+    v2, tail, merged = {}, b"", {}
+    error = ""
+    if header.startswith(b"ID3"):
+        if len(header) < 10:
+            error = "头部截断"
+        else:
+            major, minor, flags = header[3:6]
+            notes["ID3v2"] = (
+                f"2.{major}.{minor} · 标志 0x{flags:02x} · 长度字节 {header[6:10].hex()}"
+            )
+            if (
+                major not in (2, 3, 4)
+                or minor == 255
+                or flags & {2: 63, 3: 31, 4: 15}[major]
+            ):
+                error = "非标准标签头"
+            elif max(header[6:10]) >= 128:
+                error = "长度编码异常"
+            else:
+                try:
+                    start = _audio_start(header)
+                    notes["ID3v2"] += f" · 声明 {start - 10} 字节"
+                    if start > size:
+                        error = "长度越界"
+                    else:
+                        stream.seek(0)
+                        v2 = ID3(stream, load_v1=False)
+                        merged.update(v2)
+                except Failure as exc:
+                    if exc.code != "range_limit":
+                        raise
+                    error = "读取受限"
+                except (MutagenError, ValueError, IndexError, OverflowError):
+                    error = "解析失败"
+        notes["ID3v2"] = notes.get("ID3v2", "") + " · " + (error or "校验通过")
+    if error:
+        notes["标签异常"] = error
+    if size >= 128 and (inspect or not v2 or error):
+        stream.seek(-128, 2)
+        try:
+            tail = stream.read(128)
+            if tail.startswith(b"TAG"):
+                legacy = ID3(io.BytesIO(bytes(256) + tail))
+                for k, v in legacy.items():
+                    merged.setdefault(k, v)
+                notes["ID3v1"] = "已解析"
+            else:
+                notes["ID3v1"] = "未检出"
+        except ID3NoHeaderError:
+            notes["ID3v1"] = "无法解析"
+        except Failure as exc:
+            if exc.code != "range_limit":
+                raise
+            notes["ID3v1"] = "读取受限"
+    return merged, v2, tail
+
+
 def _parse(stream, ext, inspect_id3, header, notes):
     """只返回可比较的标签和限长预览，不将二进制放进曲目列表。"""
     keys = (
@@ -299,10 +347,22 @@ def _parse(stream, ext, inspect_id3, header, notes):
     images = []
     timed_lyrics = ""
     if ext == "mp3":
-        try:
-            tags = ID3(stream)
-        except ID3NoHeaderError:
-            tags = {}
+        meter = getattr(stream, "meter", [0])
+        before = meter[0]
+        tags, v2, tail = _mp3_tags(stream, header, notes, inspect_id3)
+        notes["探测"] += (
+            " · "
+            + notes.get("ID3v2", "无 ID3v2")
+            + " · ID3v1 "
+            + notes.get("ID3v1", "未取样")
+            + f" · 标签追加读取 {meter[0] - before} 字节"
+        )
+        if "ID3v1" in notes:
+            notes["探测"] += (
+                f" · 尾部偏移 {stream.length - 128}"
+                if hasattr(stream, "length")
+                else ""
+            )
         names = ["TIT2", "TPE1", "TALB", "TPE2", "TPOS", "TRCK", "TDRC", "USLT"]
         images = [v.data for k, v in tags.items() if k.startswith("APIC")]
         synchronized = next(
@@ -349,11 +409,26 @@ def _parse(stream, ext, inspect_id3, header, notes):
                 value = value[0]
             result[key] = str(value).strip()[: 32000 if key == "lyrics" else 512]
     if ext == "mp3":
-        _duration(stream, header, result, notes, bool(tags))
+        before = meter[0]
+        try:
+            _duration(stream, header, result, notes, bool(tags))
+        finally:
+            notes["探测"] += f" · MPEG 追加读取 {meter[0] - before} 字节 · " + (
+                "时长成功"
+                if "duration" in result
+                else notes.get("duration", "探测失败")
+            )
+        if notes.get("标签异常") and not result and not images:
+            raise Failure(
+                422,
+                "range_limit"
+                if notes["标签异常"] == "读取受限"
+                else "invalid_audio_tags",
+            )
     elif audio.info.length:
         result["duration"] = str(round(audio.info.length))
-    if inspect_id3 and ext == "mp3":
-        notes.update(_sources(stream, names, keys))
+    if ext == "mp3" and (inspect_id3 or notes.get("标签异常")):
+        notes.update(_sources(v2, tail, names, keys))
         notes["核查"] = "已取样，未检出该字段"
     else:
         notes["核查"] = "未取样" if ext == "mp3" else "非 MP3"

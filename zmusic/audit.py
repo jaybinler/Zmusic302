@@ -340,7 +340,17 @@ def _task_rows(db, cmd):
             **_search_row(sid, v),
         )
         row.pop("reason")
-        for k in (*FIELDS, "停止", "读取字节", "格式", "探测", "核查"):
+        for k in (
+            *FIELDS,
+            "停止",
+            "读取字节",
+            "格式",
+            "探测",
+            "核查",
+            "标签异常",
+            "ID3v1",
+            "ID3v2",
+        ):
             if k in tags:
                 row["证据_" + k] = tags[k]
         for source in ("原曲", "getSong", "search3", "网关搜索", "网关详情"):

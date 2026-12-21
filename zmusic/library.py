@@ -45,6 +45,7 @@ class Command(MusicAuth):
         "incremental",
         "tags",
         "probe",
+        "search",
         "retry",
         "pause",
         "resume",
@@ -698,7 +699,10 @@ class Library:
                 scope,
                 sid,
                 "搜索证据",
-                {k: "；".join(v) or "无查询词" for k, v in traces.items()},
+                {
+                    **{k: "；".join(v) or "无查询词" for k, v in traces.items()},
+                    **({"模式": "独立回查"} if search_only else {}),
+                },
             )
             if search_only:
                 await self._merge(
@@ -806,9 +810,21 @@ class Library:
                 "search3",
                 "getSong",
             )
-        elif kind == "tags":
-            await self._invalidate(scope, sid, "原曲", "标签证据")
 
+        if kind == "search":
+            row = await self.db(
+                lambda db: db.execute(
+                    "SELECT value FROM observations JOIN tracks ON track=tracks.id WHERE scope=? AND sid=? AND source='getSong' AND verified=1 AND review=0",
+                    (scope, sid),
+                ).fetchone()
+            )
+            if not row:
+                raise Failure(409, "missing_verified_detail")
+            song = dict(json.loads(row[0]), id=sid)
+            self.record["values"]["getSong"] = clean(song)
+            await self._invalidate(scope, sid, "search3", "网关搜索", "搜索证据")
+            await self._investigate(cfg, scope, client, auth, song, True)
+            return
         if hit:
             if kind == "incremental":
                 old = await self.db(
@@ -838,10 +854,6 @@ class Library:
             r"^(\d{1,3})[ .、_-]", str(song.get("path", "")).rsplit("/", 1)[-1]
         )
         await self._save(scope, sid, "文件序号", {"track": match[1]} if match else {})
-        if kind == "search":
-            await self._invalidate(scope, sid, "search3", "网关搜索", "搜索证据")
-            await self._investigate(cfg, scope, client, auth, song, True)
-            return
         if kind == "companions":
             self.record["active"] = "伴随"
             path = cfg.remote(song.get("path"))
@@ -888,10 +900,33 @@ class Library:
             evidence["duration"] = (
                 "首段未取得可靠 MPEG 时长" if ext == "mp3" else "容器无可用时长"
             )
+        if evidence.get("标签异常"):
+            if not set(values) - {"duration"}:
+                self.record["errors"]["原曲"] = "invalid_audio_tags"
+                self.record["state"] = "仅时长成功"
+            previous = await self.db(
+                lambda db: db.execute(
+                    "SELECT value FROM observations JOIN tracks ON track=tracks.id WHERE scope=? AND sid=? AND source='原曲' AND verified=1",
+                    (scope, sid),
+                ).fetchone()
+            )
+            if previous:
+                values = {**values, **json.loads(previous[0])}
+                evidence["保留"] = "标签异常，已有核实值优先"
+                preview = await self.db(
+                    lambda db: db.execute(
+                        "SELECT assets.* FROM assets JOIN tracks ON track=tracks.id WHERE scope=? AND sid=?",
+                        (scope, sid),
+                    ).fetchone()
+                )
+                if preview:
+                    values["preview"] = preview[1]
         await self._save(scope, sid, "原曲", values, _identity(song))
         await self._save(scope, sid, "标签证据", evidence)
         if not set(values) - {"duration"}:
-            self.record["state"] = "无标签"
+            self.record["state"] = (
+                "仅时长成功" if evidence.get("标签异常") else "无标签"
+            )
         resources = self.record["values"].get("资源", {}).copy()
         resources["内嵌歌词"] = companions.lyric_type(values.get("lyrics", ""))
         resources["内嵌封面"] = values.get(
@@ -978,7 +1013,7 @@ class Library:
                 trust_env=False,
                 timeout=cfg.server.timeout_seconds,
             ) as client:
-                if self.resuming:
+                if self.resuming and kind != "search":
                     await self._revalidate(cfg, scope, client, auth)
                 items = (
                     selected() if ids else self._scan(cfg, scope, kind, client, auth)

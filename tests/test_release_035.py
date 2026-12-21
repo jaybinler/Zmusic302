@@ -215,6 +215,38 @@ def test_migration(tmp_path):
     assert view["version"] == 6 and view["total"] == 1 and view["backups"]
 
 
+def test_duration_selection_shows_song_and_preserves_source(tmp_path):
+    c = catalog.Catalog(tmp_path)
+    for i in range(41):
+        c.run(
+            catalog._put, "a", str(i), "原曲", {"title": "原曲名", "artist": "原歌手"}
+        )
+        c.run(
+            catalog._put,
+            "a",
+            str(i),
+            "getSong",
+            {"title": "同名", "album": str(i), "duration": 243},
+        )
+    c.run(catalog._put, "b", "40", "getSong", {"title": "另一分区"})
+    cmd = Command(action="corrections", scope="a", stage="时长未验证", page=1)
+    preview = c.run(review.overview, cmd)
+    cmd.missing = next(iter(preview["durations"]))
+    result = c.run(review.overview, cmd)
+    assert result["total"] == 41 and len(result["rows"]) == 1
+    row = result["rows"][0]
+    assert (row["sid"], row["title"], row["artist"], row["album"]) == (
+        "40",
+        "同名",
+        "原歌手",
+        "40",
+    )
+    assert row["field"] == "duration" and row["left"] is None and row["right"] == "243"
+    assert row["label"] == "待取样" and result["token"] == preview["token"]
+    exported = c.run(audit.export, Command(action="export", scope="a", name="quality"))
+    assert all("title" not in r for r in exported if r["section"] == "时长未验证")
+
+
 def test_quality_export(tmp_path):
     c = catalog.Catalog(tmp_path)
     for source, v in [
@@ -238,3 +270,55 @@ def test_quality_export(tmp_path):
         Command(action="differences", scope="a", source="search3", missing="track"),
     )
     assert report["rows"][0]["label"] == "待核实候选"
+
+
+@pytest.mark.parametrize(
+    "legacy,frames", [(True, True), (True, False), (False, True), (False, False)]
+)
+def test_bad_id3_independent_results(legacy, frames):
+    data = b"ID3\x03\x00\x00\x80\x00\x00\x00" + bytes(200)
+    data += (bytes.fromhex("fffb9000") + bytes(413)) * 600 if frames else bytes(250000)
+    if legacy:
+        data += b"TAGRecovered" + bytes(116)
+    meter = tags.Meter(lambda: False)
+    stream = tags.Ranges(None, io.BytesIO(data), len(data), meter, time.monotonic() + 5)
+    if not legacy and not frames:
+        with pytest.raises(Failure, match="invalid_audio_tags"):
+            tags.parse(stream, "mp3", True)
+    else:
+        item = tags.parse(stream, "mp3", True)
+        assert (item.get("title") == "Recovered") == legacy
+        assert bool(item.get("duration")) == frames
+    assert meter.probe["标签异常"] == "长度编码异常"
+    assert "MPEG 追加读取" in meter.probe["探测"]
+    assert meter[0] < len(data)
+
+
+def test_search_uses_existing_verified_detail(tmp_path, monkeypatch):
+    import asyncio
+    from zmusic import library
+
+    c = catalog.Catalog(tmp_path)
+    c.run(catalog._put, "a", "one", "getSong", {"title": "Song", "track": "3"})
+    obj = object.__new__(library.Library)
+    obj.record = {"values": {}, "errors": {}, "stages": {}}
+
+    async def db(fn, *args):
+        return c.run(fn, *args)
+
+    obj.db = db
+    monkeypatch.setattr(library, "create_app", lambda cfg: None)
+    calls = []
+
+    async def request(client, auth, route, **kwargs):
+        calls.append(route)
+        return {"searchResult3": {"song": [{"id": "one", "title": "Song"}]}}
+
+    monkeypatch.setattr(library, "_request", request)
+    asyncio.run(obj._item(None, "a", "search", None, {}, "one", None, [0, 0]))
+    assert calls == ["search3", "search3"]
+    result = c.run(
+        review.overview, Command(action="corrections", stage="搜索回查结果", scope="a")
+    )
+    assert result["total"] == 1 and result["rows"][0]["直连"].startswith("恢复命中")
+    assert result["rows"][0]["detail"] == "详情已验证"

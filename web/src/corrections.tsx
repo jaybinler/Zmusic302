@@ -5,6 +5,9 @@ import { Download } from "./audit";
 
 type Row = {
   sid: string;
+  title?: string;
+  artist?: string;
+  album?: string;
   field?: string;
   left?: string;
   right?: string;
@@ -56,6 +59,7 @@ const sections = [
   "全部字段",
   "搜索未命中",
   "搜索异常",
+  "搜索回查结果",
   "搜索轨号待核实",
   "原曲未验证",
   "无标签",
@@ -300,7 +304,7 @@ export function Corrections({
         <p>
           按详情字段、直连封面与去重歌词统计。未完全验证单列。原始调查报告保留源值口径，本页另计人工确认的{" "}
           {t.已确认补全 || 0} 个补全候选。当前生效派生值 {t.生效派生值 || 0}{" "}
-          个。
+          个。已拒绝 {t.已拒绝补全 || 0} 项，待确认 {c.可批量确认?.fields || 0} 项。
         </p>
       </Panel>
       <Panel title="待处理明细">
@@ -414,7 +418,7 @@ export function Corrections({
                 <thead>
                   <tr>
                     {[
-                      "曲目 ID",
+                      "曲目 / 歌手 / 专辑",
                       "字段",
                       "原曲",
                       stage === "搜索轨号待核实" ? "搜索" : "详情",
@@ -432,7 +436,15 @@ export function Corrections({
                         {(bulk || sampling) && (
                           <input
                             type="checkbox"
-                            aria-label={"选择 " + r.sid + " " + (r.field || "")}
+                            aria-label={[
+                              "选择",
+                              r.title,
+                              r.artist,
+                              r.sid,
+                              r.field,
+                            ]
+                              .filter(Boolean)
+                              .join(" ")}
                             checked={selected.includes(bulk ? r.key! : r.sid)}
                             onChange={(e) => {
                               const id = bulk ? r.key! : r.sid;
@@ -444,7 +456,13 @@ export function Corrections({
                             }}
                           />
                         )}
-                        {r.sid}
+                        <strong>{r.title || "未知曲名"}</strong>
+                        <small>
+                          {[r.artist || "未知歌手", r.album]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </small>
+                        <small>{r.sid}</small>
                       </td>
                       <td>{fields[r.field || ""] || "—"}</td>
                       <td>{"left" in r ? display(r.left) : "—"}</td>
@@ -468,7 +486,7 @@ export function Corrections({
                         )}
                         {r.fmt && (
                           <small>
-                            {r.fmt} · {r.probe}
+                            {[r.fmt, r.probe].filter(Boolean).join(" · ")}
                           </small>
                         )}
                         {stage === "规则对比" && (

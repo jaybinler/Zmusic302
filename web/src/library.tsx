@@ -374,7 +374,7 @@ export function Library({
     const r = await call<{ scope: string }>(action, {
       ...music.auth,
       local,
-      sidecars,
+      sidecars: action !== "search" && sidecars,
       inspect_id3: inspectId3 && ["probe", "tags"].includes(action),
       batch,
       token,
@@ -387,7 +387,7 @@ export function Library({
       review,
       ids: single
         ? [sample.trim()]
-        : ["probe", "tags", "companions"].includes(action)
+        : ["probe", "tags", "companions", "search"].includes(action)
           ? ids
           : [],
       scope: single ? "" : scope,
@@ -778,7 +778,7 @@ export function Library({
             </div>
             <div className="lib-bar">
               {Object.entries(kinds)
-                .filter(([k]) => !["companions", "search"].includes(k))
+                .filter(([k]) => k !== "companions")
                 .map(([k, v], i) => (
                   <Button
                     key={k}
