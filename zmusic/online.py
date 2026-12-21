@@ -8,8 +8,8 @@ from typing import Literal
 
 from pydantic import Field
 
-from . import enrichment as store
 from . import domestic, matching, providers
+from . import enrichment as store
 from .settings import Failure, Model
 
 
@@ -27,6 +27,10 @@ class Request(Model):
         "save",
         "reject",
         "undo",
+        "edit",
+        "lock",
+        "unlock",
+        "review",
     ]
     scope: str = Field(default="", pattern=r"^[0-9a-f]{0,64}$")
     sid: str = Field(default="", max_length=256)
@@ -39,6 +43,8 @@ class Request(Model):
     index: int = Field(default=0, ge=0, le=128)
     fields: list[str] = Field(default_factory=list, max_length=8)
     auto: bool = False
+    batch: int = Field(default=0, ge=0, le=2147483647)
+    value: str = Field(default="", max_length=32000)
 
 
 class Online:
@@ -80,7 +86,8 @@ class Online:
             raise Failure(404, "not_found")
         return matching.assess(local, items[0])
 
-    async def _match(self, cmd, snapshot, prefs):
+    async def candidates(self, cmd, snapshot, prefs, *, batch=False):
+        """共享来源限速及版本判断，仅返回候选和允许补缺的字段。"""
         local = snapshot["local"]
         query = cmd.query.strip() or " ".join(
             filter(None, [local.get("title"), local.get("artist")])
@@ -160,6 +167,16 @@ class Online:
             if cmd.auto and not errors and not ambiguous
             else []
         )
+        if batch and cmd.auto and not chosen and not errors and not ambiguous:
+            chosen = matching.consensus(local, rows)
+            if chosen:
+                rows[0]["corroborated"] = [
+                    r["source"] for r in rows if rows[0]["score"] - r["score"] < 10
+                ]
+        return rows, errors, chosen
+
+    async def _match(self, cmd, snapshot, prefs):
+        rows, errors, chosen = await self.candidates(cmd, snapshot, prefs)
         if chosen:
             snapshot = await self.db(
                 store.commit, cmd.model_copy(update={"fields": chosen}), rows[0], "自动"
@@ -168,6 +185,9 @@ class Online:
             latest = await self.db(store.snapshot, cmd.scope, cmd.sid)
             if latest["version"] != cmd.version:
                 raise Failure(409, "selection_changed")
+        return self._preview(cmd, snapshot, rows, errors, chosen)
+
+    def _preview(self, cmd, snapshot, rows, errors, chosen):
         key = secrets.token_hex(24)
         if len(self.cache) >= 12:
             self.cache.pop(next(iter(self.cache)))
@@ -243,6 +263,15 @@ class Online:
             raise Failure(409, "selection_changed")
         if cmd.action == "search":
             return await self._match(cmd, state, prefs)
+        if cmd.action == "review":
+            from .batch_store import review_rows
+
+            rows = await self.db(review_rows, cmd)
+            return self._preview(cmd, state, rows, {}, [])
+        if cmd.action in ("lock", "unlock", "edit"):
+            from .batch_store import manual
+
+            return await self.db(manual, cmd)
         if cmd.action == "undo":
             return await self.db(store.commit, cmd, {}, "撤销")
         cached = self.cache.get(cmd.token)

@@ -60,6 +60,8 @@ test("初始化、双端口隔离、配置、移动端与会话", async ({
 from zmusic import providers
 async def sample(source, query, timeout):
     if source == "qq":
+        import asyncio
+        await asyncio.sleep(0.6)
         row = dict(source="qq", id="mock-mid", title="测试单曲", artist="测试歌手")
         if isinstance(query,dict):
             row.update(album="快速搜索专辑",loaded=True,lyrics="匿名歌词样本")
@@ -223,6 +225,43 @@ runpy.run_module("zmusic", run_name="__main__")`,
     page.once("dialog", (d) => d.accept());
     await undoAlbum.click();
     await expect(undoAlbum).toHaveCount(0);
+    const button = (name: string) =>
+      page.getByRole("button", { name, exact: true });
+    await button("编辑年份").click();
+    await page.getByLabel("修改年份").fill("2002");
+    page.once("dialog", (d) => d.accept());
+    await button("保存修改").click();
+    await expect(button("撤销年份")).toBeVisible();
+    page.once("dialog", (d) => d.accept());
+    await button("锁定年份").click();
+    await expect(button("解锁年份")).toBeVisible();
+    page.once("dialog", (d) => d.accept());
+    await button("解锁年份").click();
+    page.once("dialog", (d) => d.accept());
+    await button("撤销年份").click();
+    await expect(button("撤销年份")).toHaveCount(0);
+    await button("批量补全").click();
+    await button("预览任务").click();
+    await expect(page.getByText(/范围 1 首 · 待查询 1 首/)).toBeVisible();
+    page.once("dialog", (d) => d.accept());
+    await button("开始批量补全").click();
+    await expect(page.getByLabel("批次", { exact: true })).toBeVisible();
+    expect(
+      (await request.get("http://127.0.0.1:" + player + "/healthz")).status(),
+    ).toBe(200);
+    await expect(button("复核候选")).toBeVisible({ timeout: 8000 });
+    await button("复核候选").click();
+    await button("读取详情、封面和歌词").click();
+    await expect(page.getByText("匿名歌词样本").first()).toBeVisible();
+    await button("完成本曲复核").click();
+    await expect(button("已复核 1")).toBeVisible();
+    await button("来源设置").click();
+    await page
+      .locator("details")
+      .filter({ hasText: "在线平台设置" })
+      .locator("summary")
+      .first()
+      .click();
     await qq.getByRole("button", { name: "停用" }).click();
     await expect(
       qq.getByRole("button", { name: "启用", exact: true }),

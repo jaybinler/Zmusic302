@@ -86,7 +86,7 @@ def test_migration(tmp_path):
         )
         db.execute("INSERT INTO tracks(scope,sid,summary) VALUES('a','old','{}')")
     result = cat.run(cat.overview, "a", "", "", False, 0)
-    assert result["version"] == 7 and result["total"] == 1
+    assert result["version"] == 8 and result["total"] == 1
     with closing(sqlite3.connect(next(tmp_path.glob("*.bak")))) as old:
         assert old.execute("PRAGMA user_version").fetchone()[0] == 4
     cat.run(cat.maintain, "restore", result["backups"][0])

@@ -15,7 +15,7 @@ from pydantic import Field
 from . import audit, cloud, companions, quality, tags
 from . import investigation as inv
 from . import review as corrections
-from .catalog import FIELDS, Catalog, _put, clean, detail
+from .catalog import FIELDS, Catalog, _index_dir, _put, clean, detail
 from .credentials import MusicAuth
 from .diagnostics import _params
 from .gateway import create_app
@@ -352,6 +352,7 @@ class Library:
         self.catalog = Catalog(runtime.store.path.parent)
         self.queue = asyncio.Queue(32)
         self.job = None
+        self.batch_job = None
         self.gate = asyncio.Event()
         self.control = asyncio.Lock()
         self.restoring = False
@@ -515,6 +516,8 @@ class Library:
             if busy:
                 raise Failure(409, "busy")
             if a in ("backup", "restore", "check"):
+                if a == "restore" and self.batch_job and not self.batch_job.done():
+                    raise Failure(409, "busy")
                 self.restoring = a == "restore"
                 try:
                     if self.restoring:
@@ -835,7 +838,7 @@ class Library:
             if kind == "incremental":
                 old = await self.db(
                     lambda db: db.execute(
-                        "SELECT value,identity FROM observations JOIN tracks ON tracks.id=track WHERE scope=? AND sid=? AND source='search3' AND verified=1 AND EXISTS(SELECT 1 FROM observations o WHERE o.track=tracks.id AND o.source='getSong' AND o.verified=1)",
+                        "SELECT value,identity,tracks.id FROM observations JOIN tracks ON tracks.id=track WHERE scope=? AND sid=? AND source='search3' AND verified=1 AND EXISTS(SELECT 1 FROM observations o WHERE o.track=tracks.id AND o.source='getSong' AND o.verified=1)",
                         (scope, sid),
                     ).fetchone()
                 )
@@ -845,6 +848,7 @@ class Library:
                     and json.loads(old[0]) == clean(hit)
                     and old[1] == _identity(hit)
                 ):
+                    await self.db(_index_dir,scope,old[2],hit)
                     self.record["state"] = "跳过"
                     return
             await self._save(scope, sid, "search3", hit, _identity(hit))

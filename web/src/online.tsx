@@ -3,7 +3,7 @@ import { api, messages, when } from "./api";
 import { Button, Panel, notify } from "./ui";
 
 type Values = Record<string, string>;
-type Source = {
+export type Source = {
   id: string;
   name: string;
   description: string;
@@ -55,6 +55,7 @@ type State = {
   raw: Values;
   internal: Values;
   origins: Values;
+  locked: string[];
   current: Record<string, number>;
   events: {
     id: number;
@@ -72,7 +73,7 @@ type Search = {
   errors: Values;
   adopted: string[];
 };
-const keys = [
+export const keys = [
   "artist",
   "album",
   "year",
@@ -314,7 +315,10 @@ function coverage(s: Summary, k: string) {
     : "暂无可核实样本";
 }
 
-function Song({
+/** 单曲与批量复核共用的字段对照、编辑和撤销面板。 */
+export function Song({
+  batch,
+  complete,
   scope,
   sid,
   fields,
@@ -325,22 +329,40 @@ function Song({
   sid: string;
   fields: Values;
   sources: Source[];
+  batch?: number;
+  complete?: (version: string) => Promise<void>;
   refresh: () => Promise<void>;
 }) {
   const [state, D] = useState<State>(),
     [query, Q] = useState(""),
-    [auto, A] = useState(true),
+    [auto, A] = useState(!batch),
     [error, E] = useState(""),
     [result, R] = useState<Search>(),
     [index, I] = useState(0),
     [selected, C] = useState<string[]>([]),
+    [images, showImages] = useState<Candidate[]>([]),
+    [editing, edit] = useState(""),
+    [draft, setDraft] = useState(""),
     [busy, B] = useState(false);
   const request = (action: string, extra: object = {}) =>
     api("online", { scope, sid, action, version: state?.version, ...extra });
   function reset() {
+    showImages([]);
     R(undefined);
     C([]);
     I(0);
+  }
+  function remember(r?: Candidate) {
+    if (!r?.coverArt?.startsWith("data:image/")) return;
+    showImages((old) =>
+      [
+        r,
+        ...old.filter(
+          (x) =>
+            x.source !== r.source || x.id !== r.id || x.release !== r.release,
+        ),
+      ].slice(0, 4),
+    );
   }
   async function reload() {
     const r: State = await request("detail");
@@ -348,6 +370,8 @@ function Song({
     reset();
     Q([r.local.title, r.local.artist].filter(Boolean).join(" "));
     E("");
+    edit("");
+    if (batch) R(await request("review", { batch, version: r.version }));
   }
   useEffect(() => {
     reload().catch((e) => E(String(e)));
@@ -373,6 +397,23 @@ function Song({
       B(false);
     }
   }
+  async function change(action: string, k: string) {
+    const title = (
+      { edit: "保存修改", lock: "锁定当前值", unlock: "解除锁定" } as Values
+    )[action];
+    if (!confirm(title + " · " + fields[k] + "？")) return;
+    await perform(async () => {
+      D(
+        await request(action, {
+          fields: [k],
+          value: action === "edit" ? draft : "",
+        }),
+      );
+      edit("");
+      reset();
+      await refresh();
+    });
+  }
   async function decide(action: string, list: string[]) {
     if (
       !confirm(
@@ -391,6 +432,7 @@ function Song({
     )
       return;
     await perform(async () => {
+      edit("");
       D(await request(action, { fields: list, index, token: result?.token }));
       reset();
       notify("补全记录已更新");
@@ -436,6 +478,7 @@ function Song({
                 reset();
                 const r: Search = await request("search", { query, auto });
                 D(r.state);
+                remember(r.rows[0]);
                 R(r);
                 if (r.adopted.length) await refresh();
               })
@@ -533,6 +576,7 @@ function Song({
                             index,
                           });
                           C([]);
+                          remember(updated.rows[index]);
                           R({ ...result, ...updated });
                         })
                       }
@@ -571,6 +615,7 @@ function Song({
                           token: result.token,
                           index,
                         });
+                        remember(updated);
                         R({
                           ...result,
                           rows: result.rows.map((r, i) =>
@@ -590,6 +635,29 @@ function Song({
           </>
         )}
       </Panel>
+      {images.length > 0 && (
+        <Panel title="封面对比">
+          <p>
+            保留本次最近读取的四张封面。点击缩略图放大，采纳前需切回对应版本并确认当前封面。
+          </p>
+          <div className="lib-bar">
+            {images.map((r) => (
+              <details key={JSON.stringify([r.source, r.id, r.release])}>
+                <summary>
+                  {value("coverArt", r.coverArt)}
+                  <br />
+                  {name(r.coverSource || r.source)} · {r.album} · {r.release}
+                </summary>
+                <img
+                  src={r.coverArt}
+                  alt="放大封面"
+                  style={{ maxWidth: "100%", maxHeight: "65vh" }}
+                />
+              </details>
+            ))}
+          </div>
+        </Panel>
+      )}
       <Panel title="逐字段核对">
         <div className="lib-scroll">
           <table>
@@ -615,7 +683,12 @@ function Song({
                       <input
                         type="checkbox"
                         aria-label={"采纳" + fields[k]}
-                        disabled={busy || row?.loaded === false || !row?.[k]}
+                        disabled={
+                          busy ||
+                          state.locked.includes(k) ||
+                          row?.loaded === false ||
+                          !row?.[k]
+                        }
                         checked={selected.includes(k)}
                         onChange={(e) =>
                           C(
@@ -627,7 +700,34 @@ function Song({
                       />{" "}
                       {fields[k]}
                     </label>
-                    {current[k] && (
+                    <div>
+                      <Button
+                        variant="ghost"
+                        disabled={busy}
+                        job={() =>
+                          change(
+                            state.locked.includes(k) ? "unlock" : "lock",
+                            k,
+                          )
+                        }
+                      >
+                        {state.locked.includes(k) ? "解锁" : "锁定"}
+                        {fields[k]}
+                      </Button>
+                      {k !== "coverArt" && !state.locked.includes(k) && (
+                        <Button
+                          variant="ghost"
+                          disabled={busy}
+                          onClick={() => {
+                            edit(k);
+                            setDraft(local[k] || "");
+                          }}
+                        >
+                          编辑{fields[k]}
+                        </Button>
+                      )}
+                    </div>
+                    {current[k] && !state.locked.includes(k) && (
                       <Button
                         variant="ghost"
                         disabled={busy}
@@ -647,6 +747,30 @@ function Song({
                   <td>
                     {value(k, local[k])}
                     <small>{origins[k]}</small>
+                    {editing === k && (
+                      <div>
+                        <textarea
+                          aria-label={"修改" + fields[k]}
+                          rows={k === "lyrics" ? 9 : 2}
+                          maxLength={k === "lyrics" ? 32000 : 512}
+                          value={draft}
+                          onChange={(e) => setDraft(e.target.value)}
+                        />
+                        <Button
+                          disabled={busy || !draft.trim()}
+                          job={() => change("edit", k)}
+                        >
+                          保存修改
+                        </Button>
+                        <Button
+                          disabled={busy}
+                          variant="ghost"
+                          onClick={() => edit("")}
+                        >
+                          放弃编辑
+                        </Button>
+                      </div>
+                    )}
                   </td>
                   <td>
                     {value(k, row?.[k])}
@@ -659,6 +783,16 @@ function Song({
                             row.image
                           : ""}
                     </small>
+                    {row?.[k] && (
+                      <small>
+                        {name(row.source)} ·{" "}
+                        {row[k] === local[k]
+                          ? "相同"
+                          : local[k]
+                            ? "有差异"
+                            : "可补缺"}
+                      </small>
+                    )}
                     <strong>{row?.blocked[k]}</strong>
                   </td>
                   <td>
@@ -687,6 +821,11 @@ function Song({
               拒绝所选
             </Button>
           </div>
+        )}
+        {complete && (
+          <Button disabled={busy} job={() => complete(state.version)}>
+            完成本曲复核
+          </Button>
         )}
         <details>
           <summary>最近变更 · {events.length} 项</summary>

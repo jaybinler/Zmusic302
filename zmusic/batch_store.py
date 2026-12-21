@@ -1,0 +1,414 @@
+"""批量补全的持久化与事务边界。所有方法均由 Catalog 的互斥连接调用。"""
+
+import json
+import re
+import time
+from collections import Counter
+
+from . import enrichment as store
+from . import matching, rules
+from .online import Request
+from .settings import Failure
+from .storage import digest
+
+MIGRATION = """
+BEGIN;
+CREATE TABLE IF NOT EXISTS track_dirs(track INTEGER PRIMARY KEY REFERENCES tracks, folder TEXT, label TEXT);
+CREATE TABLE IF NOT EXISTS field_locks(track INTEGER REFERENCES tracks,field TEXT,value TEXT, PRIMARY KEY(track,field));
+CREATE TABLE IF NOT EXISTS batches(id INTEGER PRIMARY KEY,scope TEXT,state TEXT,stamp INTEGER,options TEXT,reason TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS batch_items(batch INTEGER REFERENCES batches,track INTEGER REFERENCES tracks,
+ state TEXT,version TEXT,signature TEXT,fields TEXT,title TEXT,reason TEXT DEFAULT '',candidates TEXT DEFAULT '[]',
+ PRIMARY KEY(batch,track));
+CREATE INDEX IF NOT EXISTS queue_state ON batch_items(batch,state,track);
+CREATE INDEX IF NOT EXISTS last_result ON batch_items(track,batch DESC);
+CREATE TABLE IF NOT EXISTS batch_events(event INTEGER PRIMARY KEY REFERENCES online_events,batch INTEGER REFERENCES batches);
+CREATE INDEX IF NOT EXISTS events_batch ON batch_events(batch);
+PRAGMA user_version=8;
+COMMIT;
+"""
+
+
+def manual(db, cmd):
+    """编辑只允许文本和合法数值。封面必须通过来源图片校验，歌词仍需通过时间轴校验。"""
+    if len(cmd.fields) != 1:
+        raise Failure(400, "invalid_input")
+    if cmd.action != "edit":
+        return store.commit(db, cmd, {}, "锁定" if cmd.action == "lock" else "解锁")
+    k = cmd.fields[0]
+    v = cmd.value.strip()
+    if (
+        k not in matching.FIELDS
+        or k == "coverArt"
+        or len(v) > (32000 if k == "lyrics" else 512)
+        or rules.validity(k, v) != "有效"
+        or re.search(r"(?i)://|[\x00-\x08]|(?:token|cookie|password|accesskey)=", v)
+    ):
+        raise Failure(400, "invalid_input")
+    local = store.snapshot(db, cmd.scope, cmd.sid)["local"]
+    row = matching.assess(local, {"source": "人工", "id": cmd.sid, k: v})
+    if k == "lyrics":
+        _, problem = matching._timeline(local, row)
+        if problem:
+            raise Failure(400, "invalid_input")
+        row["blocked"].pop(k, None)
+    return store.commit(db, cmd, row, "编辑")
+
+
+def _tracks(db, scope):
+    for r in db.execute(
+        """SELECT t.id,t.sid,d.folder,d.label,o.value FROM tracks t
+        LEFT JOIN track_dirs d ON d.track=t.id LEFT JOIN observations o ON o.track=t.id AND o.source='getSong' AND o.verified=1
+        WHERE t.scope=? AND t.review=0 ORDER BY t.id""",
+        (scope,),
+    ):
+        song = json.loads(r["value"] or "{}")
+        yield {
+            "sid": r["sid"],
+            "id": r["id"],
+            "folder": r["folder"],
+            "label": r["label"],
+            "title": song.get("title", r["sid"]),
+            "artist": song.get("artist", ""),
+            "album": song.get("album", ""),
+            "albumKey": digest(song.get("albumId") or song.get("artist"), song["album"])
+            if song.get("album")
+            else "",
+        }
+
+
+def options(db, scope):
+    """提供当前分区选择器标签和摘要标识，避免返回目录路径。"""
+    return list(_tracks(db, scope))
+
+
+def _options(db, cmd):
+    enabled = [
+        s
+        for (s,) in db.execute(
+            "SELECT source FROM online_sources WHERE enabled=1 ORDER BY source"
+        )
+    ]
+    if not set(enabled) - {"caa"}:
+        raise Failure(409, "source_disabled")
+    if not cmd.fields or not set(cmd.fields) <= set(matching.FIELDS):
+        raise Failure(400, "invalid_input")
+    return {
+        "sources": enabled,
+        "fields": sorted(set(cmd.fields)),
+        "auto": cmd.auto,
+        "delay": cmd.delay,
+        "incremental": cmd.incremental,
+        "folder": cmd.folder,
+        "album": cmd.album,
+    }
+
+
+def plan(db, cmd):
+    """启动时重算范围并校验预览指纹，固定候选曲目、来源和目标字段。"""
+    opt = _options(db, cmd)
+    chosen = set(cmd.ids)
+    items = []
+    counts = Counter()
+    for t in _tracks(db, cmd.scope):
+        if (
+            chosen
+            and t["sid"] not in chosen
+            or cmd.folder
+            and t["folder"] != cmd.folder
+            or cmd.album
+            and t["albumKey"] != cmd.album
+        ):
+            continue
+        snap = store.snapshot(db, cmd.scope, t["sid"])
+        local = snap["local"]
+        fields = [
+            k for k in opt["fields"] if k in local["missing"] and not local.get(k)
+        ]
+        sig = digest(snap["version"], opt["sources"], fields, cmd.auto)
+        reason = ""
+        if not fields:
+            reason = "无可补缺项或已保护"
+        elif cmd.incremental:
+            old = db.execute(
+                """SELECT signature,i.state,reason FROM batch_items i WHERE track=? AND state NOT IN ('待执行','已取消') AND (state!='跳过' OR reason='没有匹配候选') ORDER BY batch DESC LIMIT 1""",
+                (t["id"],),
+            ).fetchone()
+            if old and old[0] == sig and old[1] in ("成功", "待复核", "已复核", "跳过"):
+                reason = "资料未变化"
+        if not reason:
+            counts.update(fields)
+        items.append(
+            (
+                t["id"],
+                "跳过" if reason else "待执行",
+                snap["version"],
+                sig,
+                json.dumps(fields),
+                local.get("title") or t["title"],
+                reason,
+            )
+        )
+    token = digest(cmd.scope, opt, items)
+    pending = sum(i[1] == "待执行" for i in items)
+    if cmd.action == "preview":
+        return {
+            "token": token,
+            "total": len(items),
+            "pending": pending,
+            "counts": counts,
+            "sources": opt["sources"],
+        }
+    if not pending or token != cmd.token:
+        raise Failure(409, "selection_changed")
+    bid = db.execute(
+        "INSERT INTO batches(scope,state,stamp,options) VALUES(?,'运行中',?,?)",
+        (cmd.scope, int(time.time()), json.dumps(opt)),
+    ).lastrowid
+    db.executemany(
+        "INSERT INTO batch_items(batch,track,state,version,signature,fields,title,reason) VALUES(?,?,?,?,?,?,?,?)",
+        ((bid, *i) for i in items),
+    )
+    return bid
+
+
+def _job(db, scope, bid):
+    row = db.execute(
+        "SELECT * FROM batches WHERE scope=? AND id=?", (scope, bid)
+    ).fetchone()
+    if not row:
+        raise Failure(404, "not_found")
+    return row
+
+
+def view(db, cmd):
+    """按状态分页返回任务，不在轮询中传输资源。"""
+    jobs = [
+        dict(r)
+        for r in db.execute(
+            "SELECT id,state,stamp,reason FROM batches WHERE scope=? ORDER BY id DESC",
+            (cmd.scope,),
+        )
+    ]
+    if not jobs:
+        return {"jobs": []}
+    bid = cmd.batch or jobs[0]["id"]
+    job = _job(db, cmd.scope, bid)
+    counts = dict(
+        db.execute(
+            "SELECT state,count(*) FROM batch_items WHERE batch=? GROUP BY state",
+            (bid,),
+        )
+    )
+    query = """SELECT sid,title,state,reason,fields FROM batch_items i JOIN tracks t ON t.id=i.track
+        WHERE batch=? AND (?='' OR state=?)"""
+    args = [bid, cmd.status, cmd.status]
+    if cmd.source or cmd.score or cmd.conflict:
+        query += """ AND EXISTS(SELECT 1 FROM json_each(i.candidates) c
+        WHERE (?='' OR json_extract(c.value,'$.source')=?) AND json_extract(c.value,'$.score')>=?
+        AND instr(json_extract(c.value,'$.conflicts'),?)>0)"""
+        args.extend([cmd.source, cmd.source, cmd.score, cmd.conflict])
+    rows = db.execute(
+        query + " ORDER BY i.track LIMIT 31 OFFSET ?", (*args, cmd.page * 30)
+    ).fetchall()
+    return {
+        "jobs": jobs,
+        "batch": bid,
+        "counts": counts,
+        "options": json.loads(job["options"]),
+        "more": len(rows) > 30,
+        "items": [dict(dict(r), fields=json.loads(r["fields"])) for r in rows[:30]],
+    }
+
+
+def transition(db, cmd):
+    """校验任务状态；仅重新排队失败项，已完成曲目保持不动。"""
+    job = _job(db, cmd.scope, cmd.batch)
+    allowed = {
+        "pause": ("运行中",),
+        "resume": ("暂停", "中断"),
+        "cancel": ("运行中", "暂停", "中断"),
+        "retry": ("完成", "已取消"),
+        "rollback": ("完成", "已取消"),
+    }
+    if job["state"] not in allowed[cmd.action]:
+        raise Failure(409, "selection_changed")
+    bid = job["id"]
+    if cmd.action == "rollback":
+        return _rollback(db, cmd)
+    if cmd.action == "cancel":
+        db.execute(
+            "UPDATE batch_items SET state='已取消' WHERE batch=? AND state='待执行'",
+            (bid,),
+        )
+    if (
+        cmd.action == "retry"
+        and not db.execute(
+            """UPDATE batch_items SET state='待执行',reason='' WHERE batch=? AND state='失败'
+            AND (?='' OR track IN (SELECT id FROM tracks WHERE scope=? AND sid=?))""",
+            (bid, cmd.sid, cmd.scope, cmd.sid),
+        ).rowcount
+    ):
+        raise Failure(409, "selection_changed")
+    state = {"pause": "暂停", "cancel": "已取消"}.get(cmd.action, "运行中")
+    if state == "运行中":
+        _check_sources(db, json.loads(job["options"]))
+    db.execute("UPDATE batches SET state=?,reason='' WHERE id=?", (state, bid))
+    return bid
+
+
+def _check_sources(db, opt):
+    prefs = store.preferences(db, Request(action="overview"))
+    if not all(prefs.get(s, (False,))[0] for s in opt["sources"]):
+        raise Failure(409, "source_disabled")
+    return {s: prefs[s] for s in opt["sources"]}
+
+
+def next_item(db, scope, bid):
+    """保留待执行标记直至结果提交，进程中断后可安全重新领取。"""
+    job = _job(db, scope, bid)
+    if job["state"] != "运行中":
+        return None
+    r = db.execute(
+        """SELECT i.*,t.sid FROM batch_items i JOIN tracks t ON i.track=t.id
+        WHERE i.batch=? AND i.state='待执行' ORDER BY i.track LIMIT 1""",
+        (bid,),
+    ).fetchone()
+    if not r:
+        db.execute("UPDATE batches SET state='完成' WHERE id=?", (bid,))
+        return None
+    opt = json.loads(job["options"])
+    return dict(r), opt, _check_sources(db, opt)
+
+
+def halt(db, bid, reason):
+    """保留剩余工作以便人工继续。"""
+    db.execute(
+        "UPDATE batches SET state='暂停',reason=? WHERE id=? AND state='运行中'",
+        (reason, bid),
+    )
+
+
+def _compact(rows):
+    # 每个来源最多三条候选。封面按发行标识重新获取，避免为待核对记录保存大图。
+    counts = Counter()
+    saved = []
+    for r in rows:
+        src = r["source"]
+        if counts[src] >= 3:
+            continue
+        counts[src] += 1
+        row = {
+            k: v for k, v in r.items() if k not in ("coverArt", "image", "coverSource")
+        }
+        if "loaded" in row:
+            row["loaded"] = False
+            row.pop("lyrics", None)
+        saved.append(row)
+    return json.dumps(saved, ensure_ascii=False)
+
+
+def finish(db, cmd, item, rows, fields, status, reason):
+    """原子更新曲目、事件归属和进度，拒绝过期或已取消的写入。"""
+    db.execute("BEGIN IMMEDIATE")
+    bid = item["batch"]
+    if _job(db, cmd.scope, bid)["state"] != "运行中":
+        return
+    tid = item["track"]
+    if (
+        db.execute(
+            "SELECT state FROM batch_items WHERE batch=? AND track=?", (bid, tid)
+        ).fetchone()[0]
+        != "待执行"
+    ):
+        return
+    version = item["version"]
+    sig = item["signature"]
+    if rows:
+        snap = store.snapshot(db, cmd.scope, cmd.sid)
+        if snap["version"] != version:
+            raise Failure(409, "selection_changed")
+        if fields:
+            snap = store.commit(
+                db, cmd.model_copy(update={"fields": fields}), rows[0], "自动"
+            )
+            version = snap["version"]
+            opt = json.loads(_job(db, cmd.scope, bid)["options"])
+            remaining = [k for k in json.loads(item["fields"]) if k not in fields]
+            sig = digest(version, opt["sources"], remaining, opt["auto"])
+            db.executemany(
+                "INSERT INTO batch_events VALUES(?,?)",
+                ((snap["current"][k], bid) for k in fields),
+            )
+    db.execute(
+        "UPDATE batch_items SET state=?,reason=?,candidates=?,version=?,signature=? WHERE batch=? AND track=?",
+        (status, reason, _compact(rows), version, sig, bid, tid),
+    )
+
+
+def review_rows(db, cmd):
+    """刷新已存候选的评分并核对版本，阻止跨分区或过期采纳。"""
+    _job(db, cmd.scope, cmd.batch)
+    snap = store.snapshot(db, cmd.scope, cmd.sid)
+    r = db.execute(
+        "SELECT candidates,version FROM batch_items WHERE batch=? AND track=?",
+        (cmd.batch, snap["track"]),
+    ).fetchone()
+    if not r or snap["version"] != cmd.version or r[1] != cmd.version:
+        raise Failure(409, "selection_changed")
+    return [matching.assess(snap["local"], row) for row in json.loads(r[0])]
+
+
+def reviewed(db, cmd):
+    """由用户确认结束该曲目的复核。"""
+    _job(db, cmd.scope, cmd.batch)
+    snap = store.snapshot(db, cmd.scope, cmd.sid)
+    if (
+        cmd.token != snap["version"]
+        or not db.execute(
+            "UPDATE batch_items SET state='已复核' WHERE batch=? AND track=? AND state='待复核'",
+            (cmd.batch, snap["track"]),
+        ).rowcount
+    ):
+        raise Failure(409, "selection_changed")
+
+
+def _rollback(db, cmd):
+    db.execute("BEGIN IMMEDIATE")
+    changed = protected = 0
+    events = db.execute(
+        """SELECT e.id,t.sid,e.field,c.event,t.review,EXISTS(
+        SELECT 1 FROM online_events n WHERE n.track=e.track AND n.field=e.field AND n.id>e.id)
+        FROM batch_events b JOIN online_events e ON e.id=b.event JOIN tracks t ON t.id=e.track
+        LEFT JOIN online_current c ON c.track=e.track AND c.field=e.field WHERE b.batch=? AND t.scope=?""",
+        (cmd.batch, cmd.scope),
+    ).fetchall()
+    for eid, sid, k, current, review, later in events:
+        if current != eid or review or later:
+            protected += 1
+            continue
+        snap = store.snapshot(db, cmd.scope, sid)
+        store.commit(
+            db,
+            Request(
+                action="undo",
+                scope=cmd.scope,
+                sid=sid,
+                version=snap["version"],
+                fields=[k],
+            ),
+            {},
+            "批次回退",
+        )
+        changed += 1
+    db.execute("UPDATE batches SET state='已回退' WHERE id=?", (cmd.batch,))
+    return {"changed": changed, "protected": protected}
+
+
+def has_pending(db, bid):
+    """最后一首完成即结束，避免在无剩余任务时触发退避或自动暂停。"""
+    if db.execute(
+        "SELECT 1 FROM batch_items WHERE batch=? AND state='待执行' LIMIT 1", (bid,)
+    ).fetchone():
+        return True
+    db.execute("UPDATE batches SET state='完成' WHERE id=? AND state='运行中'", (bid,))
+    return False

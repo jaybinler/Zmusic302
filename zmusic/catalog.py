@@ -110,6 +110,21 @@ def compare(values):
     return rows
 
 
+def _index_dir(db, scope, tid, value):
+    if value.get("path"):
+        path = str(value["path"]).replace("\\", "/")
+        folder, sep, _ = path.rpartition("/")
+        if sep and "://" not in path and "?" not in path and "=" not in path:
+            db.execute(
+                "INSERT OR REPLACE INTO track_dirs VALUES(?,?,?)",
+                (
+                    tid,
+                    digest(scope, folder),
+                    folder.rsplit("/", 1)[-1][:120] or "根目录",
+                ),
+            )
+
+
 def _put(db, scope, sid, source, value, identity=None, seen=None):
     now = int(time.time())
     row = db.execute(
@@ -126,6 +141,10 @@ def _put(db, scope, sid, source, value, identity=None, seen=None):
     tid = db.execute(
         "SELECT id FROM tracks WHERE scope=? AND sid=?", (scope, sid)
     ).fetchone()[0]
+    if source in ("getSong", "search3", "浏览", "网关详情", "网关搜索") and value.get(
+        "path"
+    ):
+        _index_dir(db, scope, tid, value)
     if source == "原曲":
         db.execute("DELETE FROM assets WHERE track=?", (tid,))
         if value.get("preview"):
@@ -193,7 +212,7 @@ def _put(db, scope, sid, source, value, identity=None, seen=None):
 
 def _check(db):
     if (
-        db.execute("PRAGMA user_version").fetchone()[0] not in (1, 2, 3, 4, 5, 6, 7)
+        db.execute("PRAGMA user_version").fetchone()[0] not in (1, 2, 3, 4, 5, 6, 7, 8)
         or db.execute("PRAGMA integrity_check").fetchone()[0] != "ok"
         or db.execute("PRAGMA foreign_key_check").fetchone()
     ):
@@ -209,7 +228,16 @@ def _check(db):
         "failures",
     ):
         db.execute(f"SELECT 1 FROM {name} LIMIT 1")
-    if db.execute("PRAGMA user_version").fetchone()[0] == 7:
+    if db.execute("PRAGMA user_version").fetchone()[0] == 8:
+        for name in (
+            "batches",
+            "batch_items",
+            "batch_events",
+            "field_locks",
+            "track_dirs",
+        ):
+            db.execute(f"SELECT 1 FROM {name} LIMIT 1")
+    if db.execute("PRAGMA user_version").fetchone()[0] >= 7:
         for name in (
             "online_events",
             "online_current",
@@ -241,7 +269,7 @@ class Catalog:
                 db.row_factory = sqlite3.Row
                 db.execute("PRAGMA foreign_keys=ON")
                 version = db.execute("PRAGMA user_version").fetchone()[0]
-                if version in (1, 2, 3, 4, 5, 6):
+                if version in (1, 2, 3, 4, 5, 6, 7):
                     self.maintain(db, "backup", "")
                 if version == 0:
                     db.executescript(SCHEMA)
@@ -273,9 +301,15 @@ class Catalog:
                     from .enrichment import MIGRATION as online_upgrade
 
                     db.executescript(online_upgrade)
-                elif version != 7:
+                    version = 7
+                if version == 7:
+                    from .batch_store import MIGRATION as batch_upgrade
+
+                    db.executescript(batch_upgrade)
+                elif version != 8:
                     raise Failure(409, "invalid_library")
                 if not self.started:
+                    db.execute("UPDATE batches SET state='中断' WHERE state='运行中'")
                     db.execute(
                         "UPDATE tasks SET status='中断' WHERE status IN ('运行中','暂停')"
                     )
@@ -398,7 +432,7 @@ class Catalog:
             ],
             "tasks": tasks,
             "bytes": self.path.stat().st_size,
-            "version": 7,
+            "version": 8,
             "backups": sorted(
                 [
                     p.name

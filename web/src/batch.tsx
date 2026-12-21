@@ -1,0 +1,543 @@
+import { useState, useEffect, useRef } from "react";
+import { api, messages, when } from "./api";
+import { Button, Panel, notify } from "./ui";
+import { Song, keys, type Source } from "./online";
+
+type Track = {
+  sid: string;
+  title: string;
+  artist: string;
+  album: string;
+  albumKey: string;
+  folder?: string;
+  label?: string;
+};
+type Item = {
+  sid: string;
+  title: string;
+  fields: string[];
+  reason: string;
+  state: string;
+};
+type View = {
+  jobs: { id: number; state: string; stamp: number; reason: string }[];
+  batch: number;
+  counts: Record<string, number>;
+  items: Item[];
+  more: boolean;
+  options: { sources: string[]; auto: boolean; delay: number };
+};
+type Preview = {
+  total: number;
+  pending: number;
+  counts: Record<string, number>;
+  token: string;
+  sources: string[];
+};
+const initial = { status: "", page: 0, source: "", score: 0, conflict: "" };
+const labels: Record<string, string> = {
+  pause: "暂停",
+  resume: "继续",
+  cancel: "取消任务",
+  retry: "重试失败项",
+  rollback: "回退本批次",
+};
+
+/** 在当前账号分区中预览范围、操作持久队列并打开单曲复核。 */
+export function Batch({
+  scope,
+  fields,
+  settings,
+}: {
+  scope: string;
+  fields: Record<string, string>;
+  settings: () => void;
+}) {
+  const [tracks, T] = useState<Track[]>([]),
+    [sources, S] = useState<Source[]>([]),
+    [params, P] = useState({
+      fields: [...keys] as string[],
+      folder: "",
+      album: "",
+      ids: [] as string[],
+      incremental: true,
+      auto: false,
+      delay: 2,
+    }),
+    [query, Q] = useState(""),
+    [preview, V] = useState<Preview>(),
+    [view, D] = useState<View>(),
+    [batch, B] = useState(0),
+    [filters, F] = useState(initial),
+    [review, R] = useState<Item>(),
+    [error, E] = useState(""),
+    [tick, update] = useState(0);
+  const serial = useRef(0),
+    previewSeq = useRef(0);
+  const call = (action: string, extra: object = {}) =>
+    api("batch", { action, scope, ...extra });
+  useEffect(() => {
+    if (!scope) return;
+    let active = true;
+    Promise.all([call("options"), api("online", { action: "overview" })])
+      .then(([t, s]) => {
+        if (active) {
+          T(t);
+          S(s.sources);
+        }
+      })
+      .catch((e) => {
+        if (active) E(String(e));
+      });
+    return () => {
+      active = false;
+    };
+  }, [scope]);
+  useEffect(() => {
+    if (!scope) return;
+    let timer: number;
+    const id = ++serial.current;
+    async function refresh() {
+      try {
+        const v: View = await call("view", { batch, ...filters });
+        if (id !== serial.current) return;
+        D(v);
+        E("");
+        if (v.jobs.some((j) => j.state === "运行中"))
+          timer = window.setTimeout(refresh, 2000);
+      } catch (e) {
+        if (id === serial.current) E(String(e));
+      }
+    }
+    refresh();
+    return () => {
+      serial.current++;
+      clearTimeout(timer);
+    };
+  }, [scope, batch, filters, tick]);
+  if (!scope) return <Panel title="批量补全">请先选择有曲目的账号分区。</Panel>;
+  const folders = new Map<string, string>(),
+    albums = new Map<string, string>();
+  const subset = tracks.filter((t) => {
+    if (t.folder) folders.set(t.folder, t.label + " · " + t.folder.slice(0, 6));
+    if (t.albumKey) albums.set(t.albumKey, t.album + " · " + t.artist);
+    return (
+      (!params.folder || params.folder === t.folder) &&
+      (!params.album || params.album === t.albumKey) &&
+      [t.title, t.artist, t.sid]
+        .join(" ")
+        .toLowerCase()
+        .includes(query.toLowerCase())
+    );
+  });
+  const checked = (list: string[], value: string) =>
+    list.includes(value) ? list.filter((v) => v !== value) : [...list, value];
+  const change = (v: Partial<typeof params>) => {
+    previewSeq.current++;
+    V(undefined);
+    P({ ...params, ...v });
+  };
+  const name = (id: string) => sources.find((s) => s.id === id)?.name || id;
+  const select = (id: number) => {
+    R(undefined);
+    B(id);
+    F(initial);
+    update((x) => x + 1);
+  };
+  const job = view?.jobs.find((j) => j.id === view.batch);
+  const counts = view?.counts || {},
+    total = Object.values(counts).reduce((a, b) => a + b, 0);
+  const done = total - (counts["待执行"] || 0) - (counts["已取消"] || 0);
+  const pending = job && ["暂停", "中断"].includes(job.state);
+  const closed = job && ["完成", "已取消"].includes(job.state);
+  async function control(action: string, sid = "") {
+    if (!job) return;
+    if (
+      action === "rollback" &&
+      !confirm(
+        "回退批次 #" + job.id + " 的自动写入？后续人工修订和锁定值会保留。",
+      )
+    )
+      return;
+    if (action === "cancel" && !confirm("取消剩余任务？已写入的字段会保留。"))
+      return;
+    const res = await call(action, { batch: job.id, sid });
+    if (action === "rollback")
+      notify("已回退 " + res.changed + " 项，保护 " + res.protected + " 项");
+    select(job.id);
+    change({});
+  }
+  const filter = (v: Partial<typeof filters>) => {
+    R(undefined);
+    F({ ...filters, page: 0, ...v });
+  };
+  return (
+    <>
+      {error && <p role="alert">{error}</p>}
+      <Panel
+        title="新建批量补全"
+        action={
+          <Button variant="outline" onClick={settings}>
+            来源设置
+          </Button>
+        }
+      >
+        <p>
+          已启用 ·{" "}
+          {sources
+            .filter((s) => s.enabled)
+            .map((s) => s.name)
+            .join("、") || "请先启用检索来源"}
+        </p>
+        <div className="lib-bar">
+          <select
+            aria-label="批量目录"
+            value={params.folder}
+            onChange={(e) => change({ folder: e.target.value, ids: [] })}
+          >
+            <option value="">全部目录</option>
+            {[...folders].map(([k, v]) => (
+              <option key={k} value={k}>
+                {v}
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="批量专辑"
+            value={params.album}
+            onChange={(e) => change({ album: e.target.value, ids: [] })}
+          >
+            <option value="">全部专辑</option>
+            {[...albums].map(([k, v]) => (
+              <option key={k} value={k}>
+                {v}
+              </option>
+            ))}
+          </select>
+          <label>
+            每曲间隔（秒）{" "}
+            <input
+              type="number"
+              min="1"
+              max="60"
+              value={params.delay}
+              onChange={(e) => change({ delay: Number(e.target.value) })}
+            />
+          </label>
+        </div>
+        <details>
+          <summary>
+            指定曲目 ·{" "}
+            {params.ids.length
+              ? "已选 " + params.ids.length + " 首"
+              : "未勾选时处理所选范围内全部曲目"}
+          </summary>
+          <p>
+            目录按末级名称和标识区分。缺少目录记录的旧曲目需在扫描或浏览读取路径后才能按目录选择。
+          </p>
+          <div className="lib-bar">
+            <input
+              aria-label="筛选可勾选曲目"
+              placeholder="筛选列表，不改变已选范围"
+              value={query}
+              onChange={(e) => Q(e.target.value)}
+            />
+            <Button variant="ghost" onClick={() => change({ ids: [] })}>
+              清除勾选
+            </Button>
+          </div>
+          <div className="lib-scroll">
+            {subset.map((t) => (
+              <div key={t.sid} className="lib-bar">
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={params.ids.includes(t.sid)}
+                    onChange={() => change({ ids: checked(params.ids, t.sid) })}
+                  />{" "}
+                  {t.title} · {t.artist} · {t.album} · {t.sid}
+                </label>
+              </div>
+            ))}
+          </div>
+        </details>
+        <div className="lib-bar">
+          <strong>缺失字段</strong>
+          {keys.map((k) => (
+            <label key={k}>
+              <input
+                type="checkbox"
+                checked={params.fields.includes(k)}
+                onChange={() => change({ fields: checked(params.fields, k) })}
+              />{" "}
+              {fields[k]}
+            </label>
+          ))}
+        </div>
+        <div className="lib-bar">
+          <label>
+            <input
+              type="checkbox"
+              checked={params.incremental}
+              onChange={(e) => change({ incremental: e.target.checked })}
+            />{" "}
+            跳过未变化的记录
+          </label>
+          <label>
+            <input
+              type="checkbox"
+              checked={params.auto}
+              onChange={(e) => change({ auto: e.target.checked })}
+            />{" "}
+            高置信度自动补缺
+          </label>
+          <Button
+            disabled={
+              !params.fields.length || params.delay < 1 || params.delay > 60
+            }
+            job={async () => {
+              const id = ++previewSeq.current;
+              const v = await call("preview", params);
+              if (id === previewSeq.current) V(v);
+            }}
+          >
+            预览任务
+          </Button>
+        </div>
+        {preview && (
+          <div className="lib-task">
+            <strong>
+              范围 {preview.total} 首 · 待查询 {preview.pending} 首 · 跳过{" "}
+              {preview.total - preview.pending} 首
+            </strong>
+            <p>
+              {Object.entries(preview.counts)
+                .map(([k, v]) => fields[k] + " " + v)
+                .join(" · ")}
+            </p>
+            <p>
+              {preview.sources.map(name).join("、")} ·{" "}
+              {params.auto
+                ? "仅自动写入高置信度缺失字段"
+                : "只生成候选，复核后再保存"}
+            </p>
+            <Button
+              disabled={!preview.pending}
+              job={async () => {
+                if (
+                  !confirm(
+                    "确认向已启用来源查询 " + preview.pending + " 首曲目？",
+                  )
+                )
+                  return;
+                const res = await call("start", {
+                  ...params,
+                  token: preview.token,
+                });
+                V(undefined);
+                select(res.batch);
+              }}
+            >
+              开始批量补全
+            </Button>
+          </div>
+        )}
+      </Panel>
+      <Panel
+        title="任务与人工复核"
+        action={
+          <Button variant="ghost" onClick={() => update((x) => x + 1)}>
+            刷新任务
+          </Button>
+        }
+      >
+        {!job || !view ? (
+          <p>{view ? "暂无批量任务" : "正在载入…"}</p>
+        ) : (
+          <>
+            <div className="lib-bar">
+              <select
+                aria-label="批次"
+                value={job.id}
+                onChange={(e) => select(Number(e.target.value))}
+              >
+                {view.jobs.map((j) => (
+                  <option key={j.id} value={j.id}>
+                    #{j.id} · {when(j.stamp)} · {j.state}
+                  </option>
+                ))}
+              </select>
+              {Object.keys(labels)
+                .filter(
+                  (a) =>
+                    (
+                      ({
+                        pause: job.state === "运行中",
+                        cancel: pending || job.state === "运行中",
+                        resume: pending,
+                        retry: closed && counts["失败"],
+                        rollback: closed && view.options.auto,
+                      }) as Record<string, unknown>
+                    )[a],
+                )
+                .map((a) => (
+                  <Button
+                    variant={a === "rollback" ? "danger" : "outline"}
+                    key={a}
+                    job={() => control(a)}
+                  >
+                    {labels[a]}
+                  </Button>
+                ))}
+            </div>
+            <p>
+              {view.options.auto ? "高置信度自动补缺" : "仅生成候选"} ·{" "}
+              {view.options.sources.map(name).join("、")} · 每曲间隔{" "}
+              {view.options.delay} 秒
+            </p>
+            <strong>
+              {job.state} · 已处理 {done} / {total} 首　
+              {messages[job.reason] || job.reason}
+            </strong>
+            <progress
+              style={{ width: "100%", accentColor: "var(--accent)" }}
+              value={done}
+              max={total || 1}
+            />
+            <div className="lib-bar">
+              <Button
+                variant={filters.status ? "ghost" : "primary"}
+                onClick={() => filter({ status: "" })}
+              >
+                全部 {total}
+              </Button>
+              {Object.entries(counts).map(([k, v]) => (
+                <Button
+                  key={k}
+                  variant={filters.status === k ? "primary" : "outline"}
+                  onClick={() => filter({ status: k })}
+                >
+                  {k} {v}
+                </Button>
+              ))}
+            </div>
+            <div className="lib-bar">
+              <select
+                aria-label="候选平台"
+                value={filters.source}
+                onChange={(e) => filter({ source: e.target.value })}
+              >
+                <option value="">全部候选平台</option>
+                {view.options.sources.map((id) => (
+                  <option value={id} key={id}>
+                    {name(id)}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="最低匹配分"
+                value={filters.score}
+                onChange={(e) => filter({ score: Number(e.target.value) })}
+              >
+                {[0, 60, 80, 95, 100].map((n) => (
+                  <option key={n} value={n}>
+                    {n ? n + " 分及以上" : "全部分数"}
+                  </option>
+                ))}
+              </select>
+              <input
+                aria-label="冲突原因"
+                placeholder="冲突原因，如专辑不一致"
+                value={filters.conflict}
+                maxLength={32}
+                onChange={(e) => filter({ conflict: e.target.value })}
+              />
+            </div>
+            <div className="lib-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    {["曲目", "状态", "目标字段", "说明", "操作"].map((t) => (
+                      <th key={t}>{t}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {view.items.map((i) => (
+                    <tr key={i.sid}>
+                      <td>
+                        {i.title}
+                        <small>{i.sid}</small>
+                      </td>
+                      <td>{i.state}</td>
+                      <td>{i.fields.map((k) => fields[k]).join("、")}</td>
+                      <td>{messages[i.reason] || i.reason}</td>
+                      <td>
+                        {i.state === "失败" && closed ? (
+                          <Button
+                            variant="outline"
+                            job={() => control("retry", i.sid)}
+                          >
+                            单独重试
+                          </Button>
+                        ) : (
+                          <Button variant="ghost" onClick={() => R(i)}>
+                            {i.state === "待复核" ? "复核候选" : "核对单曲"}
+                          </Button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="lib-bar">
+              <Button
+                variant="ghost"
+                disabled={!filters.page}
+                onClick={() => filter({ page: filters.page - 1 })}
+              >
+                上一页
+              </Button>
+              第 {filters.page + 1} 页
+              <Button
+                variant="ghost"
+                disabled={!view.more}
+                onClick={() => filter({ page: filters.page + 1 })}
+              >
+                下一页
+              </Button>
+            </div>
+          </>
+        )}
+      </Panel>
+      {review && job && (
+        <Song
+          key={job.id + ":" + review.sid}
+          scope={scope}
+          sid={review.sid}
+          sources={sources}
+          fields={fields}
+          batch={review.state === "待复核" ? job.id : undefined}
+          refresh={async () => {
+            change({});
+            update((x) => x + 1);
+          }}
+          complete={
+            review.state === "待复核"
+              ? async (token) => {
+                  await call("reviewed", {
+                    batch: job.id,
+                    sid: review.sid,
+                    token,
+                  });
+                  R(undefined);
+                  update((x) => x + 1);
+                }
+              : undefined
+          }
+        />
+      )}
+    </>
+  );
+}

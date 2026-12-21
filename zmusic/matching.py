@@ -164,3 +164,26 @@ def automatic(local, rows):
             and not local.get("multi")
         )
     ]
+
+
+def consensus(local, rows):
+    """仅采纳不同来源均符合高置信度并逐字一致的字段，保留同源多版本歧义。"""
+    if len(rows) < 2:
+        return []
+    top = [r for r in rows if rows[0]["score"] - r["score"] < 10]
+    if len(top) < 2 or len({r["source"] for r in top}) != len(top):
+        return []
+    for k in (
+        "title",
+        "artist",
+        "album",
+        "duration",
+        "discNumber",
+        "track",
+        "year",
+        "date",
+    ):
+        if len({r.get(k) for r in top}) != 1:
+            return []
+    common = set.intersection(*(set(automatic(local, [r])) for r in top))
+    return [k for k in FIELDS if k in common and len({r[k] for r in top}) == 1]

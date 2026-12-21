@@ -7,6 +7,7 @@ import type { Snapshot } from "./api";
 import { RefreshCw, DatabaseBackup, ScanSearch } from "lucide-react";
 
 import { Audit, Cleanup, Differences, Download } from "./audit";
+import { Batch } from "./batch";
 import { Online } from "./online";
 import { Corrections } from "./corrections";
 import { Insights } from "./insights";
@@ -452,6 +453,7 @@ export function Library({
           "调查报告",
           "标签修正",
           "在线补全",
+          "批量补全",
           "冲突复核",
           "专辑复核",
           "资料库维护",
@@ -497,6 +499,14 @@ export function Library({
         ))}
       </section>
       {tab === "质量总览" && <Insights key={scope} scope={scope} open={B} />}
+      {tab === "批量补全" && (
+        <Batch
+          key={scope}
+          scope={scope}
+          fields={fields}
+          settings={() => B("在线补全")}
+        />
+      )}
       {tab === "在线补全" && (
         <Online key={scope} scope={scope} initial={onlineSid} fields={fields} />
       )}

@@ -134,6 +134,7 @@ export const messages: Record<string, string> = {
   short_password: "密码至少 12 位",
   login_required: "会话已过期",
   slow_down: "尝试过于频繁，请稍后再试",
+  field_locked: "字段已锁定，请解锁后再修改",
   invalid_input: "请检查必填项及输入长度",
   lan_only: "请使用 NAS 内网 IP 直连",
   unapproved_host: "CDN 域名尚未批准",

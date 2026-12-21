@@ -155,10 +155,18 @@ def snapshot(db, scope, sid):
     manual.update(
         r[0]
         for r in db.execute(
-            "SELECT DISTINCT field FROM online_events WHERE track=? AND decision!='自动'",
+            "SELECT DISTINCT field FROM online_events WHERE track=? AND decision NOT IN ('自动','锁定','解锁','批次回退')",
             (tid,),
         )
     )
+    locks = {}
+    for k, value in db.execute(
+        "SELECT field,value FROM field_locks WHERE track=?", (tid,)
+    ):
+        locks[k] = value
+        base[k] = value
+        manual.add(k)
+        origins[k] = "已锁定 · " + origins.get(k, "本地")
     events = [
         dict(r)
         for r in db.execute(
@@ -171,7 +179,7 @@ def snapshot(db, scope, sid):
     fields = [
         {
             "field": k,
-            "left": raw.get(k,"") if "原曲" in obs else None,
+            "left": raw.get(k, "") if "原曲" in obs else None,
             "right": detail.get(k, "") if "getSong" in obs else None,
             "label": "",
         }
@@ -195,6 +203,7 @@ def snapshot(db, scope, sid):
         base,
         internal,
         current,
+        locks,
         events[0]["id"] if events else None,
     )
     return {
@@ -207,13 +216,15 @@ def snapshot(db, scope, sid):
         "internal": internal,
         "origins": origins,
         "current": current,
+        "locked": sorted(locks),
         "events": events,
     }
 
 
 def commit(db, cmd, row, decision):
     """校验最新状态后原子提交，撤销只恢复当前字段的直接前驱。"""
-    db.execute("BEGIN IMMEDIATE")
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
     state = snapshot(db, cmd.scope, cmd.sid)
     if cmd.version != state["version"]:
         raise Failure(409, "selection_changed")
@@ -224,11 +235,28 @@ def commit(db, cmd, row, decision):
         prev = state["current"].get(k)
         if k not in FIELDS:
             raise Failure(400, "invalid_input")
-        if decision == "撤销" and not prev:
+        if k in state["locked"] and decision != "解锁":
+            raise Failure(409, "field_locked")
+        if decision in ("锁定", "解锁"):
+            if decision == "锁定":
+                db.execute(
+                    "INSERT INTO field_locks VALUES(?,?,?)",
+                    (tid, k, state["local"].get(k, "")),
+                )
+            elif not db.execute(
+                "DELETE FROM field_locks WHERE track=? AND field=?", (tid, k)
+            ).rowcount:
+                raise Failure(409, "selection_changed")
+            db.execute(
+                "INSERT INTO online_events(track,field,decision,previous,evidence,stamp) VALUES(?,?,?,?,?,?)",
+                (tid, k, decision, prev, "{}", int(time.time())),
+            )
+            continue
+        if decision in ("撤销", "批次回退") and not prev:
             raise Failure(409, "selection_changed")
         value, ref = None, None
         proof = {a: b for a, b in row.items() if a not in ("lyrics", "coverArt")}
-        if decision == "撤销":
+        if decision in ("撤销", "批次回退"):
             dest = db.execute(
                 "SELECT previous FROM online_events WHERE id=? AND track=? AND field=?",
                 (prev, tid, k),
@@ -263,7 +291,7 @@ def commit(db, cmd, row, decision):
         ).lastrowid
         if decision == "拒绝":
             continue
-        if decision != "撤销":
+        if decision not in ("撤销", "批次回退"):
             dest = event
         if dest:
             db.execute(

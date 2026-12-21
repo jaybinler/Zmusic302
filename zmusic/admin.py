@@ -1,10 +1,10 @@
 """管理端独立 ASGI 应用。内网来源检查不信任代理转发头。"""
 
 import asyncio
-import ipaddress
-from contextlib import asynccontextmanager, suppress
 import base64
+import ipaddress
 import sqlite3
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -17,12 +17,14 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import Field, ValidationError
 
 from .auth import Auth
+from .batch import Batches, BatchRequest
 from .cdn import valid_rule
 from .cloud import validate
 from .credentials import MusicAuth
-from .diagnostics import diagnose, benchmark
+from .diagnostics import benchmark, diagnose
 from .library import Command, Library
-from .online import Online, Request as OnlineRequest
+from .online import Online
+from .online import Request as OnlineRequest
 from .scheduler import SERVICES, check, schedule
 from .settings import Failure, Model, Settings
 
@@ -109,7 +111,7 @@ def admin_app(runtime, static=None):
         try:
             yield
         finally:
-            for task in (worker, consumer, library.job):
+            for task in (worker, consumer, library.job, batches.job):
                 if task:
                     task.cancel()
                     with suppress(asyncio.CancelledError):
@@ -192,6 +194,12 @@ def admin_app(runtime, static=None):
         return _err("storage_error", 503)
 
     online = Online(library)
+    batches = Batches(online)
+
+    @app.post("/api/batch")
+    async def batch_command(data: BatchRequest):
+        """管理批量补全及待复核任务。"""
+        return await batches.execute(data)
 
     @app.post("/api/online")
     async def online_command(data: OnlineRequest):

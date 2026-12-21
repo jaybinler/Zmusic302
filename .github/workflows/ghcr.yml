@@ -64,6 +64,19 @@ jobs:
           test "$(stat -c %u:%g "$probe_dir/config")" = "12001:12002"
           test "$(stat -c %u:%g "$probe_dir/data")" = "12001:12002"
           test "$(stat -c %u:%g "$probe_dir/data/keep")" = "$original"
+          docker run -d --name recovery --read-only --network none --cap-drop ALL --user 12001:12002 \
+            -v "$probe_dir/data:/data" -v "$PWD/tests/batch_restart_probe.py:/app/batch_restart_probe.py:ro" \
+            "$IMAGE:sha-$GITHUB_SHA" python -m batch_restart_probe
+          trap 'docker rm -f recovery || true' EXIT
+          for i in {1..20}; do
+            if docker logs recovery | grep -q READY_TO_STOP; then break; fi
+            sleep 1
+          done
+          docker logs recovery | grep READY_TO_STOP
+          docker stop -t 2 recovery
+          docker start -a recovery
+          docker logs recovery | grep BATCH_RECOVERED
+          docker rm recovery
           docker run --rm -d --name smoke --read-only --cap-drop ALL \
             --tmpfs /data:rw,uid=10001,gid=10001,mode=0700 \
             -v "$PWD/config.example.yaml:/config/config.yaml:ro" "$IMAGE:sha-$GITHUB_SHA"
