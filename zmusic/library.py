@@ -12,7 +12,7 @@ import httpx
 from mutagen import MutagenError
 from pydantic import Field
 
-from . import audit, cloud, companions, quality, tags
+from . import audit, cloud, companions, quality, tags, workspace
 from . import investigation as inv
 from . import review as corrections
 from .catalog import FIELDS, Catalog, _index_dir, _put, clean, detail
@@ -39,6 +39,12 @@ class Command(MusicAuth):
 
     action: Literal[
         "list",
+        "jobs",
+        "scanDetail",
+        "albumList",
+        "preferences",
+        "inbox",
+        "cancelDispatch",
         "detail",
         "report",
         "full",
@@ -74,6 +80,11 @@ class Command(MusicAuth):
         "review_decision",
         "review_batch",
     ]
+    fields: list[str] = Field(default_factory=list, max_length=8)
+    request_id: str = Field(default="", pattern=r"^[a-f0-9]{0,64}$")
+    auto_fill: bool = False
+    album_key: str = Field(default="", max_length=64)
+    gaps_only: bool = False
     keys: list[str] = Field(default_factory=list, max_length=100)
     inspect_id3: bool = False
     stage: str = ""
@@ -410,6 +421,15 @@ class Library:
     async def execute(self, cmd):
         """管理端唯一命令入口，互斥保护启动与恢复。"""
         a = cmd.action
+        if a in (
+            "jobs",
+            "scanDetail",
+            "albumList",
+            "preferences",
+            "inbox",
+            "cancelDispatch",
+        ):
+            return await self.db(workspace.query, cmd)
         if a == "corrections":
             return await self.db(corrections.overview, cmd)
         if a in ("reparse", "undo_corrections", "review_decision", "review_batch"):
@@ -457,6 +477,8 @@ class Library:
                 0,
                 cmd.source,
                 True,
+                cmd.album_key,
+                cmd.gaps_only,
             )
             if cmd.name in ("cover", "lrc", "both"):
                 selected = await self.db(
@@ -475,17 +497,31 @@ class Library:
         if a == "list":
             if cmd.missing and cmd.missing not in FIELDS:
                 raise Failure(400, "invalid_input")
+            bound = ""
+            if getattr(self.rt, "vault", None):
+                origin = self.rt.cfg.server.upstream
+                saved = self.rt.vault.status(origin)
+                if saved["state"] == "ready":
+                    bound = _scope(
+                        self.rt.cfg, self.rt.vault.read(origin, saved["version"])[0]
+                    )
             data = await self.db(
                 self.catalog.overview,
-                cmd.scope,
+                cmd.scope or bound,
                 cmd.q,
                 cmd.missing,
                 cmd.review,
                 cmd.page,
                 cmd.source,
+                False,
+                cmd.album_key,
+                cmd.gaps_only,
             )
+            if bound and bound not in data["scopes"]:
+                data["scopes"].append(bound)
             return dict(
                 **data,
+                bound=bound,
                 dropped=self.dropped,
                 active=self.job is not None and not self.job.done(),
                 paused=not self.gate.is_set(),
@@ -501,6 +537,13 @@ class Library:
             if a in ("cancel", "pause", "resume"):
                 if not busy:
                     raise Failure(409, "no_task")
+                if cmd.scope and not await self.db(
+                    lambda db: db.execute(
+                        "SELECT 1 FROM tasks WHERE scope=? AND id=?",
+                        (cmd.scope, self.task),
+                    ).fetchone()
+                ):
+                    raise Failure(409, "scope_mismatch")
                 if a == "cancel":
                     self.cancelled = True
                 if a == "pause" and not self.cancelled:
@@ -548,8 +591,22 @@ class Library:
                 "review": cmd.review,
             }
             restart = a == "restart"
-            if restart and cmd.scope and scope != cmd.scope:
+            if cmd.scope and scope != cmd.scope:
                 raise Failure(400, "scope_mismatch")
+            if a in ("full", "incremental") and cmd.request_id:
+                existing = await self.db(
+                    workspace.previous, scope, "scan", cmd.request_id
+                )
+                if existing:
+                    return {"scope": scope, "id": existing}
+                self.options["requestId"] = cmd.request_id
+            if not restart and a in ("full", "incremental") and cmd.auto_fill:
+                pref = await self.db(workspace.preferences, scope)
+                if not set(pref["sources"]) - {"caa"}:
+                    raise Failure(409, "source_disabled")
+                self.options.update(
+                    autoFill=True, fields=pref["fields"], sources=pref["sources"]
+                )
             if restart:
                 self.task = cmd.tid
                 a, cmd.ids, self.options = await self.db(inv.restart, scope, cmd.tid)
@@ -848,7 +905,7 @@ class Library:
                     and json.loads(old[0]) == clean(hit)
                     and old[1] == _identity(hit)
                 ):
-                    await self.db(_index_dir,scope,old[2],hit)
+                    await self.db(_index_dir, scope, old[2], hit)
                     self.record["state"] = "跳过"
                     return
             await self._save(scope, sid, "search3", hit, _identity(hit))
@@ -1033,6 +1090,7 @@ class Library:
                     meter = tags.Meter(lambda: self.cancelled)
                     reason = ""
                     self.record = {
+                        "absent": kind == "full" and not ids and hit is None,
                         "fmt": "-",
                         "active": "getSong",
                         "hosts": {},
@@ -1097,8 +1155,6 @@ class Library:
                 ).fetchone()
             ):
                 status = "部分失败"
-            await self.sql(
-                "UPDATE tasks SET status=?,error=? WHERE id=?", status, error, self.task
-            )
+            await self.db(workspace.finish_scan, self.task, status, error)
         except (Failure, sqlite3.Error, OSError):
             self.catalog.started = False

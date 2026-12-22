@@ -180,7 +180,7 @@ def _duplicate_tasks(db, rows):
         parts = []
         for sql in (
             "SELECT kind,status,options,error FROM tasks WHERE id=?",
-            "SELECT sid,state,fmt,audio,extra,evidence,errors FROM work WHERE task=? ORDER BY sid",
+            "SELECT sid,state,fmt,audio,extra,evidence,errors,result,frozen FROM work WHERE task=? ORDER BY sid",
             "SELECT sid,stage,status,reason,host,fmt FROM stages WHERE task=? ORDER BY sid,stage",
         ):
             parts.append(digest([digest(*r) for r in db.execute(sql, (tid,))]))
@@ -194,11 +194,14 @@ def _duplicate_tasks(db, rows):
 def cleanup(db, cmd, cat):
     """仅回收已结案的历史快照，保留当前资料、有效关联和重试链。"""
     rows = db.execute(
-        """SELECT t.id,t.started,t.status,count(w.sid) n,coalesce(sum(length(cast(w.evidence AS blob))+length(cast(w.errors AS blob))),0) bytes
+        """SELECT t.id,t.started,t.status,count(w.sid) n,coalesce(sum(length(cast(w.evidence AS blob))+length(cast(w.errors AS blob))+coalesce(length(cast(w.frozen AS blob)),0)),0) bytes
     FROM tasks t LEFT JOIN work w ON t.id=w.task WHERE t.scope=? AND t.status IN ('完成','部分失败','已取消','失败')
     AND (?=0 OR t.id=?) AND (?=0 OR t.started<?)
     AND NOT EXISTS(SELECT 1 FROM work x WHERE x.task=t.id AND x.state='待处理')
     AND NOT EXISTS(SELECT 1 FROM retry_links WHERE parent=t.id)
+    AND NOT EXISTS(SELECT 1 FROM scan_dispatch WHERE scan=t.id AND state IN ('等待','等待来源'))
+    AND NOT EXISTS(SELECT 1 FROM scan_links l JOIN batches b ON b.id=l.batch WHERE scan=t.id AND
+        (b.state IN ('运行中','暂停','中断') OR EXISTS(SELECT 1 FROM batch_items WHERE batch=b.id AND state='待复核')))
     GROUP BY t.id ORDER BY t.id""",
         (cmd.scope, cmd.tid, cmd.tid, cmd.before, cmd.before),
     ).fetchall()

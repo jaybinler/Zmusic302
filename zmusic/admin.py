@@ -108,10 +108,11 @@ def admin_app(runtime, static=None):
     async def lifespan(app):
         worker = asyncio.create_task(schedule(runtime))
         consumer = asyncio.create_task(library.consume())
+        dispatcher = asyncio.create_task(batches.dispatch())
         try:
             yield
         finally:
-            for task in (worker, consumer, library.job, batches.job):
+            for task in (dispatcher, worker, consumer, library.job, batches.job):
                 if task:
                     task.cancel()
                     with suppress(asyncio.CancelledError):

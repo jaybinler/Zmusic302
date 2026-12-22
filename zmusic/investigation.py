@@ -4,7 +4,7 @@ import json
 import time
 from collections import Counter, defaultdict
 
-from . import audit
+from . import audit, workspace
 from .catalog import compare, quality
 from .settings import Failure
 
@@ -12,9 +12,15 @@ from .settings import Failure
 def prepare(db, scope, kind, ids, options):
     """持久化选择范围，不保存认证参数。"""
     task = db.execute(
-        "INSERT INTO tasks(scope,kind,status,started,options) VALUES(?,?,'运行中',?,?)",
+        "INSERT INTO tasks(id,scope,kind,status,started,options) VALUES((SELECT max(coalesce(max(id),0),(SELECT high FROM scan_sequence))+1 FROM tasks),?,?,'运行中',?,?)",
         (scope, kind, int(time.time()), json.dumps(options)),
     ).lastrowid
+    if options.get("requestId") and not options.get("parent"):
+        db.execute(
+            "INSERT INTO request_keys VALUES(?,'scan',?,?)",
+            (scope, options["requestId"], task),
+        )
+    db.execute("UPDATE scan_sequence SET high=?", (task,))
     db.executemany("INSERT INTO work(task,sid) VALUES(?,?)", ((task, s) for s in ids))
     if options.get("parent"):
         db.execute("INSERT INTO retry_links VALUES(?,?)", (task, options["parent"]))
@@ -41,8 +47,11 @@ def finish(db, task, sid, item, reason):
     ).rowcount:
         return
     audit.record(db, task, sid, item)
+    workspace.freeze(db, task, sid, "未返回" if item.get("absent") else state)
     if reason:
         db.execute("INSERT INTO failures VALUES(?,?,?)", (task, sid, reason))
+    if item.get("absent"):
+        return
     db.execute(
         "UPDATE tasks SET done=done+1,bytes=bytes+? WHERE id=?",
         (sum(item["meter"]), task),
@@ -69,7 +78,9 @@ def restart(db, scope, tid):
     ]
     if not ids:
         raise Failure(409, "no_task")
-    db.execute("UPDATE tasks SET status='运行中',error='' WHERE id=?", (tid,))
+    db.execute(
+        "UPDATE tasks SET status='运行中',ended=NULL,error='' WHERE id=?", (tid,)
+    )
     return row[0], ids, json.loads(row[2])
 
 

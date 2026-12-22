@@ -212,7 +212,8 @@ def _put(db, scope, sid, source, value, identity=None, seen=None):
 
 def _check(db):
     if (
-        db.execute("PRAGMA user_version").fetchone()[0] not in (1, 2, 3, 4, 5, 6, 7, 8)
+        db.execute("PRAGMA user_version").fetchone()[0]
+        not in (1, 2, 3, 4, 5, 6, 7, 8, 9)
         or db.execute("PRAGMA integrity_check").fetchone()[0] != "ok"
         or db.execute("PRAGMA foreign_key_check").fetchone()
     ):
@@ -228,7 +229,18 @@ def _check(db):
         "failures",
     ):
         db.execute(f"SELECT 1 FROM {name} LIMIT 1")
-    if db.execute("PRAGMA user_version").fetchone()[0] == 8:
+    if db.execute("PRAGMA user_version").fetchone()[0] >= 9:
+        for name in (
+            "library_preferences",
+            "scan_dispatch",
+            "scan_links",
+            "song_index",
+            "scan_sequence",
+            "request_keys",
+        ):
+            db.execute(f"SELECT 1 FROM {name} LIMIT 1")
+        db.execute("SELECT result,frozen FROM work LIMIT 1")
+    if db.execute("PRAGMA user_version").fetchone()[0] >= 8:
         for name in (
             "batches",
             "batch_items",
@@ -269,7 +281,7 @@ class Catalog:
                 db.row_factory = sqlite3.Row
                 db.execute("PRAGMA foreign_keys=ON")
                 version = db.execute("PRAGMA user_version").fetchone()[0]
-                if version in (1, 2, 3, 4, 5, 6, 7):
+                if version in (1, 2, 3, 4, 5, 6, 7, 8):
                     self.maintain(db, "backup", "")
                 if version == 0:
                     db.executescript(SCHEMA)
@@ -306,7 +318,12 @@ class Catalog:
                     from .batch_store import MIGRATION as batch_upgrade
 
                     db.executescript(batch_upgrade)
-                elif version != 8:
+                    version = 8
+                if version == 8:
+                    from .workspace import migrate
+
+                    migrate(db)
+                elif version != 9:
                     raise Failure(409, "invalid_library")
                 if not self.started:
                     db.execute("UPDATE batches SET state='中断' WHERE state='运行中'")
@@ -347,7 +364,17 @@ class Catalog:
         return {"backup": dest.name}
 
     def overview(
-        self, db, scope, q, missing, review, page, source="", select_all=False
+        self,
+        db,
+        scope,
+        q,
+        missing,
+        review,
+        page,
+        source="",
+        select_all=False,
+        album_key="",
+        gaps_only=False,
     ):
         """分页只读取摘要，避免将封面和歌词载入列表。"""
         scopes = [
@@ -357,44 +384,59 @@ class Catalog:
             )
         ]
         scope = scope or next(iter(scopes), "")
-        where = "scope=? AND instr(lower(sid||' '||coalesce(json_extract(summary,'$.title'),'')||' '||coalesce(json_extract(summary,'$.artist'),'')||' '||coalesce(json_extract(summary,'$.album'),'')),lower(?)) AND (?='' OR json_extract(summary,'$.' || ?) IS NULL) AND (?=0 OR review=1)"
-        args = (scope, q, missing, missing, review)
-        if (
-            missing
-            and source
-            and (
+        from . import workspace
+
+        workspace.sync(db, scope)
+        where = "t.scope=?"
+        args = [scope]
+        if q:
+            where += " AND instr(lower(t.sid||' '||coalesce(json_extract(coalesce(i.summary,t.summary),'$.title'),'')||' '||coalesce(json_extract(coalesce(i.summary,t.summary),'$.artist'),'')||' '||coalesce(json_extract(coalesce(i.summary,t.summary),'$.album'),'')),lower(?))"
+            args.append(q)
+        if review:
+            where += " AND t.review=1"
+        if missing and source:
+            if (
                 missing == "lyrics"
                 and source != "原曲"
                 or source == "原曲"
-                and missing == "albumId"
-            )
-        ):
-            where += " AND 0"
-        if missing == "duration" and source == "原曲":
-            where += " AND 0"
-        if missing and source:
-            where = where.replace(
-                "json_extract(summary,'$.' || ?) IS NULL",
-                "EXISTS(SELECT 1 FROM observations o WHERE o.track=tracks.id AND o.verified=1 AND o.source=? AND json_extract(o.value,'$.'||?) IS NULL)",
-            )
-            args = (scope, q, missing, source, missing, review)
+                and missing in ("albumId", "duration")
+            ):
+                where += " AND 0"
+            where += " AND EXISTS(SELECT 1 FROM observations o WHERE o.track=t.id AND o.verified=1 AND o.source=? AND json_extract(o.value,'$.'||?) IS NULL)"
+            args.extend([source, missing])
+        elif missing:
+            where += " AND EXISTS(SELECT 1 FROM json_each(i.gaps) WHERE value=?)"
+            args.append(missing)
+        if gaps_only:
+            where += " AND i.gaps!='[]'"
+        if album_key:
+            where += " AND i.album_key=?"
+            args.append(album_key)
+        relation = "tracks t LEFT JOIN song_index i ON i.track=t.id WHERE " + where
         if select_all:
             return [
                 r[0]
                 for r in db.execute(
-                    f"SELECT sid FROM tracks WHERE {where} AND review=0 ORDER BY id",
+                    f"SELECT sid FROM {relation} AND review=0 ORDER BY id",
                     args,
                 )
             ]
+        order = (
+            "id DESC"
+            if not album_key
+            else "cast(json_extract(i.summary,'$.discNumber') as integer), cast(json_extract(i.summary,'$.track') as integer),json_extract(i.summary,'$.title'),id"
+        )
         rows = [
             dict(r)
             for r in db.execute(
-                f"SELECT id,sid,summary,review,updated FROM tracks WHERE {where} ORDER BY id DESC LIMIT 40 OFFSET ?",
+                f"SELECT id,sid,coalesce(i.summary,t.summary) summary,review,updated,i.gaps,i.unknowns,(SELECT state FROM batch_items WHERE track=t.id ORDER BY batch DESC LIMIT 1) fill FROM {relation} ORDER BY {order} LIMIT 40 OFFSET ?",
                 (*args, page * 40),
             )
         ]
         for row in rows:
             row["summary"] = json.loads(row["summary"])
+            for key in ("gaps", "unknowns"):
+                row[key] = json.loads(row[key] or "[]")
         stats = db.execute(
             "SELECT count(distinct tracks.id),count(distinct artist),count(distinct album) FROM tracks LEFT JOIN credits ON track=tracks.id WHERE scope=?",
             (scope,),
@@ -416,13 +458,12 @@ class Catalog:
                 )
             ]
         return {
+            **workspace.overview(db, scope, indexed=True),
             "rows": rows,
             "scope": scope,
             "scopes": scopes,
             "stats": list(stats),
-            "total": db.execute(
-                f"SELECT count(*) FROM tracks WHERE {where}", args
-            ).fetchone()[0],
+            "total": db.execute(f"SELECT count(*) FROM {relation}", args).fetchone()[0],
             "history": [
                 dict(r)
                 for r in db.execute(
@@ -432,7 +473,7 @@ class Catalog:
             ],
             "tasks": tasks,
             "bytes": self.path.stat().st_size,
-            "version": 8,
+            "version": 9,
             "backups": sorted(
                 [
                     p.name

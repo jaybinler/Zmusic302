@@ -38,8 +38,14 @@ class BatchRequest(Model):
     )
     ids: list[str] = Field(default_factory=list, max_length=5000)
     sid: str = Field(default="", max_length=256)
+    scan: int = Field(default=0, ge=0, le=2**63 - 1)
+    request_id: str = Field(default="", pattern=r"^[a-f0-9]{0,64}$")
+    selected: bool = False
+    linked: bool = False
+    scan_query: str = Field(default="", max_length=128)
+    scan_field: str = Field(default="", max_length=32)
     folder: str = Field(default="", pattern=r"^[0-9a-f]{0,64}$")
-    album: str = Field(default="", pattern=r"^[0-9a-f]{0,64}$")
+    album: str = Field(default="", pattern=r"^([0-9a-f]{0,64}|unknown)$")
     token: str = Field(default="", max_length=64)
     delay: int = Field(default=2, ge=1, le=60)
     auto: bool = False
@@ -80,6 +86,12 @@ class Batches:
             if cmd.action == "reviewed":
                 await self.db(data.reviewed, cmd)
                 return {"ok": True}
+            if cmd.action == "start" and cmd.request_id:
+                from .workspace import previous
+
+                existing = await self.db(previous, cmd.scope, "batch", cmd.request_id)
+                if existing:
+                    return {"batch": existing}
             running = self.job and not self.job.done()
             if running and cmd.action in ("start", "rescore_start", "resume", "retry"):
                 raise Failure(409, "busy")
@@ -101,6 +113,27 @@ class Batches:
                 self.job = asyncio.create_task(self._run(cmd.scope, result))
                 self.library.batch_job = self.job
             return {"batch": result}
+
+    async def dispatch(self):
+        """串行领取已提交的自动补全请求，未领取的请求在重启后继续。"""
+        while True:
+            await asyncio.sleep(3)
+            try:
+                async with self.library.control:
+                    if (
+                        self.library.restoring
+                        or self.job
+                        and not self.job.done()
+                        or not self.library.catalog.path.exists()
+                    ):
+                        continue
+                    claimed = await self.db(data.claim)
+                    if claimed:
+                        scope, self.current = claimed
+                        self.job = asyncio.create_task(self._run(scope, self.current))
+                        self.library.batch_job = self.job
+            except (OSError, sqlite3.Error, Failure):
+                continue
 
     async def _run(self, scope, bid):
         failures = 0
@@ -169,7 +202,9 @@ class Batches:
                 fields = {}
             notes = [f"{s} · {code}" for s, code in errors.items()]
             if not rows:
-                status = "失败" if errors else "跳过"
+                status = (
+                    "失败" if errors else "待复核" if opt.get("dispatch") else "跳过"
+                )
                 if not errors:
                     notes.append("没有匹配候选")
             elif not fields or set(fields) != set(targets):

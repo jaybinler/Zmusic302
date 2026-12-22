@@ -55,9 +55,12 @@ def manual(db, cmd):
 
 
 def _tracks(db, scope):
+    from .workspace import album_key, sync
+
+    sync(db, scope)
     for r in db.execute(
-        """SELECT t.id,t.sid,d.folder,d.label,o.value FROM tracks t
-        LEFT JOIN track_dirs d ON d.track=t.id LEFT JOIN observations o ON o.track=t.id AND o.source='getSong' AND o.verified=1
+        """SELECT t.id,t.sid,d.folder,d.label,i.summary AS value FROM tracks t JOIN song_index i ON i.track=t.id
+        LEFT JOIN track_dirs d ON d.track=t.id
         WHERE t.scope=? AND t.review=0 ORDER BY t.id""",
         (scope,),
     ):
@@ -70,9 +73,7 @@ def _tracks(db, scope):
             "title": song.get("title", r["sid"]),
             "artist": song.get("artist", ""),
             "album": song.get("album", ""),
-            "albumKey": digest(song.get("albumId") or song.get("artist"), song["album"])
-            if song.get("album")
-            else "",
+            "albumKey": album_key(song),
         }
 
 
@@ -103,15 +104,37 @@ def _options(db, cmd):
     }
 
 
-def plan(db, cmd):
+def plan(db, cmd, dispatch=None):
     """启动时重算范围并校验预览指纹，固定候选曲目、来源和目标字段。"""
     opt = _options(db, cmd)
+    if cmd.selected and not cmd.ids:
+        raise Failure(400, "invalid_input")
+    frozen = {}
+    if cmd.scan:
+        task = db.execute("SELECT scope FROM tasks WHERE id=?", (cmd.scan,)).fetchone()
+        if not task or task[0] != cmd.scope:
+            raise Failure(404, "task_missing")
+        frozen = {
+            sid: json.loads(value)
+            for sid, value in db.execute(
+                """SELECT sid,frozen FROM work WHERE task=? AND result='缺失'
+                AND instr(lower(sid||json_extract(frozen,'$.summary')),lower(?))
+                AND (?='' OR EXISTS(SELECT 1 FROM json_each(frozen,'$.gaps') WHERE value=?))""",
+                (cmd.scan, cmd.scan_query, cmd.scan_field, cmd.scan_field),
+            )
+        }
+        opt["scan"] = cmd.scan
+        opt.update(scan_query=cmd.scan_query, scan_field=cmd.scan_field)
+    if dispatch:
+        opt.update(sources=dispatch["sources"], dispatch=True)
     chosen = set(cmd.ids)
     items = []
     counts = Counter()
     for t in _tracks(db, cmd.scope):
         if (
-            chosen
+            cmd.scan
+            and t["sid"] not in frozen
+            or chosen
             and t["sid"] not in chosen
             or cmd.folder
             and t["folder"] != cmd.folder
@@ -124,6 +147,25 @@ def plan(db, cmd):
         fields = [
             k for k in opt["fields"] if k in local["missing"] and not local.get(k)
         ]
+        if cmd.scan:
+            record = frozen[t["sid"]]
+            fields = [k for k in fields if k in record["gaps"]]
+            identity = db.execute(
+                "SELECT identity FROM tracks WHERE id=?", (t["id"],)
+            ).fetchone()[0]
+            if not identity or identity != record.get("identity"):
+                fields = []
+        if dispatch:
+            for bid, targets in db.execute(
+                "SELECT batch,fields FROM batch_items WHERE track=? AND (state='待执行' OR (state='待复核' AND version=?))",
+                (t["id"], snap["version"]),
+            ):
+                existing = set(json.loads(targets))
+                if existing.intersection(fields):
+                    db.execute(
+                        "INSERT OR IGNORE INTO scan_links VALUES(?,?)", (cmd.scan, bid)
+                    )
+                    fields = [k for k in fields if k not in existing]
         sig = digest(snap["version"], opt["sources"], fields, cmd.auto)
         reason = ""
         if not fields:
@@ -158,7 +200,9 @@ def plan(db, cmd):
             "counts": counts,
             "sources": opt["sources"],
         }
-    if not pending or token != cmd.token:
+    if dispatch and not pending:
+        return None
+    if not pending or not dispatch and token != cmd.token:
         raise Failure(409, "selection_changed")
     bid = db.execute(
         "INSERT INTO batches(scope,state,stamp,options) VALUES(?,'运行中',?,?)",
@@ -168,7 +212,48 @@ def plan(db, cmd):
         "INSERT INTO batch_items(batch,track,state,version,signature,fields,title,reason) VALUES(?,?,?,?,?,?,?,?)",
         ((bid, *i) for i in items),
     )
+    if cmd.request_id:
+        db.execute(
+            "INSERT INTO request_keys VALUES(?,'batch',?,?)",
+            (cmd.scope, cmd.request_id, bid),
+        )
+    if cmd.scan:
+        db.execute("INSERT INTO scan_links VALUES(?,?)", (cmd.scan, bid))
     return bid
+
+
+def claim(db):
+    """同一事务创建批次和关联记录，禁止擅自更换或增加来源。"""
+    from .batch import BatchRequest
+
+    for (
+        scan,
+        scope,
+        raw,
+    ) in db.execute("""SELECT d.scan,t.scope,t.options FROM scan_dispatch d JOIN tasks t ON t.id=d.scan
+    WHERE d.state IN ('等待','等待来源') ORDER BY d.scan""").fetchall():
+        options = json.loads(raw)
+        enabled = {
+            s
+            for (s,) in db.execute("SELECT source FROM online_sources WHERE enabled=1")
+        }
+        if not set(options["sources"]) <= enabled:
+            db.execute(
+                "UPDATE scan_dispatch SET state='等待来源' WHERE scan=?", (scan,)
+            )
+            continue
+        cmd = BatchRequest(
+            action="start", scope=scope, scan=scan, fields=options["fields"], auto=True
+        )
+        bid = plan(db, cmd, options)
+        linked = db.execute("SELECT 1 FROM scan_links WHERE scan=?", (scan,)).fetchone()
+        db.execute(
+            "UPDATE scan_dispatch SET state=?,batch=? WHERE scan=?",
+            ("已派发" if bid else "已关联" if linked else "无需补全", bid, scan),
+        )
+        if bid:
+            return scope, bid
+    return None
 
 
 def _job(db, scope, bid):
@@ -216,6 +301,21 @@ def view(db, cmd):
         "jobs": jobs,
         "batch": bid,
         "counts": counts,
+        "retries": [
+            r[0]
+            for r in db.execute(
+                "SELECT id FROM batches WHERE scope=? AND json_extract(options,'$.retryOf')=?",
+                (cmd.scope, bid),
+            )
+        ],
+        "atReview": db.execute(
+            "SELECT count(*) FROM batch_items WHERE batch=? AND original='待复核'",
+            (bid,),
+        ).fetchone()[0],
+        "scans": [
+            r[0]
+            for r in db.execute("SELECT scan FROM scan_links WHERE batch=?", (bid,))
+        ],
         "options": json.loads(job["options"]),
         "more": len(rows) > 30,
         "items": [
@@ -240,6 +340,26 @@ def transition(db, cmd):
     bid = job["id"]
     if cmd.action == "rollback":
         return _rollback(db, cmd)
+    if cmd.action == "retry" and cmd.linked:
+        opts = json.loads(job["options"])
+        _check_sources(db, opts)
+        opts["retryOf"] = bid
+        child = db.execute(
+            "INSERT INTO batches(scope,state,stamp,options) VALUES(?,'运行中',?,?)",
+            (cmd.scope, int(time.time()), json.dumps(opts)),
+        ).lastrowid
+        if not db.execute(
+            """INSERT INTO batch_items(batch,track,state,version,signature,fields,title,candidates)
+        SELECT ?,track,'待执行',version,signature,fields,title,candidates FROM batch_items i JOIN tracks t ON t.id=i.track
+        WHERE batch=? AND state='失败' AND t.scope=? AND (?='' OR sid=?)""",
+            (child, bid, cmd.scope, cmd.sid, cmd.sid),
+        ).rowcount:
+            raise Failure(409, "selection_changed")
+        db.execute(
+            "INSERT INTO scan_links SELECT scan,? FROM scan_links WHERE batch=?",
+            (child, bid),
+        )
+        return child
     if cmd.action == "cancel":
         db.execute(
             "UPDATE batch_items SET state='已取消' WHERE batch=? AND state='待执行'",
@@ -349,6 +469,9 @@ def finish(db, cmd, item, rows, fields, status, reason):
         return
     version = item["version"]
     sig = item["signature"]
+    if status == "待复核" and not rows:
+        if store.snapshot(db, cmd.scope, cmd.sid)["version"] != version:
+            raise Failure(409, "selection_changed")
     if rows:
         opt = json.loads(_job(db, cmd.scope, bid)["options"])
         if (
@@ -408,7 +531,7 @@ def reviewed(db, cmd):
     if (
         cmd.token != snap["version"]
         or not db.execute(
-            "UPDATE batch_items SET state='已复核' WHERE batch=? AND track=? AND state='待复核'",
+            "UPDATE batch_items SET state='已复核',resolved=cast(strftime('%s','now') AS integer) WHERE batch=? AND track=? AND state='待复核'",
             (cmd.batch, snap["track"]),
         ).rowcount
     ):

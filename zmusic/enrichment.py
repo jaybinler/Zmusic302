@@ -185,9 +185,10 @@ def snapshot(db, scope, sid):
         }
         for k in rules.FIELDS
     ]
+    needs = dict(review._needs(obs, fields, False))
     missing = [
         k
-        for k, status in review._needs(obs, fields, False)
+        for k, status in needs.items()
         if status == "仍需在线补全" and k not in current and k not in manual
     ]
     base.update(
@@ -207,6 +208,7 @@ def snapshot(db, scope, sid):
         events[0]["id"] if events else None,
     )
     return {
+        "needs": needs,
         "track": tid,
         "sid": sid,
         "version": version,

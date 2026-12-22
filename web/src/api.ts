@@ -98,6 +98,7 @@ export const messages: Record<string, string> = {
   no_task: "任务不存在或无法继续",
   read_failed: "读取失败",
   invalid_library: "资料库损坏或版本不兼容",
+  task_missing: "扫描快照已清理或当前资料库无权访问",
   scope_mismatch: "请使用当前分区对应的极音乐账号，并选择曲目",
   invalid_audio: "旧记录未区分音频解析失败原因",
   invalid_audio_format_mismatch: "文件头与扩展名不符",
@@ -208,4 +209,11 @@ export function size(n: number) {
   return n > 1048576
     ? (n / 1048576).toFixed(1) + " MB"
     : Math.ceil(n / 1024) + " KB";
+}
+
+/** 为一次提交生成随机标识，兼容通过局域网 HTTP 打开的控制台。 */
+export function requestId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (v) =>
+    v.toString(16).padStart(2, "0"),
+  ).join("");
 }

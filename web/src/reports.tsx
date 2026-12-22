@@ -43,6 +43,7 @@ const ratio = (n: number, d: number) =>
 const explain = (x: string) => messages[x] || x;
 /** 按固定范围计算统计，按字段展开配对证据。 */
 export function Reports({
+  initial = 0,
   scope,
   ids,
   history,
@@ -50,12 +51,13 @@ export function Reports({
   sources,
 }: {
   scope: string;
+  initial?: number;
   ids: string[];
   history: { id: number; started: number; kind: string; status: string }[];
   fields: Info;
   sources: string[];
 }) {
-  const [mode, M] = useState("all"),
+  const [mode, M] = useState(initial ? String(initial) : "all"),
     [common, C] = useState<string[]>([]),
     [data, D] = useState<Data>(),
     [field, F] = useState(""),
