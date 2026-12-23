@@ -40,10 +40,12 @@ class Command(MusicAuth):
     action: Literal[
         "list",
         "jobs",
+        "compareScan",
         "scanDetail",
         "albumList",
         "preferences",
         "inbox",
+        "inboxCounts",
         "cancelDispatch",
         "detail",
         "report",
@@ -83,6 +85,8 @@ class Command(MusicAuth):
     fields: list[str] = Field(default_factory=list, max_length=8)
     request_id: str = Field(default="", pattern=r"^[a-f0-9]{0,64}$")
     auto_fill: bool = False
+    completed: bool = False
+    score: int = Field(default=0, ge=0, le=100)
     album_key: str = Field(default="", max_length=64)
     gaps_only: bool = False
     keys: list[str] = Field(default_factory=list, max_length=100)
@@ -107,6 +111,8 @@ class Command(MusicAuth):
     ids: list[str] = Field(default_factory=list, max_length=100)
     tid: int = Field(default=0, ge=0, le=2**63 - 1)
     q: str = Field(default="", max_length=128)
+    sid: str = Field(default="", max_length=256)
+    change: Literal["", "新增", "变化", "未变化", "重新核实"] = ""
     missing: str = ""
     review: bool = False
     page: int = Field(default=0, ge=0, le=1000000)
@@ -423,10 +429,12 @@ class Library:
         a = cmd.action
         if a in (
             "jobs",
+            "compareScan",
             "scanDetail",
             "albumList",
             "preferences",
             "inbox",
+            "inboxCounts",
             "cancelDispatch",
         ):
             return await self.db(workspace.query, cmd)
@@ -537,6 +545,8 @@ class Library:
             if a in ("cancel", "pause", "resume"):
                 if not busy:
                     raise Failure(409, "no_task")
+                if cmd.tid and (cmd.tid != self.task or not cmd.scope):
+                    raise Failure(409, "no_task")
                 if cmd.scope and not await self.db(
                     lambda db: db.execute(
                         "SELECT 1 FROM tasks WHERE scope=? AND id=?",
@@ -565,6 +575,8 @@ class Library:
                 try:
                     if self.restoring:
                         await self.queue.join()
+                        if hasattr(self, "invalidate_online"):
+                            self.invalidate_online()
                     return await self.db(self.catalog.maintain, a, cmd.name)
                 finally:
                     self.restoring = False
@@ -600,16 +612,19 @@ class Library:
                 if existing:
                     return {"scope": scope, "id": existing}
                 self.options["requestId"] = cmd.request_id
-            if not restart and a in ("full", "incremental") and cmd.auto_fill:
+            if a in ("full", "incremental") and (
+                cmd.auto_fill or "auto_fill" not in cmd.model_fields_set
+            ):
                 pref = await self.db(workspace.preferences, scope)
-                if not set(pref["sources"]) - {"caa"}:
-                    raise Failure(409, "source_disabled")
-                self.options.update(
-                    autoFill=True, fields=pref["fields"], sources=pref["sources"]
-                )
+                if cmd.auto_fill or pref["auto"]:
+                    if not set(pref["sources"]) - {"caa"}:
+                        raise Failure(409, "source_disabled")
+                    self.options.update(
+                        autoFill=True, fields=pref["fields"], sources=pref["sources"]
+                    )
             if restart:
-                self.task = cmd.tid
                 a, cmd.ids, self.options = await self.db(inv.restart, scope, cmd.tid)
+                self.task = cmd.tid
             if a == "retry":
                 a, cmd.ids, self.options = await self.db(
                     audit.retry, cmd, scope, cfg.playback.cdn_hosts
@@ -668,31 +683,38 @@ class Library:
                 if not offset:
                     raise Failure(422, "empty_scan")
                 break
-            before = len(seen)
+            page = {}
             for song in songs:
                 sid = _sid(song)
                 if sid in seen:
                     continue
                 seen.add(sid)
-                yield sid, song
-            if before == len(seen):
+                page[sid] = song
+            if not page:
                 raise Failure(422, "repeated_page")
+            pending = (
+                await self.db(
+                    inv.discover,
+                    self.task,
+                    scope,
+                    {sid: (clean(song), _identity(song)) for sid, song in page.items()},
+                    kind == "incremental",
+                )
+                if getattr(self, "task", 0)
+                else dict.fromkeys(page, "")
+            )
+            for sid, song in page.items():
+                if sid in pending:
+                    self.change = pending[sid]
+                    yield sid, song
             offset += len(songs)
             if offset >= 1000000:
                 raise Failure(422, "scan_limit")
             await asyncio.sleep(0.25)
-        if kind == "full":
-            old = await self.db(
-                lambda db: [
-                    r[0]
-                    for r in db.execute(
-                        "SELECT sid FROM tracks WHERE scope=?", (scope,)
-                    )
-                ]
-            )
-            for sid in old:
-                if sid not in seen:
-                    yield sid, None
+        if getattr(self, "task", 0):
+            for sid in await self.db(inv.remaining, self.task, scope, kind == "full"):
+                self.change = ""
+                yield sid, None
 
     async def _save(self, scope, sid, source, data, identity=None):
         current = data
@@ -892,10 +914,10 @@ class Library:
             await self._investigate(cfg, scope, client, auth, song, True)
             return
         if hit:
-            if kind == "incremental":
+            if kind == "incremental" and self.record.get("change") == "未变化":
                 old = await self.db(
                     lambda db: db.execute(
-                        "SELECT value,identity,tracks.id FROM observations JOIN tracks ON tracks.id=track WHERE scope=? AND sid=? AND source='search3' AND verified=1 AND EXISTS(SELECT 1 FROM observations o WHERE o.track=tracks.id AND o.source='getSong' AND o.verified=1)",
+                        "SELECT value,identity,tracks.id FROM observations JOIN tracks ON tracks.id=track WHERE scope=? AND sid=? AND tracks.review=0 AND source='search3' AND verified=1 AND EXISTS(SELECT 1 FROM observations o WHERE o.track=tracks.id AND o.source='getSong' AND o.verified=1)",
                         (scope, sid),
                     ).fetchone()
                 )
@@ -903,11 +925,13 @@ class Library:
                 if (
                     old
                     and json.loads(old[0]) == clean(hit)
+                    and old[1]
                     and old[1] == _identity(hit)
                 ):
                     await self.db(_index_dir, scope, old[2], hit)
                     self.record["state"] = "跳过"
                     return
+                self.record["change"] = "重新核实"
             await self._save(scope, sid, "search3", hit, _identity(hit))
         try:
             song = (await _request(client, auth, "getSong", id=sid))["song"]
@@ -1080,7 +1104,7 @@ class Library:
                 trust_env=False,
                 timeout=cfg.server.timeout_seconds,
             ) as client:
-                if self.resuming and kind != "search":
+                if self.resuming and kind not in ("search", "full", "incremental"):
                     await self._revalidate(cfg, scope, client, auth)
                 items = (
                     selected() if ids else self._scan(cfg, scope, kind, client, auth)
@@ -1090,7 +1114,10 @@ class Library:
                     meter = tags.Meter(lambda: self.cancelled)
                     reason = ""
                     self.record = {
-                        "absent": kind == "full" and not ids and hit is None,
+                        "change": self.change if hit else "",
+                        "absent": kind in ("full", "incremental")
+                        and not ids
+                        and hit is None,
                         "fmt": "-",
                         "active": "getSong",
                         "hosts": {},

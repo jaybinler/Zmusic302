@@ -163,6 +163,18 @@ def test_linked_retry_and_selection(tmp_path):
         action="preview", scope="a", scan=tid, scan_query="歌曲1", scan_field="lyrics"
     )
     assert c.run(batch_store.plan, preview)["pending"] == 1
+    assert (
+        c.run(batch_store.plan, preview.model_copy(update={"scan_change": "未变化"}))[
+            "pending"
+        ]
+        == 1
+    )
+    assert (
+        c.run(batch_store.plan, preview.model_copy(update={"scan_change": "新增"}))[
+            "pending"
+        ]
+        == 0
+    )
     scope, bid = c.run(batch_store.claim)
 
     def fail(db):
@@ -222,3 +234,212 @@ def test_idempotency_is_scoped(tmp_path):
     service = Batches(online.Online(lib))
     assert asyncio.run(service.execute(start)) == {"batch": bid}
     assert service.job is None
+
+
+def test_queue_order_blocked_sources_and_recovery(tmp_path):
+    c = catalog.Catalog(tmp_path)
+    c.run(enable)
+    first = c.run(scan)
+    second = c.run(scan, 1, "b")
+    third = c.run(scan, 1, "c")
+
+    def change(db):
+        db.execute(
+            "UPDATE tasks SET options=json_set(options,'$.sources',json_array('qq')) WHERE id=?",
+            (first,),
+        )
+
+    c.run(change)
+    c = catalog.Catalog(tmp_path)
+
+    def detail(scope, tid):
+        return c.run(workspace.query, request("scanDetail", scope, tid=tid))
+
+    assert detail("a", first)["missingSources"] == ["qq"]
+    assert detail("b", second)["position"] == 1
+    assert detail("c", third)["position"] == 2
+    scope, bid = c.run(batch_store.claim)
+    assert scope == "b"
+    assert detail("b", second)["fillProgress"][0]["total"] == 1
+    assert detail("c", third)["position"] == 1
+    assert detail("a", first)["dispatch"] == "等待来源"
+    c.run(workspace.query, request("cancelDispatch", "c", tid=third))
+    c = catalog.Catalog(tmp_path)
+    assert detail("b", second)["fillProgress"][0]["state"] == "中断"
+    assert c.run(batch_store.claim) is None
+    c.run(
+        batch_store.store.preferences,
+        online.Request(action="configure", source="qq", enabled=True),
+    )
+    assert c.run(batch_store.claim)[0] == "a"
+    assert c.run(batch_store.claim) is None
+    assert detail("c", third)["dispatch"] == "已取消"
+
+
+def test_protected_songs_explain_empty_batch(tmp_path):
+    c = catalog.Catalog(tmp_path)
+    c.run(enable)
+    tid = c.run(scan, 3)
+
+    def protect(db):
+        db.execute(
+            "INSERT INTO field_locks SELECT id,'lyrics','' FROM tracks WHERE sid='0'"
+        )
+        db.execute("UPDATE tracks SET identity='other' WHERE sid='1'")
+        db.execute("UPDATE tracks SET review=1 WHERE sid='2'")
+
+    c.run(protect)
+    preview = c.run(
+        batch_store.plan, BatchRequest(action="preview", scope="a", scan=tid)
+    )
+    assert preview["pending"] == 0
+    assert preview["skipped"] == {"字段已锁定": 1, "身份变化或未核实": 2}
+    assert c.run(batch_store.claim) is None
+    page = c.run(workspace.query, request("scanDetail", tid=tid))
+    assert page["skipCounts"] == preview["skipped"]
+    assert page["dispatch"] == "无需补全" and not page["links"]
+    assert page["items"][0]["dispatchNote"] == "字段已锁定"
+    assert page["items"][0]["gaps"] == ["lyrics"]
+
+
+def test_disable_during_lookup_preserves_pending(tmp_path, monkeypatch):
+    c = catalog.Catalog(tmp_path)
+    tid = c.run(scan)
+    c.run(enable)
+    scope, bid = c.run(batch_store.claim)
+
+    async def db(fn, *args):
+        return c.run(fn, *args)
+
+    async def disable(*args, **kw):
+        c.run(
+            batch_store.store.preferences,
+            online.Request(action="configure", source="lrc", enabled=False),
+        )
+        return [], {}, []
+
+    service = Batches(
+        online.Online(
+            SimpleNamespace(db=db, control=asyncio.Lock(), restoring=False, catalog=c)
+        )
+    )
+    monkeypatch.setattr(service.online, "candidates", disable)
+    asyncio.run(service._run(scope, bid))
+    result = c.run(workspace.query, request("scanDetail", tid=tid))["fillProgress"][0]
+    assert result["state"] == "暂停" and result["reason"] == "source_disabled"
+    assert result["counts"] == {"待执行": 1}
+    resume = BatchRequest(action="resume", scope=scope, batch=bid)
+    with pytest.raises(Failure, match="source_disabled"):
+        c.run(batch_store.transition, resume)
+    c.run(enable)
+    assert c.run(batch_store.transition, resume) == bid
+
+
+def test_range_over_one_hundred_and_dedup(tmp_path):
+    c = catalog.Catalog(tmp_path)
+    c.run(enable)
+    first = c.run(scan, 111)
+    cmd = BatchRequest(
+        action="preview", scope="a", scan=first, scan_query="歌曲", scan_field="lyrics"
+    )
+    assert c.run(batch_store.plan, cmd)["pending"] == 111
+    album = c.run(batch_store.options, "a")[0]["albumKey"]
+    assert (
+        c.run(batch_store.plan, cmd.model_copy(update={"album": album}))["pending"]
+        == 56
+    )
+    assert (
+        c.run(
+            batch_store.plan,
+            cmd.model_copy(update={"ids": ["1", "2"], "selected": True}),
+        )["pending"]
+        == 2
+    )
+    scope, bid = c.run(batch_store.claim)
+    c.run(batch_store.transition, BatchRequest(action="pause", scope=scope, batch=bid))
+    second = c.run(scan, 111)
+    assert c.run(batch_store.claim) is None
+    page = c.run(workspace.query, request("scanDetail", tid=second))
+    assert page["dispatch"] == "已关联"
+    assert page["skipCounts"] == {"已有任务或待复核记录": 111}
+    assert (
+        page["fillProgress"][0]["id"] == bid
+        and not page["fillProgress"][0]["automatic"]
+    )
+    assert c.run(batch_store.plan, cmd)["pending"] == 0
+
+
+@pytest.mark.parametrize("status", ["已取消", "中断", "失败", "暂停"])
+def test_unsuccessful_scan_never_dispatches(tmp_path, status):
+    c = catalog.Catalog(tmp_path)
+    c.run(enable)
+
+    def seed(db):
+        tid = investigation.prepare(
+            db,
+            "a",
+            "incremental",
+            ["x"],
+            {"autoFill": True, "sources": ["lrc"], "fields": ["lyrics"]},
+        )
+        db.execute("UPDATE work SET result='缺失',state='成功' WHERE task=?", (tid,))
+        workspace.finish_scan(db, tid, status, "")
+        return tid
+
+    tid = c.run(seed)
+    assert not c.run(workspace.query, request("scanDetail", tid=tid))["dispatch"]
+    assert c.run(batch_store.claim) is None
+
+
+def test_empty_scan_needs_no_source_or_batch(tmp_path):
+    c = catalog.Catalog(tmp_path)
+    tid = c.run(
+        investigation.prepare,
+        "a",
+        "full",
+        [],
+        {"autoFill": True, "sources": ["lrc"], "fields": ["lyrics"]},
+    )
+    c.run(workspace.finish_scan, tid, "完成", "")
+    page = c.run(workspace.query, request("scanDetail", tid=tid))
+    assert page["dispatch"] == "无需补全" and not page["links"]
+    assert not page["missingSources"] and c.run(batch_store.claim) is None
+
+
+def test_identity_changes_before_request(tmp_path, monkeypatch):
+    c = catalog.Catalog(tmp_path)
+    tid = c.run(scan)
+    c.run(enable)
+    scope, bid = c.run(batch_store.claim)
+
+    def replace(db):
+        db.execute("UPDATE tracks SET identity='changed'")
+
+    c.run(replace)
+
+    async def db(fn, *args):
+        return c.run(fn, *args)
+
+    async def unexpected(*args, **kw):
+        pytest.fail("身份变化后不能再查询")
+
+    service = Batches(
+        online.Online(
+            SimpleNamespace(db=db, control=asyncio.Lock(), restoring=False, catalog=c)
+        )
+    )
+    monkeypatch.setattr(service.online, "candidates", unexpected)
+    asyncio.run(service._run(scope, bid))
+    page = c.run(workspace.query, request("scanDetail", tid=tid))
+    assert page["fillProgress"][0]["counts"] == {"跳过": 1}
+    assert page["items"][0]["destinations"][0]["reason"] == "记录已变化"
+
+
+def test_failed_scan_does_not_replace_valid_manual_range(tmp_path):
+    c = catalog.Catalog(tmp_path)
+    valid = c.run(scan)
+    failed = c.run(investigation.prepare, "a", "incremental", [], {})
+    c.run(workspace.finish_scan, failed, "失败", "timeout")
+    overview = c.run(workspace.overview, "a")
+    assert overview["recent"]["id"] == failed
+    assert overview["lastEffectiveScan"] == valid

@@ -1086,3 +1086,252 @@ html {
     color: var(--accent);
   }
 }
+
+.task-more {
+  border-block: 1px solid var(--line);
+  margin-block: 14px;
+  padding: 2px 0;
+}
+.task-meter {
+  display: flex;
+  gap: 14px;
+  align-items: center;
+}
+.task-meter progress,
+.lib-entry progress {
+  accent-color: var(--accent);
+  width: min(60%, 380px);
+  height: 10px;
+}
+.lib-entry small,
+.scan-table small {
+  display: block;
+  line-height: 1.8;
+  color: var(--sub);
+  font-size: 13px;
+}
+.scan-table {
+  width: 100%;
+  overflow: auto;
+  max-height: 68vh;
+}
+.scan-table table {
+  table-layout: fixed;
+  width: 100%;
+  min-width: 0;
+}
+.scan-table th {
+  position: sticky;
+  top: 0;
+  background: var(--paper);
+  z-index: 1;
+}
+.scan-table td,
+.scan-table th {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  padding: 12px 7px;
+}
+.scan-table th:first-child {
+  width: 56px;
+}
+.scan-table input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+}
+.scan-table td .btn {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: left;
+  height: auto;
+  padding: 5px;
+  color: var(--accent);
+}
+.scan-table .scan-comparison td {
+  max-width: none;
+  background: var(--bg);
+  padding: 12px;
+}
+.scan-comparison section {
+  padding: 12px;
+  box-shadow: none;
+}
+.field-diff {
+  display: grid;
+  grid-template-columns: 1fr 1.3fr 1.3fr 1.2fr;
+  margin-block: 12px;
+}
+.field-diff > * {
+  padding: 8px 4px;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.field-diff .changed {
+  font-weight: 600;
+  color: var(--accent);
+}
+@media (max-width: 740px) {
+  .scan-table table,
+  .scan-table tbody {
+    display: block;
+  }
+  .scan-table thead {
+    display: none;
+  }
+  .scan-table tr:not(.scan-comparison) {
+    display: grid;
+    grid-template-columns: 22px minmax(0, 1fr) minmax(0, 1fr);
+    gap: 4px 8px;
+    align-items: start;
+    border-bottom: 1px solid var(--line);
+    padding: 10px 0;
+  }
+  .scan-table td {
+    display: block;
+    padding: 0;
+    border: 0;
+  }
+  .scan-table tr:not(.scan-comparison) td:first-child {
+    grid-row: 1/4;
+    padding-top: 6px;
+  }
+  .scan-table tr:not(.scan-comparison) td:nth-child(2) {
+    grid-column: 2/4;
+  }
+  .scan-table tr:not(.scan-comparison) td:nth-child(5):before {
+    content: "扫描 · ";
+    color: var(--sub);
+  }
+  .scan-table tr:not(.scan-comparison) td:nth-child(6):before {
+    content: "当前缺失 · ";
+    color: var(--sub);
+  }
+  .scan-table tr.scan-comparison {
+    display: block;
+  }
+  .scan-table .scan-comparison td {
+    padding: 8px 0;
+    font-size: 12px;
+  }
+}
+
+.fill-status {
+  margin: 16px 0;
+  border-inline-start: 3px solid var(--primary, #078477);
+  padding-inline: 14px;
+  overflow-wrap: anywhere;
+}
+.fill-status > div + div {
+  margin-top: 14px;
+}
+.fill-status small {
+  display: block;
+  margin-top: 6px;
+  line-height: 1.6;
+}
+.fill-status progress {
+  width: 100%;
+  height: 10px;
+  margin-top: 8px;
+  accent-color: #078477;
+}
+
+.review-desk,
+.review-detail {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+  align-items: start;
+}
+.review-list,
+.review-detail > * {
+  min-width: 0;
+}
+.review-detail {
+  scroll-margin-top: 70px;
+}
+.review-actions {
+  border-inline-start: 3px solid #078477;
+  padding: 8px 14px;
+  margin: 14px 0;
+  overflow-wrap: anywhere;
+}
+.review-actions details {
+  margin-top: 10px;
+}
+.review-tabs {
+  margin-bottom: 14px;
+}
+@media (min-width: 1200px) {
+  .review-desk.selected {
+    grid-template-columns: minmax(280px, 30%) minmax(0, 1fr);
+  }
+  .selected .review-list {
+    max-height: 80vh;
+    overflow: auto;
+    position: sticky;
+    top: 70px;
+  }
+  .selected .review-list .lib-entry {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 5px;
+  }
+  .selected .review-list .lib-bar > * {
+    min-width: 0;
+    max-width: 100%;
+  }
+}
+@media (max-width: 1199px) {
+  .review-desk.selected .review-list {
+    display: none;
+  }
+}
+
+@media (max-width: 760px) {
+  .library .review-fields table,
+  .library .review-fields tbody {
+    display: block;
+    width: 100%;
+    min-width: 0;
+  }
+  .library .review-fields thead {
+    display: none;
+  }
+  .library .review-fields tr {
+    display: block;
+    padding: 10px 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .library .review-fields td {
+    display: block;
+    width: 100%;
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    padding: 6px 0;
+    border: 0;
+  }
+  .library .review-fields td[data-label] {
+    display: grid;
+    grid-template-columns: 90px minmax(0, 1fr);
+    gap: 4px 8px;
+  }
+  .library .review-fields td[data-label]::before {
+    content: attr(data-label);
+    color: var(--sub);
+  }
+  .library .review-fields td[data-label] > * {
+    grid-column: 2;
+    max-width: 100%;
+  }
+  .library .review-fields textarea {
+    width: 100%;
+    min-width: 0;
+  }
+  .library .review-fields td:first-child > div {
+    display: inline-flex;
+    flex-wrap: wrap;
+  }
+}

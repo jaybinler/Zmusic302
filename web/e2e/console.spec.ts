@@ -157,6 +157,13 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await expect(page.getByText("保存成功", { exact: true })).toBeVisible();
     await page.getByRole("link", { name: "音乐资料库" }).click();
     await expect(page.getByText(/暂无曲目。/)).toBeVisible();
+    await expect(page.locator(".lib-nav button")).toHaveCount(4);
+    await expect(page.locator(".lib-nav button")).toHaveText([
+      "资料库",
+      "任务记录",
+      "待处理",
+      "资料库设置",
+    ]);
     await page.getByRole("button", { name: "扫描乐库" }).click();
     await page.getByRole("button", { name: "高级扫描" }).click();
     await expect(page.getByRole("button", { name: "全量扫描" })).toBeDisabled();
@@ -266,6 +273,15 @@ runpy.run_module("zmusic", run_name="__main__")`,
     });
     await page.locator(".lib-entry").first().click();
     await expect(button("完成本曲复核")).toBeVisible();
+    await expect(page.getByLabel("最低评分")).toBeVisible();
+    await expect(page.getByText("补全记录已更新", { exact: true })).toHaveCount(
+      0,
+    );
+    await page.screenshot({
+      path: info.outputPath("review.png"),
+      fullPage: true,
+    });
+    await button("查看补全任务 #1").click();
     await button("离线预览重评").click();
     await expect(
       page.getByText(/可处理 1 首 · 预计按标识补取 0 首/),
@@ -276,6 +292,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await button("复核候选").click();
     await button("读取详情、封面和歌词").click();
     await expect(page.getByText("匿名歌词样本").first()).toBeVisible();
+    page.once("dialog", (d) => d.accept());
     await button("完成本曲复核").click();
     await expect(button("已复核 1")).toBeVisible();
     await button("资料库设置").click();
@@ -299,7 +316,12 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await page.getByRole("button", { name: "标记缺失" }).click();
     await expect(page.getByText("已记录现场结果")).toBeVisible();
     await button("任务记录").click();
-    await page.getByRole("button", { name: "调查报告" }).click();
+    await page
+      .locator(".lib-entry")
+      .filter({ hasText: "对照调查" })
+      .first()
+      .click();
+    await button("调查报告").click();
     await page.getByRole("button", { name: "生成报告" }).click();
     await expect(
       page.getByText("100.00%", { exact: true }).first(),
@@ -324,8 +346,17 @@ runpy.run_module("zmusic", run_name="__main__")`,
           .getByRole("button", { name: /^待处理/ })
           .first()
           .click();
-      if (tab === "失败排查") await button("任务记录").click();
-      await page.getByRole("button", { name: tab, exact: true }).click();
+      if (tab === "失败排查") {
+        await button("任务记录").click();
+        await page
+          .locator(".lib-entry")
+          .filter({ hasText: "对照调查" })
+          .first()
+          .click();
+      }
+      if (tab === "冲突复核")
+        await page.getByRole("button", { name: /^原有冲突/ }).click();
+      else await page.getByRole("button", { name: tab, exact: true }).click();
       await expect(page.getByText(text).first()).toBeVisible();
       if (tab === "标签修正") {
         await page.getByLabel("复核范围").selectOption("全部字段");
@@ -350,12 +381,25 @@ runpy.run_module("zmusic", run_name="__main__")`,
           page.getByRole("button", { name: "重试全部匹配曲目" }),
         ).toBeDisabled();
         await page.route("**/api/library", async (route) => {
-          if (route.request().postDataJSON().action !== "list")
-            return route.continue();
+          const action = route.request().postDataJSON().action;
+          if (action === "scanDetail") {
+            const response = await route.fetch(),
+              data = await response.json();
+            return route.fulfill({
+              response,
+              json: { ...data, task: { ...data.task, status: "暂停" } },
+            });
+          }
+          if (action !== "list") return route.continue();
           const response = await route.fetch();
           await route.fulfill({
             response,
-            json: { ...(await response.json()), active: true, paused: true },
+            json: {
+              ...(await response.json()),
+              active: true,
+              paused: true,
+              tasks: [{ id: 1, status: "暂停", kind: "probe", progress: [] }],
+            },
           });
         });
         await page.getByLabel("刷新资料库").click();
@@ -364,9 +408,8 @@ runpy.run_module("zmusic", run_name="__main__")`,
         await expect(
           page.getByRole("button", { name: "继续", exact: true }),
         ).toBeVisible();
-        await page.unroute("**/api/library");
+        await page.unrouteAll({ behavior: "wait" });
         await page.getByLabel("刷新资料库").click();
-        await button("任务记录").click();
         await page
           .getByRole("button", { name: "失败排查", exact: true })
           .click();
@@ -376,13 +419,19 @@ runpy.run_module("zmusic", run_name="__main__")`,
       .getByRole("button", { name: /^待处理/ })
       .first()
       .click();
-    await page.getByRole("button", { name: "专辑复核" }).click();
+    await page.getByRole("button", { name: /^专辑归属/ }).click();
     await page.getByRole("button", { name: "查找同名候选" }).click();
     await expect(page.getByText("共 0 首")).toBeVisible();
     await button("资料库设置").click();
     await page.getByRole("button", { name: "资料库维护" }).click();
     await page.getByRole("button", { name: "立即备份" }).click();
     await expect(page.getByText(/library-.*bak/)).toBeVisible();
+    await expect(page.getByText(/数据库版本 10/)).toBeVisible();
+    await button("检查完整性").click();
+    await page.screenshot({
+      path: info.outputPath("maintenance.png"),
+      fullPage: true,
+    });
     await page.getByRole("link", { name: "系统设置" }).click();
     await page.getByLabel("极音乐用户名").fill("test");
     await page.getByLabel("极音乐密码", { exact: true }).fill("fake");
@@ -397,7 +446,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await page.reload();
     await page.getByRole("link", { name: "音乐资料库" }).click();
     await button("任务记录").click();
-    await page.getByRole("button", { name: "扫描任务", exact: true }).click();
+    await button("高级扫描").click();
     await expect(page.getByText("使用 NAS 已保存的极音乐账号")).toBeVisible();
     await page.getByText("临时使用其他账号").click();
     await expect(page.getByLabel("极音乐账号")).toHaveValue("");
@@ -412,10 +461,16 @@ runpy.run_module("zmusic", run_name="__main__")`,
     expect(sent.saved).toHaveLength(64);
     expect(sent).not.toHaveProperty("password");
     expect(sent).not.toHaveProperty("user");
-    await expect(page.getByText(/对照调查 · 部分失败/)).toHaveCount(2, {
+    await expect(page.getByText(/对照调查 · 部分失败/)).toHaveCount(1, {
       timeout: 12000,
     });
     await button("资料库设置").click();
+    await button("在线来源").click();
+    page.once("dialog", (d) => d.accept());
+    await lrc.getByRole("button", { name: "启用", exact: true }).click();
+    await expect(lrc.getByRole("button", { name: "停用" })).toBeVisible();
+    await button("资料库设置").click();
+    await page.getByLabel("扫描后自动补全").check();
     await page.getByLabel("资料库别名").fill("家庭音乐");
     await button("保存本库设置").click();
     await expect(page.getByLabel("账号分区")).toContainText("家庭音乐");
@@ -426,22 +481,47 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await button("资料库").click();
     await button("扫描乐库").click();
     await expect(page.getByLabel("扫描方式")).toHaveValue("full");
+    await expect(page.getByLabel("扫描后自动补全")).toBeChecked();
+    await page.getByLabel("扫描后自动补全").uncheck();
     await button("开始扫描").click();
     await expect(page.getByText(/全量扫描 · 完成 · 已处理 1 首/)).toBeVisible({
       timeout: 10000,
     });
     await expect(page.getByText("资料库设置已保存")).toHaveCount(0);
+    await expect(page.locator(".fill-status")).toContainText("未开启");
     await page.screenshot({
       path: info.outputPath("scan.png"),
       fullPage: true,
     });
-    await button("任务记录").click();
+    await page
+      .locator(".scan-table")
+      .getByRole("button", { name: "测试单曲", exact: true })
+      .click();
+    await expect(page.locator(".field-diff")).toContainText("当前来源");
+    expect(
+      await page.locator(".field-diff").evaluate((el) => el.clientWidth),
+    ).toBeGreaterThan(600);
+    await page.locator(".field-diff").scrollIntoViewIfNeeded();
+    await page.screenshot({
+      path: info.outputPath("compare.png"),
+      fullPage: true,
+    });
+    await page.getByPlaceholder("搜索歌曲", { exact: true }).fill("测试");
+    await expect(page.locator(".scan-table")).toContainText("测试单曲");
+    await page.reload();
+    await expect(
+      page.getByPlaceholder("搜索歌曲", { exact: true }),
+    ).toHaveValue("测试");
+    await button("返回任务记录").click();
     await page.getByLabel("任务类型").selectOption("scan");
     await expect(page.locator(".lib-entry").first()).toContainText("全量扫描");
     await page.screenshot({
       path: info.outputPath("jobs.png"),
       fullPage: true,
     });
+    await page.locator(".lib-entry").first().click();
+    await button("返回任务记录").click();
+    await expect(page.getByLabel("任务类型")).toHaveValue("scan");
     await button("资料库").click();
     await expect(page.getByText(/最近扫描/)).toBeVisible();
     await expect(page.getByText("资料库设置已保存")).toHaveCount(0);
@@ -449,6 +529,50 @@ runpy.run_module("zmusic", run_name="__main__")`,
       path: info.outputPath("library.png"),
       fullPage: true,
     });
+    // 两个模拟分区使用同一歌曲 ID，延迟的旧库响应不能覆盖新库。
+    const partition = page.getByLabel("账号分区");
+    const original = await partition.inputValue();
+    const other = "b".repeat(64);
+    let hold = false,
+      release!: () => void,
+      readyA!: () => void;
+    const delayed = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const intercepted = new Promise<void>((resolve) => {
+      readyA = resolve;
+    });
+    await page.route("**/api/library", async (route) => {
+      const body = route.request().postDataJSON();
+      if (body.action !== "list") return route.continue();
+      const res = await route.fetch({ postData: { ...body, scope: original } });
+      const model = await res.json();
+      model.scopes = [original, other];
+      if (body.scope === other) {
+        model.scope = other;
+        model.rows[0].summary.title = "另一个库的歌曲";
+      } else if (hold) {
+        readyA();
+        await delayed;
+      }
+      await route.fulfill({ response: res, json: model });
+    });
+    await page.getByLabel("刷新资料库").click();
+    await expect(partition.locator("option")).toHaveCount(2);
+    hold = true;
+    await page.getByLabel("刷新资料库").click();
+    await intercepted;
+    try {
+      await partition.selectOption(other);
+      await expect(button("另一个库的歌曲")).toBeVisible();
+    } finally {
+      hold = false;
+      release();
+    }
+    await page.unrouteAll({ behavior: "wait" });
+    await expect(partition).toHaveValue(other);
+    await partition.selectOption(original);
+    await expect(button("测试单曲")).toBeVisible();
     await button("专辑视图").click();
     await page.getByText("未归类", { exact: true }).click();
     await expect(button("取消专辑筛选")).toBeVisible();
@@ -620,10 +744,61 @@ runpy.run_module("zmusic", run_name="__main__")`,
         await expect(
           page.getByText(/增量扫描 · 完成 · 已处理 1 首/),
         ).toBeVisible({ timeout: 10000 });
-        await expect(page.getByText(/未变化/).first()).toBeVisible();
+        await expect(page.locator(".fill-status")).toContainText("自动批次", {
+          timeout: 15000,
+        });
+        await expect(page.locator(".fill-status")).toContainText(
+          "整批已处理 1 / 1 首",
+          { timeout: 15000 },
+        );
+        await expect(button("查看补全详情")).toBeVisible();
+        await page.getByLabel("增量变化").selectOption("未变化");
+        await expect(page.locator(".scan-table")).toContainText("未变化");
+        await page.screenshot({
+          path: info.outputPath("incremental.png"),
+          fullPage: true,
+        });
+        await page
+          .locator(".scan-table")
+          .getByRole("button", { name: "测试单曲", exact: true })
+          .click();
+        await expect(page.locator(".field-diff")).toContainText("当前来源");
+        expect(
+          await page.locator(".field-diff").evaluate((el) => el.clientWidth),
+        ).toBeGreaterThan(250);
+        expect(
+          await page
+            .locator(".scan-table")
+            .evaluate((el) => el.scrollWidth - el.clientWidth),
+        ).toBeLessThanOrEqual(1);
         expect(
           await page.evaluate(() => document.documentElement.scrollWidth),
         ).toBeLessThanOrEqual(390);
+        await page
+          .getByRole("button", { name: /^待处理/ })
+          .first()
+          .click();
+        await page.getByLabel("待处理字段").selectOption("lyrics");
+        await page.locator(".review-list .lib-entry").first().click();
+        await expect(button("忽略歌词")).toBeVisible();
+        await expect(button("重新检索")).toBeVisible();
+        expect(
+          await page.evaluate(() => document.documentElement.scrollWidth),
+        ).toBeLessThanOrEqual(390);
+        expect(
+          await page
+            .locator(".review-fields")
+            .evaluate((el) => el.scrollWidth - el.clientWidth),
+        ).toBeLessThanOrEqual(1);
+        await page.screenshot({
+          path: info.outputPath("mobile-review.png"),
+          fullPage: true,
+        });
+        page.once("dialog", (d) => d.accept());
+        await button("忽略歌词").click();
+        await expect(button("忽略歌词")).toHaveCount(0);
+        await button("返回待处理").click();
+        await expect(page.getByLabel("待处理字段")).toHaveValue("lyrics");
       }
       if (label === "运行概览")
         await page.screenshot({

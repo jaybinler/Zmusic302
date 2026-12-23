@@ -54,18 +54,21 @@ def manual(db, cmd):
     return store.commit(db, cmd, row, "编辑")
 
 
-def _tracks(db, scope):
+def _tracks(db, scope, ids=None):
     from .workspace import album_key, sync
 
     sync(db, scope)
-    for r in db.execute(
-        """SELECT t.id,t.sid,d.folder,d.label,i.summary AS value FROM tracks t JOIN song_index i ON i.track=t.id
+    sql = """SELECT t.id,t.sid,t.identity,d.folder,d.label,i.summary AS value FROM tracks t JOIN song_index i ON i.track=t.id
         LEFT JOIN track_dirs d ON d.track=t.id
-        WHERE t.scope=? AND t.review=0 ORDER BY t.id""",
-        (scope,),
-    ):
+        WHERE t.scope=? AND t.review=0"""
+    args = [scope]
+    if ids is not None:
+        sql += " AND t.sid IN (SELECT value FROM json_each(?))"
+        args.append(json.dumps(list(ids)))
+    for r in db.execute(sql + " ORDER BY t.id", args):
         song = json.loads(r["value"] or "{}")
         yield {
+            **({"identity": r["identity"]} if ids is not None else {}),
             "sid": r["sid"],
             "id": r["id"],
             "folder": r["folder"],
@@ -104,6 +107,66 @@ def _options(db, cmd):
     }
 
 
+def _targets(db, cmd, t, opt, snap, record, dispatch):
+    """只接受仍缺失的目标字段，并在自动派发时关联同版本的在途工作。"""
+    local = snap["local"]
+    targets = opt["fields"]
+    reason = ""
+    if record is not None:
+        targets = [k for k in targets if k in record["gaps"]]
+        if not targets:
+            reason = "未选择缺失字段"
+        identity = t["identity"]
+        if not identity or identity != record.get("identity"):
+            reason = "身份变化或未核实"
+        elif set(targets) <= set(record.get("locked", [])) and targets:
+            reason = "扫描时已锁定"
+        targets = [k for k in targets if k not in record.get("locked", [])]
+    fields = (
+        []
+        if reason
+        else [
+            k
+            for k in targets
+            if k in local["missing"] and not local.get(k) and k not in snap["locked"]
+        ]
+    )
+    if not fields and not reason:
+        reason = (
+            "字段已锁定"
+            if set(targets).intersection(snap["locked"])
+            else "已补齐或受保护"
+        )
+    if dispatch and fields:
+        ignored = {
+            r[0]
+            for r in db.execute(
+                """SELECT field FROM review_log WHERE id IN (SELECT max(id) FROM review_log WHERE track=? AND version=?
+            GROUP BY field) AND decision IN ('忽略','保留现状')""",
+                (t["id"], snap["version"]),
+            )
+        }
+        fields = [k for k in fields if k not in ignored]
+        if not fields:
+            reason = "已忽略或保留现状"
+    if fields and (dispatch or cmd.incremental):
+        for bid, targets in db.execute(
+            """SELECT i.batch,coalesce(i.remaining,i.fields) FROM batch_items i JOIN batches b ON b.id=i.batch
+            WHERE i.track=? AND i.version=? AND b.scope=? AND
+            ((i.state='待执行' AND b.state IN ('运行中','暂停','中断')) OR (i.state='待复核' AND ?)) ORDER BY i.batch DESC""",
+            (t["id"], snap["version"], cmd.scope, bool(dispatch)),
+        ):
+            existing = set(json.loads(targets))
+            if existing.intersection(fields):
+                if dispatch:
+                    db.execute(
+                        "INSERT OR IGNORE INTO scan_links VALUES(?,?)",
+                        (cmd.scan, bid),
+                    )
+                fields = [k for k in fields if k not in existing]
+    return fields, reason
+
+
 def plan(db, cmd, dispatch=None):
     """启动时重算范围并校验预览指纹，固定候选曲目、来源和目标字段。"""
     opt = _options(db, cmd)
@@ -119,24 +182,38 @@ def plan(db, cmd, dispatch=None):
             for sid, value in db.execute(
                 """SELECT sid,frozen FROM work WHERE task=? AND result='缺失'
                 AND instr(lower(sid||json_extract(frozen,'$.summary')),lower(?))
-                AND (?='' OR EXISTS(SELECT 1 FROM json_each(frozen,'$.gaps') WHERE value=?))""",
-                (cmd.scan, cmd.scan_query, cmd.scan_field, cmd.scan_field),
+                AND (?='' OR EXISTS(SELECT 1 FROM json_each(frozen,'$.gaps') WHERE value=?))
+                AND (?='' OR CASE WHEN state='跳过' THEN '未变化' ELSE json_extract(frozen,'$.change') END=?)""",
+                (
+                    cmd.scan,
+                    cmd.scan_query,
+                    cmd.scan_field,
+                    cmd.scan_field,
+                    cmd.scan_change,
+                    cmd.scan_change,
+                ),
             )
         }
         opt["scan"] = cmd.scan
-        opt.update(scan_query=cmd.scan_query, scan_field=cmd.scan_field)
+        opt.update(
+            scan_query=cmd.scan_query,
+            scan_field=cmd.scan_field,
+            scan_change=cmd.scan_change,
+        )
     if dispatch:
         opt.update(sources=dispatch["sources"], dispatch=True)
     chosen = set(cmd.ids)
     items = []
     counts = Counter()
-    for t in _tracks(db, cmd.scope):
+    skipped = {}
+    candidates = frozen.keys() if cmd.scan else chosen or None
+    if chosen and cmd.scan:
+        candidates = chosen.intersection(frozen)
+    unseen = set(candidates or [])
+    for t in _tracks(db, cmd.scope, candidates):
+        unseen.discard(t["sid"])
         if (
-            cmd.scan
-            and t["sid"] not in frozen
-            or chosen
-            and t["sid"] not in chosen
-            or cmd.folder
+            cmd.folder
             and t["folder"] != cmd.folder
             or cmd.album
             and t["albumKey"] != cmd.album
@@ -144,33 +221,13 @@ def plan(db, cmd, dispatch=None):
             continue
         snap = store.snapshot(db, cmd.scope, t["sid"])
         local = snap["local"]
-        fields = [
-            k for k in opt["fields"] if k in local["missing"] and not local.get(k)
-        ]
-        if cmd.scan:
-            record = frozen[t["sid"]]
-            fields = [k for k in fields if k in record["gaps"]]
-            identity = db.execute(
-                "SELECT identity FROM tracks WHERE id=?", (t["id"],)
-            ).fetchone()[0]
-            if not identity or identity != record.get("identity"):
-                fields = []
-        if dispatch:
-            for bid, targets in db.execute(
-                "SELECT batch,fields FROM batch_items WHERE track=? AND (state='待执行' OR (state='待复核' AND version=?))",
-                (t["id"], snap["version"]),
-            ):
-                existing = set(json.loads(targets))
-                if existing.intersection(fields):
-                    db.execute(
-                        "INSERT OR IGNORE INTO scan_links VALUES(?,?)", (cmd.scan, bid)
-                    )
-                    fields = [k for k in fields if k not in existing]
+        fields, reason = _targets(
+            db, cmd, t, opt, snap, frozen.get(t["sid"]), bool(dispatch)
+        )
         sig = digest(snap["version"], opt["sources"], fields, cmd.auto)
-        reason = ""
-        if not fields:
-            reason = "无可补缺项或已保护"
-        elif cmd.incremental:
+        if not fields and not reason:
+            reason = "已有任务或待复核记录"
+        elif fields and cmd.incremental:
             old = db.execute(
                 """SELECT signature,i.state,reason FROM batch_items i WHERE track=? AND state NOT IN ('待执行','已取消') AND (state!='跳过' OR reason='没有匹配候选') ORDER BY batch DESC LIMIT 1""",
                 (t["id"],),
@@ -179,6 +236,8 @@ def plan(db, cmd, dispatch=None):
                 reason = "资料未变化"
         if not reason:
             counts.update(fields)
+        else:
+            skipped[t["sid"]] = reason
         items.append(
             (
                 t["id"],
@@ -190,12 +249,24 @@ def plan(db, cmd, dispatch=None):
                 reason,
             )
         )
-    token = digest(cmd.scope, opt, items)
+    skipped.update(dict.fromkeys(unseen, "身份变化或未核实"))
+    if dispatch:
+        # 只追加派发说明，保留扫描时的字段值、缺失证据及身份。
+        db.executemany(
+            "UPDATE work SET frozen=json_set(frozen,'$.dispatchNote',?) WHERE task=? AND sid=?",
+            ((reason, cmd.scan, sid) for sid, reason in skipped.items()),
+        )
+        db.execute(
+            "UPDATE tasks SET options=json_set(options,'$.skipCounts',json(?)) WHERE id=?",
+            (json.dumps(Counter(skipped.values()), ensure_ascii=False), cmd.scan),
+        )
+    token = digest(cmd.scope, opt, items, sorted(skipped.items()))
     pending = sum(i[1] == "待执行" for i in items)
     if cmd.action == "preview":
         return {
             "token": token,
-            "total": len(items),
+            "total": len(items) + len(unseen),
+            "skipped": dict(Counter(skipped.values())),
             "pending": pending,
             "counts": counts,
             "sources": opt["sources"],
@@ -226,20 +297,22 @@ def claim(db):
     """同一事务创建批次和关联记录，禁止擅自更换或增加来源。"""
     from .batch import BatchRequest
 
+    enabled = {
+        s for (s,) in db.execute("SELECT source FROM online_sources WHERE enabled=1")
+    }
     for (
         scan,
         scope,
         raw,
     ) in db.execute("""SELECT d.scan,t.scope,t.options FROM scan_dispatch d JOIN tasks t ON t.id=d.scan
-    WHERE d.state IN ('等待','等待来源') ORDER BY d.scan""").fetchall():
+    WHERE d.state IN ('等待','等待来源') ORDER BY t.ended,d.scan""").fetchall():
         options = json.loads(raw)
-        enabled = {
-            s
-            for (s,) in db.execute("SELECT source FROM online_sources WHERE enabled=1")
-        }
-        if not set(options["sources"]) <= enabled:
+        if not set(options["sources"]) <= enabled or not set(options["sources"]) - {
+            "caa"
+        }:
             db.execute(
-                "UPDATE scan_dispatch SET state='等待来源' WHERE scan=?", (scan,)
+                "UPDATE scan_dispatch SET state='等待来源' WHERE scan=? AND state='等待'",
+                (scan,),
             )
             continue
         cmd = BatchRequest(
@@ -272,7 +345,7 @@ def view(db, cmd):
     jobs = [
         dict(r)
         for r in db.execute(
-            "SELECT id,state,stamp,reason FROM batches WHERE scope=? ORDER BY id DESC",
+            "SELECT id,state,stamp,ended,reason FROM batches WHERE scope=? ORDER BY id DESC",
             (cmd.scope,),
         )
     ]
@@ -286,7 +359,7 @@ def view(db, cmd):
             (bid,),
         )
     )
-    query = """SELECT sid,title,state,reason,fields FROM batch_items i JOIN tracks t ON t.id=i.track
+    query = """SELECT sid,title,state,reason,case when state='待复核' then coalesce(remaining,fields) else fields end fields FROM batch_items i JOIN tracks t ON t.id=i.track
         WHERE batch=? AND (?='' OR state=?)"""
     args = [bid, cmd.status, cmd.status]
     if cmd.source or cmd.score or cmd.conflict:
@@ -401,6 +474,16 @@ def _check_sources(db, opt):
     return {s: prefs[s] for s in opt["sources"]}
 
 
+def _still_pending(db, parent, item):
+    """重评期间已忽略或已处理的字段不允许再次写入。"""
+    row = db.execute(
+        """SELECT coalesce(remaining,fields) FROM batch_items WHERE batch=? AND track=?
+        AND state='待复核' AND version=?""",
+        (parent, item["track"], item["version"]),
+    ).fetchone()
+    return bool(row and set(json.loads(item["fields"])) <= set(json.loads(row[0])))
+
+
 def next_item(db, scope, bid):
     """保留待执行标记直至结果提交，进程中断后可安全重新领取。"""
     job = _job(db, scope, bid)
@@ -417,12 +500,7 @@ def next_item(db, scope, bid):
     opt = json.loads(job["options"])
     item = dict(r)
     if opt.get("parent"):
-        item["valid"] = bool(
-            db.execute(
-                "SELECT 1 FROM batch_items WHERE batch=? AND track=? AND state='待复核' AND version=?",
-                (opt["parent"], item["track"], item["version"]),
-            ).fetchone()
-        )
+        item["valid"] = _still_pending(db, opt["parent"], item)
     return item, opt, _check_sources(db, opt)
 
 
@@ -457,7 +535,8 @@ def finish(db, cmd, item, rows, fields, status, reason):
     """原子更新曲目、事件归属和进度，拒绝过期或已取消的写入。"""
     db.execute("BEGIN IMMEDIATE")
     bid = item["batch"]
-    if _job(db, cmd.scope, bid)["state"] != "运行中":
+    job = _job(db, cmd.scope, bid)
+    if job["state"] != "运行中":
         return
     tid = item["track"]
     if (
@@ -467,20 +546,16 @@ def finish(db, cmd, item, rows, fields, status, reason):
         != "待执行"
     ):
         return
+    opt = json.loads(job["options"])
+    if not opt.get("parent"):
+        _check_sources(db, opt)
     version = item["version"]
     sig = item["signature"]
     if status == "待复核" and not rows:
         if store.snapshot(db, cmd.scope, cmd.sid)["version"] != version:
             raise Failure(409, "selection_changed")
     if rows:
-        opt = json.loads(_job(db, cmd.scope, bid)["options"])
-        if (
-            opt.get("parent")
-            and not db.execute(
-                "SELECT 1 FROM batch_items WHERE batch=? AND track=? AND state='待复核' AND version=?",
-                (opt["parent"], tid, version),
-            ).fetchone()
-        ):
+        if opt.get("parent") and not _still_pending(db, opt["parent"], item):
             db.execute(
                 "UPDATE batch_items SET state='跳过',reason='原记录已复核' WHERE batch=? AND track=?",
                 (bid, tid),
@@ -505,9 +580,10 @@ def finish(db, cmd, item, rows, fields, status, reason):
                 "INSERT INTO batch_events VALUES(?,?)",
                 ((snap["current"][k], bid) for k in fields),
             )
+    remaining = [k for k in json.loads(item["fields"]) if k not in fields]
     db.execute(
-        "UPDATE batch_items SET state=?,reason=?,candidates=?,version=?,signature=? WHERE batch=? AND track=?",
-        (status, reason, _compact(rows), version, sig, bid, tid),
+        "UPDATE batch_items SET state=?,reason=?,candidates=?,version=?,signature=?,remaining=? WHERE batch=? AND track=?",
+        (status, reason, _compact(rows), version, sig, json.dumps(remaining), bid, tid),
     )
 
 
@@ -516,7 +592,7 @@ def review_rows(db, cmd):
     _job(db, cmd.scope, cmd.batch)
     snap = store.snapshot(db, cmd.scope, cmd.sid)
     r = db.execute(
-        "SELECT candidates,version FROM batch_items WHERE batch=? AND track=?",
+        "SELECT candidates,version FROM batch_items WHERE batch=? AND track=? AND state='待复核' ",
         (cmd.batch, snap["track"]),
     ).fetchone()
     if not r or snap["version"] != cmd.version or r[1] != cmd.version:
@@ -526,32 +602,70 @@ def review_rows(db, cmd):
 
 def reviewed(db, cmd):
     """由用户确认结束该曲目的复核。"""
-    _job(db, cmd.scope, cmd.batch)
-    snap = store.snapshot(db, cmd.scope, cmd.sid)
-    if (
-        cmd.token != snap["version"]
-        or not db.execute(
-            "UPDATE batch_items SET state='已复核',resolved=cast(strftime('%s','now') AS integer) WHERE batch=? AND track=? AND state='待复核'",
-            (cmd.batch, snap["track"]),
-        ).rowcount
-    ):
+    from .followup import decide
+
+    return decide(db, cmd)
+
+
+def _rollback_plan(db, cmd):
+    job = _job(db, cmd.scope, cmd.batch)
+    if job["state"] not in ("完成", "已取消"):
         raise Failure(409, "selection_changed")
+    events = db.execute(
+        """SELECT e.id,t.sid,e.field,c.event,t.review,
+        EXISTS(SELECT 1 FROM online_events n WHERE n.track=e.track AND n.field=e.field AND n.id>e.id),
+        EXISTS(SELECT 1 FROM field_locks l WHERE l.track=e.track AND l.field=e.field),
+        EXISTS(SELECT 1 FROM batch_events be WHERE be.event=c.event),t.identity,
+        json_extract(e.evidence,'$.trackIdentity')
+        FROM batch_events b JOIN online_events e ON e.id=b.event JOIN tracks t ON t.id=e.track
+        LEFT JOIN online_current c ON c.track=e.track AND c.field=e.field WHERE b.batch=? AND t.scope=? ORDER BY e.id""",
+        (cmd.batch, cmd.scope),
+    ).fetchall()
+    reasons = Counter()
+    allowed = []
+    for (
+        eid,
+        sid,
+        k,
+        current,
+        review,
+        later,
+        locked,
+        other,
+        identity,
+        original,
+    ) in events:
+        if review or original and original != digest(identity):
+            reasons["身份已变化"] += 1
+        elif locked:
+            reasons["已锁定"] += 1
+        elif current != eid and other:
+            reasons["其他批次写入"] += 1
+        elif current != eid or later:
+            reasons["后续修改或撤销"] += 1
+        else:
+            allowed.append((sid, k))
+    return dict(
+        total=len(events),
+        allowed=len(allowed),
+        reasons=dict(reasons),
+        token=digest(cmd.scope, cmd.batch, [tuple(r) for r in events]),
+    ), allowed
+
+
+def rollback_preview(db, cmd):
+    """只返回各保护原因数量和预览指纹，不返回歌曲身份。"""
+    return _rollback_plan(db, cmd)[0]
 
 
 def _rollback(db, cmd):
     db.execute("BEGIN IMMEDIATE")
-    changed = protected = 0
-    events = db.execute(
-        """SELECT e.id,t.sid,e.field,c.event,t.review,EXISTS(
-        SELECT 1 FROM online_events n WHERE n.track=e.track AND n.field=e.field AND n.id>e.id)
-        FROM batch_events b JOIN online_events e ON e.id=b.event JOIN tracks t ON t.id=e.track
-        LEFT JOIN online_current c ON c.track=e.track AND c.field=e.field WHERE b.batch=? AND t.scope=?""",
-        (cmd.batch, cmd.scope),
-    ).fetchall()
-    for eid, sid, k, current, review, later in events:
-        if current != eid or review or later:
-            protected += 1
-            continue
+    plan, allowed = _rollback_plan(db, cmd)
+    if cmd.token and cmd.token != plan["token"]:
+        raise Failure(409, "selection_changed")
+    changed = 0
+    protected = plan["total"] - plan["allowed"]
+    for sid, k in allowed:
         snap = store.snapshot(db, cmd.scope, sid)
         store.commit(
             db,

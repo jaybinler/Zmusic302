@@ -4,7 +4,7 @@ import json
 import time
 from collections import Counter, defaultdict
 
-from . import audit, workspace
+from . import audit
 from .catalog import compare, quality
 from .settings import Failure
 
@@ -47,7 +47,11 @@ def finish(db, task, sid, item, reason):
     ).rowcount:
         return
     audit.record(db, task, sid, item)
-    workspace.freeze(db, task, sid, "未返回" if item.get("absent") else state)
+    from . import workspace
+
+    workspace.freeze(
+        db, task, sid, "未返回" if item.get("absent") else state, item.get("change", "")
+    )
     if reason:
         db.execute("INSERT INTO failures VALUES(?,?,?)", (task, sid, reason))
     if item.get("absent"):
@@ -58,14 +62,93 @@ def finish(db, task, sid, item, reason):
     )
 
 
+def discover(db, task, scope, hits, incremental):
+    """登记本页待处理 ID，首次发现时固定增量基线，重启后禁止把半成品当作沿用值。"""
+    if not db.execute(
+        "SELECT 1 FROM tasks WHERE id=? AND scope=?", (task, scope)
+    ).fetchone():
+        raise Failure(409, "no_task")
+    keys = json.dumps(list(hits))
+    known = {
+        sid: (state, json.loads(raw or "{}"))
+        for sid, state, raw in db.execute(
+            "SELECT sid,state,frozen FROM work WHERE task=? AND sid IN (SELECT value FROM json_each(?))",
+            (task, keys),
+        )
+    }
+    prior = {}
+    if incremental:
+        prior = {
+            r["sid"]: r
+            for r in db.execute(
+                """SELECT t.sid,t.identity,t.review,o.value,
+        EXISTS(SELECT 1 FROM observations g WHERE g.track=t.id AND g.source='getSong' AND g.verified=1) verified
+        FROM tracks t LEFT JOIN observations o ON o.track=t.id AND o.source='search3' AND o.verified=1
+        WHERE t.scope=? AND t.sid IN (SELECT value FROM json_each(?))""",
+                (scope, keys),
+            )
+        }
+    pending = {}
+    for sid, (summary, identity) in hits.items():
+        state, info = known.get(sid, ("待处理", {}))
+        if state != "待处理":
+            continue
+        if sid not in known:
+            if incremental:
+                row = prior.get(sid)
+                if not row:
+                    change = "新增"
+                elif (
+                    row["review"]
+                    or not row["value"]
+                    or not row["verified"]
+                    or not row["identity"]
+                    or not identity
+                ):
+                    change = "重新核实"
+                elif row["identity"] != identity or json.loads(row["value"]) != summary:
+                    change = "变化"
+                else:
+                    change = "未变化"
+                info["change"] = change
+            db.execute(
+                "INSERT INTO work(task,sid,frozen) VALUES(?,?,?)",
+                (task, sid, json.dumps(info)),
+            )
+        pending[sid] = info.get("change", "")
+    return pending
+
+
+def remaining(db, task, scope, full):
+    """单列新一轮枚举中未返回的历史曲目，避免再次处理已提交的 ID。"""
+    ids = [
+        r[0]
+        for r in db.execute(
+            "SELECT sid FROM work WHERE task=? AND state='待处理' ORDER BY rowid",
+            (task,),
+        )
+    ]
+    if full:
+        ids.extend(
+            r[0]
+            for r in db.execute(
+                """SELECT sid FROM tracks t WHERE scope=?
+        AND NOT EXISTS(SELECT 1 FROM work w WHERE w.task=? AND w.sid=t.sid)""",
+                (scope, task),
+            )
+        )
+    return ids
+
+
 def restart(db, scope, tid):
-    """只恢复同一分区中断的原曲任务。"""
+    """枚举任务从第一页核对 ID，定向任务只处理未提交项。"""
     row = db.execute(
         "SELECT kind,status,options FROM tasks WHERE scope=? AND id=?", (scope, tid)
     ).fetchone()
     if (
         not row
-        or row[0] not in ("tags", "probe", "companions", "search")
+        or row[0]
+        not in ("full", "incremental", "tags", "probe", "companions", "search")
         or row[1] not in ("中断", "失败", "已取消")
     ):
         raise Failure(409, "no_task")
@@ -76,12 +159,17 @@ def restart(db, scope, tid):
             (tid,),
         )
     ]
-    if not ids:
+    options = json.loads(row[2])
+    if row[0] in ("full", "incremental") and not options.get("parent"):
+        if row[1] != "中断":
+            raise Failure(409, "no_task")
+        ids = []
+    elif not ids:
         raise Failure(409, "no_task")
     db.execute(
         "UPDATE tasks SET status='运行中',ended=NULL,error='' WHERE id=?", (tid,)
     )
-    return row[0], ids, json.loads(row[2])
+    return row[0], ids, options
 
 
 def _samples(db, cmd):
@@ -145,7 +233,8 @@ def _pair(cells, left, right):
 
 def analyze(db, cmd):
     """一次按曲目去重，按字段配对统计。仅为展开字段返回明细。"""
-    from . import rules, quality as comparisons
+    from . import quality as comparisons
+    from . import rules
 
     layers = Counter()
     stats = defaultdict(lambda: defaultdict(Counter))
@@ -282,15 +371,20 @@ def albums(db, cmd):
     for r in rows:
         v = json.loads(r["summary"])
         groups[v.get("album")][r["album"]] = dict(sid=r["sid"], **v)
+    decisions = defaultdict(list)
+    for track, target, accepted in db.execute(
+        """SELECT d.track,d.target,d.accepted FROM decisions d
+         JOIN tracks t ON d.track=t.id WHERE t.scope=? AND t.review=0""",
+        (cmd.scope,),
+    ):
+        decisions[track].append((target, accepted))
     result = []
     for r in rows:
         v = json.loads(r["summary"])
         if v.get("albumId") or not v.get("album"):
             continue
         choices = {a: t for a, t in groups[v["album"]].items() if a != r["album"]}
-        for a, accepted in db.execute(
-            "SELECT target,accepted FROM decisions WHERE track=?", (r["id"],)
-        ):
+        for a, accepted in decisions[r["id"]]:
             if accepted and a == r["album"]:
                 choices.clear()
                 break

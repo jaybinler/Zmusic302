@@ -561,6 +561,7 @@ export function Cleanup({
     [info, D] = useState<{
       ids: number[];
       duplicates: number;
+      protected: { id: number; reason: string }[];
       bytes: number;
       token: string;
     }>();
@@ -625,6 +626,16 @@ export function Cleanup({
             {info.duplicates} 条 · 预计可移除数据 {size(info.bytes)}
             ，实际文件大小以压缩后为准。
           </p>
+          {!!info.protected.length && (
+            <details>
+              <summary>受保护任务 · {info.protected.length}</summary>
+              {info.protected.map((r) => (
+                <p key={r.id}>
+                  #{r.id} · {r.reason}
+                </p>
+              ))}
+            </details>
+          )}
           <Button
             variant="danger"
             disabled={!info.ids.length || disabled}

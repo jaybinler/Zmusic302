@@ -1,9 +1,12 @@
-import { useEffect, useState } from "react";
-import { api, when } from "./api";
+import { useEffect, useState, Fragment, type ReactNode } from "react";
+import { Download } from "./audit";
+import { Progress } from "./reports";
+import { api, when, messages, size } from "./api";
 import { Button, Panel, notify } from "./ui";
-import { keys } from "./online";
+import { keys, Song } from "./online";
 
 export type Prefs = {
+  sourceNames: Labels;
   alias: string;
   auto: boolean;
   fields: string[];
@@ -12,6 +15,11 @@ export type Prefs = {
 type Labels = Record<string, string>;
 type Row = {
   id: number;
+  change: string;
+  origin: string;
+  remaining: string[];
+  planned: number;
+  counts: Record<string, number>;
   type: string;
   kind: string;
   started: number;
@@ -19,6 +27,9 @@ type Row = {
   state: string;
   done: number;
   dispatch: string;
+  position?: number;
+  missingSources?: string[];
+  dispatchNote?: string;
   locked: string[];
   unknown: string[];
   destinations: { id: number; state: string; reason: string }[];
@@ -31,6 +42,7 @@ type Row = {
   gaps: string[];
   sid: string;
   summary: Labels;
+  currentUnknown: string[];
   current: string[];
   result: string;
   title: string;
@@ -39,17 +51,54 @@ type Row = {
   errors: string;
 };
 type Page = {
+  batches?: number[];
   parent?: number;
   retries: number[];
   items: Row[];
   total: number;
-  task?: { kind: string; status: string; done: number; started: number };
+  changes: Record<string, number>;
+  task?: {
+    auto: boolean;
+    sources: string[];
+    scopeName: string;
+    error: string;
+    planned: number;
+    ended: number;
+    bytes: number;
+    restartable: boolean;
+    progress: {
+      fmt: string;
+      state: string;
+      n: number;
+      audio: number;
+      extra: number;
+    }[];
+    kind: string;
+    status: string;
+    done: number;
+    started: number;
+  };
   counts: Record<string, number>;
   links: { id: number; state: string }[];
+  position: number;
+  missingSources: string[];
+  targetFields: string[];
+  skipCounts: Record<string, number>;
+  fillProgress: {
+    id: number;
+    state: string;
+    reason: string;
+    automatic: boolean;
+    counts: Record<string, number>;
+    total: number;
+    done: number;
+  }[];
   dispatch: string;
 };
 type Action = "jobs" | "scanDetail" | "albumList" | "inbox";
 type Props = {
+  sourceNames: Labels;
+  enabled: string[];
   scope: string;
   action: Action;
   tid: number;
@@ -58,21 +107,227 @@ type Props = {
   open: (action: string, id?: number, value?: string) => void;
   refresh: () => void;
   active: boolean;
+  authorize: ReactNode;
+  ready: boolean;
+  control: (action: string, id: number) => Promise<void>;
   memory: Map<
     string,
     {
       page: number;
       q: string;
+      change: string;
       stage: string;
       source: string;
       missing: string;
       scroll: number;
+      score?: number;
+      completed?: boolean;
     }
   >;
 };
 
-/** 按库查询当前页，离开视图后忽略旧响应并停止轮询。 */
-export function BrowserList({
+function totals(counts: Record<string, number>) {
+  return Object.entries(counts)
+    .map(([key, n]) => key + " " + n + " 首")
+    .join(" · ");
+}
+
+function FillStatus({
+  sourceNames,
+  page,
+  scope,
+  fields,
+  open,
+  update,
+}: Pick<Props, "scope" | "fields" | "open" | "sourceNames"> & {
+  page: Page;
+  update: () => void;
+}) {
+  const task = page.task;
+  if (!task) return null;
+  const eligible = ["full", "incremental"].includes(task.kind) && !page.parent;
+  if (!eligible && !page.fillProgress.length) return null;
+  const note = page.missingSources.length
+    ? "等待恢复来源 · " +
+      page.missingSources.map((k) => sourceNames[k] || k).join("、")
+    : page.position
+      ? "排队中，当前队列为" + page.position
+      : page.dispatch ||
+        (!task.auto
+          ? "未开启"
+          : ["暂停", "运行中", "中断"].includes(task.status)
+            ? "扫描完成后派发"
+            : "未派发");
+  return (
+    <section className="fill-status" aria-label="补全进度">
+      {eligible && (
+        <div>
+          <strong>自动补全 · {note}</strong>
+          {task.auto && (
+            <small>
+              {page.targetFields.map((k) => fields[k] || k).join("、")} ·{" "}
+              {task.sources.map((k) => sourceNames[k] || k).join("、")}
+            </small>
+          )}
+          {page.missingSources.length > 0 && (
+            <Button variant="outline" onClick={() => open("在线补全")}>
+              设置来源
+            </Button>
+          )}
+          {Object.keys(page.skipCounts).length > 0 && (
+            <small>{totals(page.skipCounts)}</small>
+          )}
+        </div>
+      )}
+      {page.fillProgress.map((b) => (
+        <div key={b.id}>
+          <div className="lib-bar">
+            <strong>
+              {b.automatic ? "自动批次" : "关联批次"} #{b.id} · {b.state}
+            </strong>
+            <span>
+              整批已处理 {b.done} / {b.total} 首
+            </span>
+            <Button variant="outline" onClick={() => open("batch", b.id)}>
+              查看补全详情
+            </Button>
+            {b.automatic &&
+              ["运行中", "暂停", "中断"].includes(b.state) &&
+              (b.state === "运行中"
+                ? ["pause", "cancel"]
+                : ["resume", "cancel"]
+              ).map((action) => (
+                <Button
+                  key={action}
+                  variant="outline"
+                  job={async () => {
+                    if (
+                      action === "cancel" &&
+                      !confirm("取消该补全批次？已提交的结果会保留。")
+                    )
+                      return;
+                    await api("batch", { action, batch: b.id, scope });
+                    update();
+                  }}
+                >
+                  {action === "pause"
+                    ? "暂停补全"
+                    : action === "resume"
+                      ? "继续补全"
+                      : "取消补全"}
+                </Button>
+              ))}
+          </div>
+          <progress
+            aria-label={"补全批次 " + b.id}
+            max={b.total || 1}
+            value={b.done}
+          />
+          <small>
+            {totals(b.counts)}{" "}
+            {b.reason === "source_disabled"
+              ? "原来源已停用，恢复后可继续。"
+              : messages[b.reason] || b.reason}
+            {b.reason === "source_disabled" && (
+              <Button variant="outline" onClick={() => open("在线补全")}>
+                设置来源
+              </Button>
+            )}
+          </small>
+        </div>
+      ))}
+    </section>
+  );
+}
+
+/** 桌面并排核对待办，窄屏返回时恢复同一列表及滚动位置。 */
+export function BrowserList(props: Props) {
+  const [choice, choose] = useState<{
+    sid: string;
+    batch: number;
+    scroll: number;
+  }>();
+  const [revision, bump] = useState(0);
+  const { scope, fields, open, sourceNames, enabled } = props;
+  if (props.action !== "inbox") return <List {...props} />;
+  function back() {
+    const offset = choice?.scroll || 0;
+    choose(undefined);
+    requestAnimationFrame(() => window.scrollTo(0, offset));
+  }
+  const refresh = async () => {
+    bump((n) => n + 1);
+    props.refresh();
+  };
+  return (
+    <div className={choice ? "review-desk selected" : "review-desk"}>
+      <div className="review-list">
+        <List
+          {...props}
+          revision={revision}
+          open={(action, id, sid) => {
+            if (action === "review" && sid && id) {
+              choose({ sid, batch: id, scroll: window.scrollY });
+              requestAnimationFrame(() =>
+                document
+                  .querySelector(".review-detail")
+                  ?.scrollIntoView({ block: "start" }),
+              );
+            } else {
+              choose(undefined);
+              open(action, id, sid);
+            }
+          }}
+        />
+      </div>
+      {choice && (
+        <div className="review-detail">
+          <div className="lib-bar">
+            <Button variant="outline" onClick={back}>
+              返回待处理
+            </Button>
+            <Button
+              variant="outline"
+              onClick={() => open("batch", choice.batch)}
+            >
+              查看补全任务 #{choice.batch}
+            </Button>
+          </div>
+          <Song
+            key={choice.batch + ":" + choice.sid}
+            scope={scope}
+            sid={choice.sid}
+            batch={choice.batch}
+            fields={fields}
+            sources={Object.entries(sourceNames).map(([id, name]) => ({
+              id,
+              name,
+              enabled: enabled.includes(id),
+              description: "",
+              timeout: 10,
+            }))}
+            refresh={refresh}
+            complete={async (token) => {
+              await api("batch", {
+                scope,
+                action: "reviewed",
+                sid: choice.sid,
+                batch: choice.batch,
+                token,
+              });
+              await refresh();
+              back();
+            }}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function List({
+  revision,
+  sourceNames,
   scope,
   action,
   tid,
@@ -81,23 +336,33 @@ export function BrowserList({
   open,
   refresh,
   active,
+  authorize,
+  ready,
+  control,
   memory,
-}: Props) {
+}: Props & { revision?: number }) {
+  const [expanded, expand] = useState("");
   const [picked, pick] = useState<string[]>([]);
   const memoryKey = scope + ":" + action + ":" + tid;
   const prior = memory.get(memoryKey);
   const [filters, set] = useState(
     prior
       ? {
+          score: prior.score || 0,
+          completed: !!prior.completed,
           page: prior.page,
           q: prior.q,
+          change: prior.change,
           stage: prior.stage,
           source: prior.source,
           missing: prior.missing,
         }
       : {
+          score: 0,
+          completed: false,
           page: 0,
           q: "",
+          change: "",
           stage: "",
           source: "",
           missing: "",
@@ -105,10 +370,18 @@ export function BrowserList({
   );
   const remember = () =>
     memory.set(memoryKey, { ...filters, scroll: window.scrollY });
+  useEffect(() => {
+    if (action !== "scanDetail" && action !== "jobs" && action !== "inbox")
+      return;
+    memory.set(memoryKey, { ...filters, scroll: prior?.scroll || 0 });
+    window.addEventListener("pagehide", remember, true);
+    return () => window.removeEventListener("pagehide", remember, true);
+  }, [memoryKey, filters]);
   const [page, show] = useState<Page>(),
     [error, fail] = useState(""),
     [tick, reload] = useState(0);
   const change = (v: Partial<typeof filters>) => {
+    expand("");
     if (v.page === undefined) pick([]);
     show(undefined);
     set({ ...filters, page: 0, ...v });
@@ -128,6 +401,10 @@ export function BrowserList({
           ...filters,
         });
         if (!alive) return;
+        if (action === "inbox" && filters.page > 0 && !result.items.length) {
+          change({ page: filters.page - 1 });
+          return;
+        }
         show(result);
         if (restore && prior) {
           restore = false;
@@ -141,6 +418,7 @@ export function BrowserList({
           (action === "scanDetail" &&
             (active ||
               result.task?.status === "运行中" ||
+              result.task?.status === "暂停" ||
               ["等待", "等待来源"].includes(result.dispatch) ||
               result.links.some((l) => l.state === "运行中")))
         )
@@ -154,7 +432,7 @@ export function BrowserList({
       alive = false;
       clearTimeout(timer);
     };
-  }, [scope, action, tid, filters, tick, active]);
+  }, [scope, action, tid, filters, tick, active, revision]);
   const title = {
     jobs: "任务记录",
     scanDetail: "扫描详情 #" + tid,
@@ -164,7 +442,16 @@ export function BrowserList({
   const labels = (v: string[]) =>
     v ? v.map((k) => fields[k] || k).join("、") || "无" : "未记录";
   return (
-    <Panel title={title}>
+    <Panel
+      title={title}
+      action={
+        action === "scanDetail" ? (
+          <Button variant="outline" onClick={() => open("jobs")}>
+            返回任务记录
+          </Button>
+        ) : undefined
+      }
+    >
       <div className="lib-bar">
         {action === "jobs" ? (
           <>
@@ -198,6 +485,39 @@ export function BrowserList({
         {action === "inbox" && (
           <>
             <select
+              aria-label="来源任务"
+              value={tid}
+              onChange={(e) => open("inbox", Number(e.target.value))}
+            >
+              <option value={0}>全部补全任务</option>
+              {Array.from(
+                new Set([...(page?.batches || []), ...(tid ? [tid] : [])]),
+              ).map((id) => (
+                <option key={id} value={id}>
+                  补全 #{id}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="复核状态"
+              value={filters.completed ? "done" : "open"}
+              onChange={(e) => change({ completed: e.target.value === "done" })}
+            >
+              <option value="open">待复核</option>
+              <option value="done">已处理</option>
+            </select>
+            <select
+              aria-label="最低评分"
+              value={filters.score}
+              onChange={(e) => change({ score: Number(e.target.value) })}
+            >
+              {[0, 60, 70, 80, 90, 95].map((v) => (
+                <option key={v} value={v}>
+                  {v ? "至少 " + v + " 分" : "全部评分"}
+                </option>
+              ))}
+            </select>
+            <select
               aria-label="待处理字段"
               value={filters.missing}
               onChange={(e) => change({ missing: e.target.value })}
@@ -215,7 +535,14 @@ export function BrowserList({
               onChange={(e) => change({ stage: e.target.value })}
             >
               <option value="">全部原因</option>
-              {["没有匹配候选", "已补", "仅生成候选"].map((v) => (
+              {[
+                "没有匹配候选",
+                "已补",
+                "仅生成候选",
+                "版本冲突",
+                "证据不足",
+                "无候选",
+              ].map((v) => (
                 <option key={v}>{v}</option>
               ))}
             </select>
@@ -247,14 +574,23 @@ export function BrowserList({
         )}
         {action === "scanDetail" && (
           <>
-            <Button variant="outline" onClick={() => open("失败排查", tid)}>
+            <Button
+              variant="outline"
+              onClick={() => {
+                remember();
+                open("失败排查", tid);
+              }}
+            >
               失败排查
             </Button>
-            <Button variant="outline" onClick={() => open("调查报告", tid)}>
+            <Button
+              variant="outline"
+              onClick={() => {
+                remember();
+                open("调查报告", tid);
+              }}
+            >
               调查报告
-            </Button>
-            <Button variant="outline" onClick={() => open("扫描任务")}>
-              扫描控制
             </Button>
             <select
               aria-label="扫描缺失字段"
@@ -286,9 +622,33 @@ export function BrowserList({
             <>
               <p>
                 {when(page.task.started)} · {kinds[page.task.kind]} ·{" "}
-                {page.task.status} · 已处理 {page.task.done} 首　{page.dispatch}
+                {page.task.status} · 已处理 {page.task.done} 首
               </p>
               <div className="lib-bar">
+                {["运行中", "暂停"].includes(page.task.status) && (
+                  <>
+                    <Button
+                      job={async () => {
+                        await control(
+                          page.task?.status === "暂停" ? "resume" : "pause",
+                          tid,
+                        );
+                        reload(tick + 1);
+                      }}
+                    >
+                      {page.task.status === "暂停" ? "继续" : "暂停"}
+                    </Button>
+                    <Button
+                      variant="outline"
+                      job={async () => {
+                        await control("cancel", tid);
+                        reload(tick + 1);
+                      }}
+                    >
+                      取消扫描
+                    </Button>
+                  </>
+                )}
                 {page.parent && (
                   <Button
                     variant="outline"
@@ -322,11 +682,7 @@ export function BrowserList({
                     取消等待
                   </Button>
                 )}
-                {page.links.map((b) => (
-                  <Button key={b.id} onClick={() => open("batch", b.id)}>
-                    补全 #{b.id} · {b.state}
-                  </Button>
-                ))}
+
                 {!!picked.length && (
                   <Button
                     onClick={() =>
@@ -345,6 +701,7 @@ export function BrowserList({
                           "fill",
                           tid,
                           JSON.stringify({
+                            change: filters.change,
                             q: filters.q,
                             missing: filters.missing,
                           }),
@@ -355,6 +712,82 @@ export function BrowserList({
                     </Button>
                   )}
               </div>
+              <FillStatus
+                sourceNames={sourceNames}
+                page={page}
+                scope={scope}
+                fields={fields}
+                open={(view, id) => {
+                  remember();
+                  open(view, id);
+                }}
+                update={() => {
+                  reload(tick + 1);
+                  refresh();
+                }}
+              />
+              {page.task.error && (
+                <p role="status">
+                  {messages[page.task.error] || page.task.error}
+                </p>
+              )}
+              {!!page.task.planned ? (
+                <div className="task-meter">
+                  <progress value={page.task.done} max={page.task.planned} />
+                  {page.task.done} / {page.task.planned} 首
+                </div>
+              ) : page.task.status === "运行中" ? (
+                <p>
+                  正在枚举并核对歌曲 · 已发现{" "}
+                  {Object.values(page.counts).reduce((a, b) => a + b, 0)} 首
+                </p>
+              ) : null}
+              {page.task.restartable && (
+                <div className="lib-task">
+                  {authorize}
+                  <Button
+                    disabled={!ready || active}
+                    job={async () => {
+                      await control("restart", tid);
+                      reload(tick + 1);
+                    }}
+                  >
+                    重新授权续扫
+                  </Button>
+                </div>
+              )}
+              <details className="task-more">
+                <summary>扫描参数、读取量与导出</summary>
+                <p>
+                  {page.task.scopeName || "范围未记录"} ·{" "}
+                  {page.task.auto
+                    ? "自动补全 · " +
+                      page.task.sources
+                        .map((k) => sourceNames[k] || k)
+                        .join("、")
+                    : "未开启自动补全"}{" "}
+                  · 读取 {size(page.task.bytes)} ·{" "}
+                  {elapsed(page.task.started, page.task.ended)}
+                </p>
+                <Progress rows={page.task.progress} />
+                <Download query={{ scope, tid, name: "task" }} />
+              </details>
+              {!!Object.keys(page.changes).length && (
+                <div className="lib-bar">
+                  <select
+                    aria-label="增量变化"
+                    value={filters.change}
+                    onChange={(e) => change({ change: e.target.value })}
+                  >
+                    <option value="">全部变化</option>
+                    {Object.entries(page.changes).map(([k, v]) => (
+                      <option key={k} value={k}>
+                        {k} {v}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
               <div className="lib-bar">
                 {["", ...Object.keys(page.counts)].map((k) => (
                   <Button
@@ -362,7 +795,10 @@ export function BrowserList({
                     variant={filters.stage === k ? "primary" : "outline"}
                     onClick={() => change({ stage: k })}
                   >
-                    {k ? k + " " + page.counts[k] : "全部"}
+                    {k
+                      ? k + " " + page.counts[k]
+                      : "全部 " +
+                        Object.values(page.counts).reduce((a, b) => a + b, 0)}
                   </Button>
                 ))}
               </div>
@@ -370,114 +806,216 @@ export function BrowserList({
           )}
           {!page.total && (
             <p className="muted">
-              {action === "inbox" ? "暂无待处理歌曲" : "暂无符合条件的记录"}
+              {action === "inbox"
+                ? filters.completed
+                  ? "暂无已处理歌曲"
+                  : "暂无待处理歌曲"
+                : "暂无符合条件的记录"}
             </p>
           )}
-          {page.items.map((r) =>
-            action === "scanDetail" ? (
-              <details key={r.sid} className="lib-task">
-                <summary>
-                  {r.result === "缺失" && (
-                    <input
-                      type="checkbox"
-                      aria-label={"选择 " + r.sid}
-                      checked={picked.includes(r.sid)}
-                      disabled={picked.length >= 100 && !picked.includes(r.sid)}
-                      onChange={(e) =>
-                        pick(
-                          e.target.checked
-                            ? [...picked, r.sid]
-                            : picked.filter((s) => s !== r.sid),
-                        )
-                      }
-                    />
-                  )}
-                  {r.summary.title || r.sid}　{r.summary.artist}　
-                  {r.summary.album} ·{" "}
-                  {r.result || (r.state === "待处理" ? r.state : "历史未记录")}{" "}
-                  {r.state === "跳过" && " · 未变化"}{" "}
-                  {r.gaps?.length ? " · 缺" + labels(r.gaps) : ""}
-                </summary>
-                <p>
-                  扫描时缺失　{labels(r.gaps)}　当前缺失　{labels(r.current)}
-                </p>
-                {!!r.unknown?.length && <p>未核实　{labels(r.unknown)}</p>}
-                {!!r.locked?.length && <p>已锁定　{labels(r.locked)}</p>}
-                {r.destinations.map((b) => (
-                  <Button
-                    key={b.id}
-                    variant="outline"
-                    onClick={() => open("batch", b.id)}
-                  >
-                    补全 #{b.id} · {b.state} {b.reason}
-                  </Button>
-                ))}
-                {r.errors !== "{}" && <p>{r.errors}</p>}
-                <Button
-                  variant="outline"
-                  onClick={() => open("song", 0, r.sid)}
+          {action === "scanDetail"
+            ? !!page.items.length && (
+                <div className="scan-table">
+                  <table>
+                    <thead>
+                      <tr>
+                        {[
+                          "选择",
+                          "歌曲",
+                          "歌手",
+                          "专辑",
+                          "扫描结果",
+                          "当前缺失",
+                        ].map((k) => (
+                          <th key={k}>{k}</th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {page.items.map((r) => (
+                        <Fragment key={r.sid}>
+                          <tr>
+                            <td>
+                              {r.result === "缺失" && (
+                                <input
+                                  type="checkbox"
+                                  aria-label={"选择 " + r.sid}
+                                  checked={picked.includes(r.sid)}
+                                  disabled={
+                                    picked.length >= 100 &&
+                                    !picked.includes(r.sid)
+                                  }
+                                  onChange={(e) =>
+                                    pick(
+                                      e.target.checked
+                                        ? [...picked, r.sid]
+                                        : picked.filter((s) => s !== r.sid),
+                                    )
+                                  }
+                                />
+                              )}
+                            </td>
+                            <td>
+                              <Button
+                                variant="ghost"
+                                aria-expanded={expanded === r.sid}
+                                onClick={() =>
+                                  expand(expanded === r.sid ? "" : r.sid)
+                                }
+                              >
+                                {r.summary.title || r.sid}
+                              </Button>
+                            </td>
+                            <td>{r.summary.artist || "—"}</td>
+                            <td>{r.summary.album || "—"}</td>
+                            <td>
+                              {r.result ||
+                                (r.state === "待处理"
+                                  ? r.state
+                                  : "历史未记录")}{" "}
+                              {r.change && " · " + r.change}
+                              <small>
+                                {r.gaps?.length ? "缺" + labels(r.gaps) : ""}
+                              </small>
+                            </td>
+                            <td>
+                              {r.current?.length === 0 && r.gaps?.length
+                                ? r.gaps.some((k) =>
+                                    r.currentUnknown?.includes(k),
+                                  )
+                                  ? "未核实"
+                                  : "已补齐"
+                                : labels(r.current)}
+                            </td>
+                          </tr>
+                          {expanded === r.sid && (
+                            <tr className="scan-comparison">
+                              <td colSpan={6}>
+                                <Comparison
+                                  scope={scope}
+                                  tid={tid}
+                                  row={r}
+                                  fields={fields}
+                                />
+                                {r.dispatchNote && (
+                                  <p>自动补全 · {r.dispatchNote}</p>
+                                )}
+                                {r.destinations.map((b) => (
+                                  <Button
+                                    key={b.id}
+                                    variant="outline"
+                                    onClick={() => {
+                                      remember();
+                                      open("batch", b.id);
+                                    }}
+                                  >
+                                    补全 #{b.id} · {b.state} {b.reason}
+                                  </Button>
+                                ))}
+                                {r.current && (
+                                  <Button
+                                    variant="outline"
+                                    onClick={() => {
+                                      remember();
+                                      open("song", 0, r.sid);
+                                    }}
+                                  >
+                                    查看当前资料
+                                  </Button>
+                                )}
+                              </td>
+                            </tr>
+                          )}
+                        </Fragment>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )
+            : page.items.map((r) => (
+                <button
+                  className="lib-entry"
+                  onClickCapture={remember}
+                  key={r.key || (r.sid ? r.batch + r.sid : r.type + r.id)}
+                  onClick={() =>
+                    action === "jobs"
+                      ? open(r.type, r.id)
+                      : action === "inbox"
+                        ? open("review", r.batch, r.sid)
+                        : open("album", 0, r.key)
+                  }
                 >
-                  查看当前资料
-                </Button>
-              </details>
-            ) : (
-              <button
-                className="lib-entry"
-                onClickCapture={remember}
-                key={r.key || (r.sid ? r.batch + r.sid : r.type + r.id)}
-                onClick={() =>
-                  action === "jobs"
-                    ? open(r.type, r.id)
-                    : action === "inbox"
-                      ? open("review", r.batch, r.sid)
-                      : open("album", 0, r.key)
-                }
-              >
-                {action === "jobs" ? (
-                  <>
-                    <strong>
-                      {kinds[r.kind] || r.kind} #{r.id}
-                    </strong>
-                    <span>
-                      {when(r.started)} ·{" "}
-                      {r.ended ? when(r.ended) : "结束时间未知"} · 已处理{" "}
-                      {r.done} 首
-                    </span>
-                    <b>
-                      {r.state} {r.dispatch}
-                    </b>
-                  </>
-                ) : action === "inbox" ? (
-                  <>
-                    <strong>{r.title || r.sid}</strong>
-                    <span>{r.reason}</span>
-                    <b>补全 #{r.batch}</b>
-                  </>
-                ) : (
-                  <>
-                    <strong>
-                      {r.cover && (
-                        <img
-                          width={44}
-                          height={44}
-                          loading="lazy"
-                          alt=""
-                          src={r.cover}
-                        />
-                      )}
-                      {r.key === "unknown" ? "未归类" : r.album || "未命名专辑"}
-                    </strong>
-                    <span>
-                      {r.artist}　{r.year}
-                    </span>
-                    <b>
-                      {r.songs} 首 · 缺失 {r.gaps}
-                    </b>
-                  </>
-                )}
-              </button>
-            ),
-          )}
+                  {action === "jobs" ? (
+                    <>
+                      <strong>
+                        {kinds[r.kind] || r.kind} #{r.id}
+                      </strong>
+                      <span>
+                        {when(r.started)} · {r.origin} ·{" "}
+                        {elapsed(r.started, r.ended)} · 已处理 {r.done}
+                        {r.planned ? " / " + r.planned : ""} 首
+                        <small>
+                          {Object.entries(r.counts)
+                            .map(([k, v]) => k + " " + v)
+                            .join(" · ")}{" "}
+                          {messages[r.reason] || r.reason}
+                        </small>
+                        {!!r.planned &&
+                          ["运行中", "暂停", "中断"].includes(r.state) && (
+                            <progress value={r.done} max={r.planned} />
+                          )}
+                      </span>
+                      <b>
+                        {r.state}{" "}
+                        {r.position
+                          ? "排队中，当前队列为" + r.position
+                          : r.missingSources?.length
+                            ? "等待恢复来源"
+                            : r.dispatch}
+                      </b>
+                    </>
+                  ) : action === "inbox" ? (
+                    <>
+                      <strong>
+                        {r.title || r.sid}
+                        <small>{r.artist || r.sid}</small>
+                      </strong>
+                      <span>
+                        {r.reason}
+                        <small>
+                          {filters.completed
+                            ? "已处理"
+                            : "剩余 · " + labels(r.remaining)}
+                        </small>
+                      </span>
+                      <b>补全 #{r.batch}</b>
+                    </>
+                  ) : (
+                    <>
+                      <strong>
+                        {r.cover && (
+                          <img
+                            width={44}
+                            height={44}
+                            loading="lazy"
+                            alt=""
+                            src={r.cover}
+                          />
+                        )}
+                        {r.key === "unknown"
+                          ? "未归类"
+                          : r.album || "未命名专辑"}
+                      </strong>
+                      <span>
+                        {r.artist}　{r.year}
+                      </span>
+                      <b>
+                        {r.songs} 首 · 缺失 {r.gaps}
+                      </b>
+                    </>
+                  )}
+                </button>
+              ))}
           {page.total > 50 && (
             <div className="lib-bar">
               <Button
@@ -538,7 +1076,7 @@ export function Preferences({
             </label>
           </div>
           <p>
-            开启后会向已启用的平台发送歌曲匹配信息。仅将高可信的缺失字段写入本地资料库，保留原文件。
+            本库默认设置可在发起扫描时临时更改。开启后会向已启用的平台发送歌曲匹配信息。仅将高可信的缺失字段写入本地资料库，保留原文件。
           </p>
           <div className="lib-bar">
             {keys.map((k) => (
@@ -559,6 +1097,14 @@ export function Preferences({
               </label>
             ))}
           </div>
+          <p>
+            当前来源 ·{" "}
+            {prefs.sources.map((k) => prefs.sourceNames[k] || k).join("、") ||
+              "未启用"}
+            　
+            {!prefs.sources.some((s) => s !== "caa") &&
+              "请先启用检索来源，否则只能扫描。"}
+          </p>
           <Button
             disabled={!p.fields.length}
             job={async () => {
@@ -590,5 +1136,99 @@ export function Preferences({
         </Button>
       </div>
     </Panel>
+  );
+}
+
+function elapsed(start: number, end: number) {
+  if (!end || !start) return "—";
+  const seconds = Math.max(0, end - start);
+  return "耗时 " + Math.floor(seconds / 60) + " 分 " + (seconds % 60) + " 秒";
+}
+
+type Compared = {
+  available: boolean;
+  items: {
+    field: string;
+    before: string;
+    now: string;
+    source: string;
+    locked: boolean;
+  }[];
+};
+function Comparison({
+  scope,
+  tid,
+  row,
+  fields,
+}: {
+  scope: string;
+  tid: number;
+  row: Row;
+  fields: Labels;
+}) {
+  const [data, show] = useState<Compared>(),
+    [error, fail] = useState(""),
+    [tick, reload] = useState(0);
+  useEffect(() => {
+    let active = true;
+    api<Compared>("library", {
+      action: "compareScan",
+      scope,
+      tid,
+      sid: row.sid,
+    })
+      .then((result) => {
+        if (active) {
+          show(result);
+          fail("");
+        }
+      })
+      .catch((e) => {
+        if (active) fail(String(e));
+      });
+    return () => {
+      active = false;
+    };
+  }, [scope, tid, row.sid, tick]);
+  return (
+    <section>
+      <strong>扫描时与当前资料 · {row.sid}</strong>
+      {Object.entries(JSON.parse(row.errors || "{}") as Labels).map(
+        ([k, v]) => (
+          <p key={k}>
+            {k} · {messages[v] || v}
+          </p>
+        ),
+      )}
+      {error ? (
+        <p role="alert">
+          {error}
+          <Button onClick={() => reload(tick + 1)}>重试</Button>
+        </p>
+      ) : !data ? (
+        <p>正在读取…</p>
+      ) : (
+        <>
+          {!data.available && <p>当前资料不可用或歌曲身份已变化。</p>}
+          <div className="field-diff">
+            <b>字段</b>
+            <b>扫描时</b>
+            <b>当前</b>
+            <b>当前来源</b>
+            {data.items.map((v) => (
+              <Fragment key={v.field}>
+                <span>{fields[v.field]}</span>
+                <span>{v.before}</span>
+                <span className={v.before !== v.now ? "changed" : ""}>
+                  {v.now}
+                  {v.locked && " · 锁定"}
+                </span>
+                <span>{v.source || "—"}</span>
+              </Fragment>
+            ))}
+          </div>
+        </>
+      )}
+    </section>
   );
 }

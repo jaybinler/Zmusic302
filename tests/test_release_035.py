@@ -212,7 +212,7 @@ def test_migration(tmp_path):
             "DROP TABLE correction_history; ALTER TABLE corrections DROP COLUMN evidence_hash; PRAGMA user_version=5;"
         )
     view = c.run(c.overview, "a", "", "", False, 0)
-    assert view["version"] == 9 and view["total"] == 1 and view["backups"]
+    assert view["version"] == 10 and view["total"] == 1 and view["backups"]
 
 
 def test_duration_selection_shows_song_and_preserves_source(tmp_path):
@@ -296,6 +296,7 @@ def test_bad_id3_independent_results(legacy, frames):
 
 def test_search_uses_existing_verified_detail(tmp_path, monkeypatch):
     import asyncio
+
     from zmusic import library
 
     c = catalog.Catalog(tmp_path)

@@ -315,6 +315,15 @@ function coverage(s: Summary, k: string) {
     : "暂无可核实样本";
 }
 
+type ReviewState = {
+  canReopen: boolean;
+  version: string;
+  state: string;
+  remaining: string[];
+  stale: boolean;
+  history: { field: string; decision: string; stamp: number }[];
+};
+
 /** 单曲与批量复核共用的字段对照、编辑和撤销面板。 */
 export function Song({
   batch,
@@ -333,6 +342,8 @@ export function Song({
   complete?: (version: string) => Promise<void>;
   refresh: () => Promise<void>;
 }) {
+  const [review, setReview] = useState<ReviewState>();
+  const [showAll, all] = useState(false);
   const [state, D] = useState<State>(),
     [query, Q] = useState(""),
     [auto, A] = useState(!batch),
@@ -345,7 +356,23 @@ export function Song({
     [draft, setDraft] = useState(""),
     [busy, B] = useState(false);
   const request = (action: string, extra: object = {}) =>
-    api("online", { scope, sid, action, version: state?.version, ...extra });
+    api("online", {
+      scope,
+      sid,
+      batch: batch || 0,
+      action,
+      version: state?.version,
+      ...extra,
+    });
+  const decision = (action: string, chosen: string[] = []) =>
+    api<ReviewState>("batch", {
+      scope,
+      sid,
+      batch,
+      action,
+      token: state?.version,
+      fields: chosen,
+    });
   function reset() {
     showImages([]);
     R(undefined);
@@ -371,11 +398,17 @@ export function Song({
     Q([r.local.title, r.local.artist].filter(Boolean).join(" "));
     E("");
     edit("");
-    if (batch) R(await request("review", { batch, version: r.version }));
+    if (batch) {
+      const info = await decision("reviewState");
+      if (info.version !== r.version) throw new Error("资料已更新，请刷新本曲");
+      setReview(info);
+      if (info.state === "待复核" && !info.stale)
+        R(await request("review", { batch, version: r.version }));
+    }
   }
   useEffect(() => {
     reload().catch((e) => E(String(e)));
-  }, [sid]);
+  }, [sid, batch]);
   if (!state)
     return (
       <Panel title="单曲资料">
@@ -392,6 +425,14 @@ export function Song({
     try {
       await job();
     } catch (e) {
+      if (batch) {
+        reset();
+        try {
+          await reload();
+        } catch {
+          setReview(undefined);
+        }
+      }
       E(String(e));
     } finally {
       B(false);
@@ -411,6 +452,7 @@ export function Song({
       );
       edit("");
       reset();
+      if (batch) await reload();
       await refresh();
     });
   }
@@ -435,6 +477,7 @@ export function Song({
       edit("");
       D(await request(action, { fields: list, index, token: result?.token }));
       reset();
+      if (batch) await reload();
       notify("补全记录已更新");
       await refresh();
     });
@@ -459,6 +502,74 @@ export function Song({
             .filter(Boolean)
             .join(" · ")}
         </p>
+        {review && (
+          <div className="review-actions">
+            <strong>
+              补全 #{batch} · {review.state}
+            </strong>
+            {review.stale && review.state === "待复核" && (
+              <p role="status">
+                资料已更新，旧候选已失效。请重新检索后选择字段。
+              </p>
+            )}
+            {review.state === "待复核" ? (
+              <>
+                <p>
+                  剩余字段 ·{" "}
+                  {review.remaining.map((k) => fields[k]).join("、") || "无"}
+                  。忽略仅对当前资料版本生效，缺失统计保留。
+                </p>
+                <div className="lib-bar">
+                  {review.remaining.map((k) => (
+                    <Button
+                      key={k}
+                      variant="outline"
+                      disabled={busy}
+                      job={() =>
+                        perform(async () => {
+                          if (!confirm("忽略本次复核的" + fields[k] + "？"))
+                            return;
+                          await decision("ignore", [k]);
+                          await reload();
+                          await refresh();
+                        })
+                      }
+                    >
+                      忽略{fields[k]}
+                    </Button>
+                  ))}
+                </div>
+              </>
+            ) : (
+              <Button
+                variant="outline"
+                disabled={busy || !review.canReopen}
+                job={() =>
+                  perform(async () => {
+                    await decision("reopen");
+                    await reload();
+                    await refresh();
+                  })
+                }
+              >
+                重新打开复核
+              </Button>
+            )}
+            {!!review.history.length && (
+              <details>
+                <summary>复核记录 · {review.history.length}</summary>
+                {review.history.map((r, i) => (
+                  <p key={i}>
+                    {when(r.stamp)} · {fields[r.field]} · {r.decision}
+                  </p>
+                ))}
+              </details>
+            )}
+            <Button variant="ghost" onClick={() => all(!showAll)}>
+              {showAll ? "仅看剩余字段" : "查看全部字段"}
+            </Button>
+          </div>
+        )}
         <div className="lib-bar">
           <span>
             待补字段 ·{" "}
@@ -472,7 +583,7 @@ export function Song({
             disabled={busy}
           />
           <Button
-            disabled={busy || !query.trim()}
+            disabled={busy || !query.trim() || review?.state === "已复核"}
             job={() =>
               perform(async () => {
                 reset();
@@ -484,13 +595,13 @@ export function Song({
               })
             }
           >
-            检索候选
+            {batch ? "重新检索" : "检索候选"}
           </Button>
           <label>
             <input
               type="checkbox"
               checked={auto}
-              disabled={busy}
+              disabled={busy || !!batch}
               onChange={(e) => A(e.target.checked)}
             />{" "}
             高置信度自动补缺
@@ -659,7 +770,7 @@ export function Song({
         </Panel>
       )}
       <Panel title="逐字段核对">
-        <div className="lib-scroll">
+        <div className="lib-scroll review-fields">
           <table>
             <thead>
               <tr>
@@ -676,130 +787,144 @@ export function Song({
               </tr>
             </thead>
             <tbody>
-              {keys.map((k) => (
-                <tr key={k}>
-                  <td>
-                    <label>
-                      <input
-                        type="checkbox"
-                        aria-label={"采纳" + fields[k]}
-                        disabled={
-                          busy ||
-                          state.locked.includes(k) ||
-                          row?.loaded === false ||
-                          !row?.[k]
-                        }
-                        checked={selected.includes(k)}
-                        onChange={(e) =>
-                          C(
-                            e.target.checked
-                              ? [...selected, k]
-                              : selected.filter((x) => x !== k),
-                          )
-                        }
-                      />{" "}
-                      {fields[k]}
-                    </label>
-                    <div>
-                      <Button
-                        variant="ghost"
-                        disabled={busy}
-                        job={() =>
-                          change(
-                            state.locked.includes(k) ? "unlock" : "lock",
-                            k,
-                          )
-                        }
-                      >
-                        {state.locked.includes(k) ? "解锁" : "锁定"}
+              {keys
+                .filter(
+                  (k) =>
+                    !review ||
+                    showAll ||
+                    review.state === "已复核" ||
+                    review.remaining.includes(k),
+                )
+                .map((k) => (
+                  <tr key={k}>
+                    <td>
+                      <label>
+                        <input
+                          type="checkbox"
+                          aria-label={"采纳" + fields[k]}
+                          disabled={
+                            busy ||
+                            state.locked.includes(k) ||
+                            (!!batch && !review?.remaining.includes(k)) ||
+                            row?.loaded === false ||
+                            !row?.[k]
+                          }
+                          checked={selected.includes(k)}
+                          onChange={(e) =>
+                            C(
+                              e.target.checked
+                                ? [...selected, k]
+                                : selected.filter((x) => x !== k),
+                            )
+                          }
+                        />{" "}
                         {fields[k]}
-                      </Button>
-                      {k !== "coverArt" && !state.locked.includes(k) && (
+                      </label>
+                      <div>
+                        <Button
+                          variant="ghost"
+                          disabled={
+                            busy || (!!batch && !review?.remaining.includes(k))
+                          }
+                          job={() =>
+                            change(
+                              state.locked.includes(k) ? "unlock" : "lock",
+                              k,
+                            )
+                          }
+                        >
+                          {state.locked.includes(k) ? "解锁" : "锁定"}
+                          {fields[k]}
+                        </Button>
+                        {k !== "coverArt" && !state.locked.includes(k) && (
+                          <Button
+                            variant="ghost"
+                            disabled={
+                              busy ||
+                              (!!batch && !review?.remaining.includes(k))
+                            }
+                            onClick={() => {
+                              edit(k);
+                              setDraft(local[k] || "");
+                            }}
+                          >
+                            编辑{fields[k]}
+                          </Button>
+                        )}
+                      </div>
+                      {current[k] && !state.locked.includes(k) && (
                         <Button
                           variant="ghost"
                           disabled={busy}
-                          onClick={() => {
-                            edit(k);
-                            setDraft(local[k] || "");
-                          }}
+                          job={() => decide("undo", [k])}
                         >
-                          编辑{fields[k]}
+                          撤销{fields[k]}
                         </Button>
                       )}
-                    </div>
-                    {current[k] && !state.locked.includes(k) && (
-                      <Button
-                        variant="ghost"
-                        disabled={busy}
-                        job={() => decide("undo", [k])}
-                      >
-                        撤销{fields[k]}
-                      </Button>
-                    )}
-                  </td>
-                  <td>{value(k, detail[k])}</td>
-                  <td>
-                    {value(k, raw[k])}
-                    {internal[k] && internal[k] !== raw[k] && (
-                      <div>内部候选 {value(k, internal[k])}</div>
-                    )}
-                  </td>
-                  <td>
-                    {value(k, local[k])}
-                    <small>{origins[k]}</small>
-                    {editing === k && (
-                      <div>
-                        <textarea
-                          aria-label={"修改" + fields[k]}
-                          rows={k === "lyrics" ? 9 : 2}
-                          maxLength={k === "lyrics" ? 32000 : 512}
-                          value={draft}
-                          onChange={(e) => setDraft(e.target.value)}
-                        />
-                        <Button
-                          disabled={busy || !draft.trim()}
-                          job={() => change("edit", k)}
-                        >
-                          保存修改
-                        </Button>
-                        <Button
-                          disabled={busy}
-                          variant="ghost"
-                          onClick={() => edit("")}
-                        >
-                          放弃编辑
-                        </Button>
-                      </div>
-                    )}
-                  </td>
-                  <td>
-                    {value(k, row?.[k])}
-                    <small>
-                      {k === "lyrics"
-                        ? row?.lyricType
-                        : k === "coverArt" && row?.image
-                          ? name(row.coverSource || row.source) +
-                            " · " +
-                            row.image
-                          : ""}
-                    </small>
-                    {row?.[k] && (
+                    </td>
+                    <td data-label="极音乐详情">{value(k, detail[k])}</td>
+                    <td data-label="原曲 / 内部候选">
+                      {value(k, raw[k])}
+                      {internal[k] && internal[k] !== raw[k] && (
+                        <div>内部候选 {value(k, internal[k])}</div>
+                      )}
+                    </td>
+                    <td data-label="当前展示">
+                      {value(k, local[k])}
+                      <small>{origins[k]}</small>
+                      {editing === k && (
+                        <div>
+                          <textarea
+                            aria-label={"修改" + fields[k]}
+                            rows={k === "lyrics" ? 9 : 2}
+                            maxLength={k === "lyrics" ? 32000 : 512}
+                            value={draft}
+                            onChange={(e) => setDraft(e.target.value)}
+                          />
+                          <Button
+                            disabled={busy || !draft.trim()}
+                            job={() => change("edit", k)}
+                          >
+                            保存修改
+                          </Button>
+                          <Button
+                            disabled={busy}
+                            variant="ghost"
+                            onClick={() => edit("")}
+                          >
+                            放弃编辑
+                          </Button>
+                        </div>
+                      )}
+                    </td>
+                    <td data-label="在线候选">
+                      {value(k, row?.[k])}
                       <small>
-                        {name(row.source)} ·{" "}
-                        {row[k] === local[k]
-                          ? "相同"
-                          : local[k]
-                            ? "有差异"
-                            : "可补缺"}
+                        {k === "lyrics"
+                          ? row?.lyricType
+                          : k === "coverArt" && row?.image
+                            ? name(row.coverSource || row.source) +
+                              " · " +
+                              row.image
+                            : ""}
                       </small>
-                    )}
-                    <strong>{row?.blocked[k]}</strong>
-                  </td>
-                  <td>
-                    {selected.includes(k) ? value(k, row?.[k]) : "保留当前值"}
-                  </td>
-                </tr>
-              ))}
+                      {row?.[k] && (
+                        <small>
+                          {name(row.source)} ·{" "}
+                          {row[k] === local[k]
+                            ? "相同"
+                            : local[k]
+                              ? "有差异"
+                              : "可补缺"}
+                        </small>
+                      )}
+                      <strong>{row?.blocked[k]}</strong>
+                    </td>
+                    <td data-label="保存后">
+                      {selected.includes(k) ? value(k, row?.[k]) : "保留当前值"}
+                    </td>
+                  </tr>
+                ))}
             </tbody>
           </table>
         </div>
@@ -822,8 +947,16 @@ export function Song({
             </Button>
           </div>
         )}
-        {complete && (
-          <Button disabled={busy} job={() => complete(state.version)}>
+        {complete && review?.state === "待复核" && (
+          <Button
+            disabled={busy}
+            job={async () => {
+              if (
+                confirm("保留剩余字段的现状并完成本曲复核？缺失统计仍会保留。")
+              )
+                await complete(state.version);
+            }}
+          >
             完成本曲复核
           </Button>
         )}

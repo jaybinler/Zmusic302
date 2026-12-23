@@ -30,6 +30,10 @@ class BatchRequest(Model):
         "view",
         "rollback",
         "reviewed",
+        "reviewState",
+        "ignore",
+        "reopen",
+        "rollbackPreview",
     ]
     scope: str = Field(pattern=r"^[0-9a-f]{1,64}$")
     batch: int = Field(default=0, ge=0, le=2147483647)
@@ -43,6 +47,7 @@ class BatchRequest(Model):
     selected: bool = False
     linked: bool = False
     scan_query: str = Field(default="", max_length=128)
+    scan_change: Literal["", "新增", "变化", "未变化", "重新核实"] = ""
     scan_field: str = Field(default="", max_length=32)
     folder: str = Field(default="", pattern=r"^[0-9a-f]{0,64}$")
     album: str = Field(default="", pattern=r"^([0-9a-f]{0,64}|unknown)$")
@@ -83,9 +88,16 @@ class Batches:
                 return await self.db(replay.plan, cmd)
             if cmd.action == "preview":
                 return await self.db(data.plan, cmd)
-            if cmd.action == "reviewed":
-                await self.db(data.reviewed, cmd)
-                return {"ok": True}
+            if cmd.action == "rollbackPreview":
+                return await self.db(data.rollback_preview, cmd)
+            if cmd.action in ("reviewState", "reviewed", "ignore", "reopen"):
+                from . import followup
+
+                if cmd.action == "reviewState":
+                    return await self.db(followup.detail, cmd)
+                state = await self.db(followup.decide, cmd)
+                self.online.invalidate_review(cmd)
+                return state
             if cmd.action == "start" and cmd.request_id:
                 from .workspace import previous
 
@@ -202,9 +214,7 @@ class Batches:
                 fields = {}
             notes = [f"{s} · {code}" for s, code in errors.items()]
             if not rows:
-                status = (
-                    "失败" if errors else "待复核" if opt.get("dispatch") else "跳过"
-                )
+                status = "失败" if errors else "待复核"
                 if not errors:
                     notes.append("没有匹配候选")
             elif not fields or set(fields) != set(targets):
@@ -220,6 +230,8 @@ class Batches:
                 data.finish, cmd, item, rows, fields, status, "；".join(notes)
             )
         except Failure as exc:
+            if exc.code == "source_disabled":
+                raise
             if exc.code == "selection_changed" and cmd.version == (
                 await self.db(_version, scope, cmd.sid)
             ):

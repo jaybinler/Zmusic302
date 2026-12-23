@@ -106,9 +106,17 @@ def test_mixed_retry_rollback(service, monkeypatch):
         await service.job
         assert calls == list("一二三四二")
         assert (await service.execute(_cmd("preview")))["pending"] == 0
+        preview = await service.execute(_cmd("rollbackPreview", batch=bid))
+        assert preview["allowed"] == 3
         await _song(service, "一", "edit", fields=["lyrics"], value=LRC + "改")
         await _song(service, "四", "lock", fields=["lyrics"])
-        assert await service.execute(_cmd("rollback", batch=bid)) == {
+        with pytest.raises(Failure, match="selection_changed"):
+            await service.execute(_cmd("rollback", batch=bid, token=preview["token"]))
+        guarded = await service.execute(_cmd("rollbackPreview", batch=bid))
+        assert guarded["reasons"] == {"后续修改或撤销": 1, "已锁定": 1}
+        assert await service.execute(
+            _cmd("rollback", batch=bid, token=guarded["token"])
+        ) == {
             "changed": 1,
             "protected": 2,
         }

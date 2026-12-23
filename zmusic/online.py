@@ -54,11 +54,25 @@ class Online:
         self.library = library
         self.db = library.db
         self.cache = {}
+        library.invalidate_online = self.invalidate
         self.locks = {s: asyncio.Lock() for s in providers.SOURCES}
         self.active = {}
         self.last = {}
         self.generation = 0
         self.cooldown = {}
+
+    def invalidate_review(self, cmd):
+        """复核状态变化后，只撤销该库、该批次、该歌曲的旧选择。"""
+        for token, (_, key, _) in list(self.cache.items()):
+            if key[:2] == (cmd.scope, cmd.sid) and key[3] == cmd.batch:
+                del self.cache[token]
+
+    def invalidate(self):
+        """恢复数据库后作废所有预览并中断旧库的在途查询。"""
+        self.generation += 1
+        self.cache.clear()
+        for task in self.active.values():
+            task.cancel()
 
     async def _read(self, cmd, src, query):
         async with self.locks[src]:
@@ -217,7 +231,7 @@ class Online:
                 r.pop(k, None)
         self.cache[key] = (
             time.monotonic() + 600,
-            (cmd.scope, cmd.sid, snapshot["version"]),
+            (cmd.scope, cmd.sid, snapshot["version"], cmd.batch),
             rows,
         )
         return {
@@ -283,6 +297,8 @@ class Online:
         if state["version"] != cmd.version:
             raise Failure(409, "selection_changed")
         if cmd.action == "search":
+            if cmd.batch and cmd.auto:
+                raise Failure(400, "invalid_input")
             return await self._match(cmd, state, prefs)
         if cmd.action == "review":
             from .batch_store import review_rows
@@ -298,7 +314,7 @@ class Online:
         cached = self.cache.get(cmd.token)
         if (
             not cached
-            or cached[1] != (cmd.scope, cmd.sid, cmd.version)
+            or cached[1] != (cmd.scope, cmd.sid, cmd.version, cmd.batch)
             or cmd.index >= len(cached[2])
         ):
             raise Failure(409, "selection_changed")

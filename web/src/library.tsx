@@ -1,13 +1,13 @@
 import { useState, useEffect, useRef } from "react";
 import { BrowserList, Preferences, type Prefs } from "./workspace";
-import { Reports, Albums, Progress } from "./reports";
-import { api, requestId, size, when, messages } from "./api";
+import { Reports, Albums } from "./reports";
+import { api, requestId, when, messages } from "./api";
 import { Panel, Button, notify } from "./ui";
 import { useMusicAccount } from "./account";
 import type { Snapshot } from "./api";
 import { RefreshCw, DatabaseBackup, ScanSearch } from "lucide-react";
 
-import { Audit, Cleanup, Differences, Download } from "./audit";
+import { Audit, Cleanup, Differences } from "./audit";
 import { Batch } from "./batch";
 import { Online } from "./online";
 import { Corrections } from "./corrections";
@@ -73,6 +73,7 @@ type Overview = {
   aliases: Record<string, string>;
   bound: string;
   metrics: number[];
+  lastEffectiveScan: number | null;
   recent?: {
     id: number;
     status: string;
@@ -320,20 +321,65 @@ export function Library({
     [target, focus] = useState(0),
     [reviewSid, reviewSong] = useState(""),
     [fromScan, origin] = useState(0);
-  const [range, setRange] = useState({ query: "", field: "" });
+  const [range, setRange] = useState({ query: "", field: "", change: "" });
   const memory = useRef(
     new Map<
       string,
       {
         page: number;
         q: string;
+        change: string;
         stage: string;
         source: string;
         missing: string;
+        score?: number;
+        completed?: boolean;
         scroll: number;
       }
     >(),
   );
+  const restored = useRef(false);
+  useEffect(() => {
+    if (!scope || !data || data.scope !== scope) return;
+    if (!restored.current) {
+      restored.current = true;
+      const saved = sessionStorage.getItem("musicTask");
+      if (saved) {
+        sessionStorage.removeItem("musicTask");
+        try {
+          const state = JSON.parse(saved);
+          if (
+            state.scope === scope &&
+            ["scan", "jobs", "batch", "inbox"].includes(state.tab) &&
+            Number.isSafeInteger(state.id)
+          ) {
+            if (state.filters) memory.current.set(state.key, state.filters);
+            focus(state.id);
+            B(state.tab);
+          }
+        } catch {
+          /* 忽略旧格式的浏览器状态。 */
+        }
+      }
+    }
+    function persist() {
+      if (!["scan", "jobs", "batch", "inbox"].includes(tab)) return;
+      const key =
+        scope + ":" + (tab === "scan" ? "scanDetail" : tab) + ":" + target;
+      sessionStorage.setItem(
+        "musicTask",
+        JSON.stringify({
+          scope,
+          tab,
+          id: target,
+          key,
+          filters: memory.current.get(key),
+        }),
+      );
+    }
+    window.addEventListener("pagehide", persist);
+    return () => window.removeEventListener("pagehide", persist);
+  }, [scope, data?.scope, tab, target]);
   const current = useRef(scope);
   current.current = scope;
   function open(view: string, id = 0, value = "") {
@@ -364,7 +410,11 @@ export function Library({
     }
     if (view === "fill") {
       const selection = value ? JSON.parse(value) : {};
-      setRange({ query: selection.q || "", field: selection.missing || "" });
+      setRange({
+        change: selection.change || "",
+        query: selection.q || "",
+        field: selection.missing || "",
+      });
       origin(id);
       I(selection.ids || []);
       B("批量补全");
@@ -388,6 +438,7 @@ export function Library({
   const submitId = useRef("");
   const seq = useRef(0);
   async function refresh(partition = scope) {
+    if (scope !== current.current && partition) return;
     const id = ++seq.current;
     try {
       const result = await call<Overview>("list", {
@@ -424,7 +475,7 @@ export function Library({
     const t = setTimeout(() => void refresh(), 200);
     const poll =
       data?.active ||
-      data?.recent?.dispatch === "等待" ||
+      data?.recent?.dispatch?.startsWith("等待") ||
       data?.recent?.fill === "运行中"
         ? setInterval(() => void refresh(), 2500)
         : undefined;
@@ -532,21 +583,23 @@ export function Library({
     setSample("");
     reset();
     S(r.scope);
-    if (["full", "incremental"].includes(action)) open("scan", r.id);
-    else B("扫描任务");
+    open("scan", r.id);
     await refresh(r.scope);
   }
-  async function control(action: string, name = "") {
+  async function control(action: string, name = "", tid = 0) {
     if (
       action === "restore" &&
       !confirm(
-        "恢复将替换所有分区，系统会先备份当前资料库。继续恢复 " + name + "？",
+        "恢复将替换所有资料库，包括封面、歌词和人工决定。系统会先备份当前资料库。继续恢复 " +
+          name +
+          "？",
       )
     )
       return;
     if (action === "cancel" && !confirm("取消扫描？已处理的资料会保留。"))
       return;
-    await call(action, { name, scope });
+    await call(action, { name, scope, tid });
+    if (current.current !== scope) return;
     notify("操作成功");
     if (action === "restore") {
       seq.current++;
@@ -561,11 +614,36 @@ export function Library({
       open("曲目");
       D(undefined);
       memory.current.clear();
+      sessionStorage.removeItem("musicTask");
       sessionStorage.removeItem("musicScope");
       S("");
       await refresh("");
     } else await refresh();
   }
+  const [reviewCounts, setCounts] = useState<{
+    albums: number;
+    conflicts: number;
+  }>();
+  const [countTick, recount] = useState(0);
+  const reviewing = ["inbox", "冲突复核", "专辑复核"].includes(tab);
+  useEffect(() => {
+    setCounts(undefined);
+    if (!reviewing || !scope) return;
+    let active = true;
+    api<{ albums: number; conflicts: number }>("library", {
+      action: "inboxCounts",
+      scope,
+    })
+      .then((r) => {
+        if (active) setCounts(r);
+      })
+      .catch((e) => {
+        if (active) notify(String(e));
+      });
+    return () => {
+      active = false;
+    };
+  }, [scope, reviewing, countTick]);
   const creds = music.fields;
   if (!data)
     return (
@@ -584,6 +662,7 @@ export function Library({
       ? "请填写极音乐账号和密码。"
       : "";
   const disabled = !!blocked;
+  const running = data.tasks.find((t) => ["运行中", "暂停"].includes(t.status));
   return (
     <div className="library">
       <div className="lib-bar lib-nav">
@@ -591,7 +670,9 @@ export function Library({
           <Button
             key={key}
             variant={
-              tab === key || (key === "jobs" && ["scan", "batch"].includes(tab))
+              tab === key ||
+              (key === "inbox" && reviewing) ||
+              (key === "jobs" && ["scan", "batch"].includes(tab))
                 ? "primary"
                 : "outline"
             }
@@ -662,10 +743,17 @@ export function Library({
         {tab === "曲目" && (
           <Button
             style={{ marginLeft: "auto" }}
-            onClick={() => open(data.active ? "扫描任务" : "start")}
+            disabled={data.active && !running}
+            onClick={() =>
+              data.active && running ? open("scan", running.id) : open("start")
+            }
           >
             <ScanSearch />
-            {data.active ? "查看进度" : "扫描乐库"}
+            {data.active
+              ? running
+                ? "查看进度"
+                : "其他资料库扫描中"
+              : "扫描乐库"}
           </Button>
         )}
       </div>
@@ -728,8 +816,8 @@ export function Library({
               variant="outline"
               disabled={!scope}
               onClick={() => {
-                if (!ids.length && !albumKey && data.recent)
-                  open("fill", data.recent.id);
+                if (!ids.length && !albumKey && data.lastEffectiveScan)
+                  open("fill", data.lastEffectiveScan);
                 else open("批量补全");
               }}
             >
@@ -737,7 +825,9 @@ export function Library({
                 ? "补全所选 " + ids.length
                 : albumKey
                   ? "补全整张专辑"
-                  : "手动补全"}
+                  : data.recent && !data.lastEffectiveScan
+                    ? "手动补全当前库"
+                    : "手动补全"}
             </Button>
             <Button variant="ghost" onClick={() => open("质量总览")}>
               质量总览
@@ -772,6 +862,7 @@ export function Library({
       )}
       {tab === "settings" && (
         <Preferences
+          key={scope}
           scope={scope}
           prefs={data.preferences}
           fields={fields}
@@ -803,11 +894,21 @@ export function Library({
               扫描后自动补全
             </label>
           </div>
+          <p>
+            本库默认{data.preferences.auto ? "开启" : "关闭"}
+            自动补全。此处的更改仅对本次扫描生效。
+          </p>
           {(auto ?? data.preferences.auto) && (
             <p>
-              将向 {data.preferences.sources.join("、") || "尚未配置的来源"}{" "}
-              发送匹配信息，仅在本地补齐{" "}
-              {data.preferences.fields.map((k) => fields[k]).join("、")}。
+              {data.preferences.sources.some((s) => s !== "caa")
+                ? "将向 " +
+                  data.preferences.sources
+                    .map((k) => data.preferences.sourceNames[k] || k)
+                    .join("、") +
+                  " 发送匹配信息，仅在本地补齐 " +
+                  data.preferences.fields.map((k) => fields[k]).join("、") +
+                  "。"
+                : "尚未启用检索来源，本次仅扫描。"}
               <Button variant="outline" onClick={() => open("在线补全")}>
                 设置来源
               </Button>
@@ -834,18 +935,26 @@ export function Library({
       )}
       {tab === "jobs" && (
         <div className="lib-bar">
-          {["扫描任务", "失败排查", "调查报告"].map((k) => (
-            <Button key={k} variant="outline" onClick={() => open(k)}>
-              {k}
-            </Button>
-          ))}
+          <Button variant="outline" onClick={() => open("扫描任务")}>
+            高级扫描
+          </Button>
+          <Button variant="ghost" onClick={() => open("调查报告")}>
+            跨任务报告
+          </Button>
         </div>
       )}
-      {tab === "inbox" && (
-        <div className="lib-bar">
-          {["冲突复核", "专辑复核"].map((k) => (
-            <Button key={k} variant="outline" onClick={() => open(k)}>
-              {k}
+      {reviewing && (
+        <div className="lib-bar review-tabs">
+          {["inbox", "冲突复核", "专辑复核"].map((k, i) => (
+            <Button
+              key={k}
+              variant={tab === k ? "primary" : "outline"}
+              onClick={() => open(k)}
+            >
+              {["补全复核", "原有冲突", "专辑归属"][i]} ·{" "}
+              {[data.metrics[3], reviewCounts?.conflicts, reviewCounts?.albums][
+                i
+              ] ?? "…"}
             </Button>
           ))}
         </div>
@@ -855,6 +964,8 @@ export function Library({
         tab === "albumList" ||
         tab === "inbox") && (
         <BrowserList
+          enabled={data.preferences.sources}
+          sourceNames={data.preferences.sourceNames}
           key={scope + tab + target}
           scope={scope}
           action={tab === "scan" ? "scanDetail" : tab}
@@ -864,6 +975,11 @@ export function Library({
           open={open}
           refresh={() => refresh()}
           active={data.active}
+          ready={music.ready}
+          authorize={creds}
+          control={(action, id) =>
+            action === "restart" ? run(action, id) : control(action, "", id)
+          }
           memory={memory.current}
         />
       )}
@@ -873,6 +989,7 @@ export function Library({
           key={scope + tab + target}
           seed={tab === "batch" ? target : 0}
           scan={fromScan}
+          scanChange={fromScan ? range.change : ""}
           scanQuery={fromScan ? range.query : ""}
           scanField={fromScan ? range.field : ""}
           selected={ids}
@@ -909,6 +1026,16 @@ export function Library({
           fields={fields}
         />
       )}
+      {["失败排查", "调查报告"].includes(tab) && !!initial && (
+        <Button variant="outline" onClick={() => open("scan", initial)}>
+          返回扫描详情 #{initial}
+        </Button>
+      )}
+      {tab === "batch" && (
+        <Button variant="outline" onClick={() => open("jobs")}>
+          返回任务记录
+        </Button>
+      )}
       {tab === "失败排查" && (
         <>
           <Panel title="重试授权">
@@ -921,7 +1048,11 @@ export function Library({
               <p role="status">
                 {blocked}
                 {data.active && (
-                  <Button variant="outline" onClick={() => B("扫描任务")}>
+                  <Button
+                    variant="outline"
+                    disabled={!running}
+                    onClick={() => running && open("scan", running.id)}
+                  >
                     查看扫描任务
                   </Button>
                 )}
@@ -1257,64 +1388,6 @@ export function Library({
               </Button>
             </div>
           </Panel>
-          <Panel title="最近任务">
-            {data.active && (
-              <div className="lib-bar">
-                {data.paused && (
-                  <p>
-                    任务已暂停。若刚保存过配置，请点击「继续」结束旧配置下的任务，再重新授权续扫。
-                  </p>
-                )}
-                {["pause", "resume", "cancel"].map((a, i) => (
-                  <Button key={a} variant="outline" job={() => control(a)}>
-                    {["暂停", "继续", "取消"][i]}
-                  </Button>
-                ))}
-              </div>
-            )}
-            {!data.tasks.length && <p>暂无任务</p>}
-            {data.tasks.map((t) => (
-              <div key={t.id} className="lib-task">
-                <strong>
-                  {kinds[t.kind]} · {t.status}
-                </strong>
-                　{when(t.started)}　已处理 {t.done} 首 · 文件读取量{" "}
-                {size(t.bytes)}　{explain(t.error)}
-                {t.error === "config_changed" && (
-                  <p>
-                    配置已变更。若还有待处理曲目，请使用同一账号点击「重新授权续扫」。已失败曲目可在任务结束后单独重试。
-                  </p>
-                )}
-                {["tags", "probe", "companions"].includes(t.kind) && (
-                  <Progress rows={t.progress} />
-                )}
-                {["失败", "中断", "已取消"].includes(t.status) &&
-                  t.progress.some((r) => r.state === "待处理") && (
-                    <Button
-                      disabled={disabled}
-                      job={() => run("restart", t.id)}
-                    >
-                      重新授权续扫
-                    </Button>
-                  )}
-                <Button
-                  variant="outline"
-                  onClick={() => {
-                    Init(t.id);
-                    B("失败排查");
-                  }}
-                >
-                  参数与阶段明细 #{t.id}
-                </Button>
-                {!!t.progress.length && (
-                  <div className="lib-bar">
-                    完整任务明细 #{t.id}
-                    <Download query={{ scope, tid: t.id, name: "task" }} />
-                  </div>
-                )}
-              </div>
-            ))}
-          </Panel>
         </>
       )}
       {tab === "调查报告" && (
@@ -1328,7 +1401,13 @@ export function Library({
           sources={sources}
         />
       )}
-      {tab === "专辑复核" && <Albums key={scope} scope={scope} />}
+      {tab === "专辑复核" && (
+        <Albums
+          key={scope}
+          scope={scope}
+          changed={() => recount((n) => n + 1)}
+        />
+      )}
       {tab === "资料库维护" && (
         <Cleanup
           key={scope}

@@ -193,17 +193,25 @@ def _duplicate_tasks(db, rows):
 
 def cleanup(db, cmd, cat):
     """仅回收已结案的历史快照，保留当前资料、有效关联和重试链。"""
+    candidates = db.execute(
+        """SELECT t.id,t.started,t.status,CASE
+        WHEN t.status NOT IN ('完成','部分失败','已取消','失败') THEN '扫描仍在进行或可恢复'
+        WHEN EXISTS(SELECT 1 FROM work x WHERE x.task=t.id AND x.state='待处理') THEN '仍有待执行曲目'
+        WHEN EXISTS(SELECT 1 FROM retry_links WHERE parent=t.id) THEN '重试任务依赖'
+        WHEN EXISTS(SELECT 1 FROM scan_dispatch WHERE scan=t.id AND state IN ('等待','等待来源')) THEN '等待自动补全'
+        WHEN EXISTS(SELECT 1 FROM scan_links l JOIN batches b ON b.id=l.batch WHERE scan=t.id AND b.state IN ('运行中','暂停','中断')) THEN '关联补全未结束'
+        WHEN EXISTS(SELECT 1 FROM scan_links l JOIN batch_items i ON i.batch=l.batch WHERE scan=t.id AND i.state='待复核') THEN '仍有待复核歌曲'
+        END reason FROM tasks t WHERE t.scope=? AND (?=0 OR t.id=?) AND (?=0 OR t.started<?) ORDER BY t.id""",
+        (cmd.scope, cmd.tid, cmd.tid, cmd.before, cmd.before),
+    ).fetchall()
+    protected = [
+        dict(id=r["id"], reason=r["reason"]) for r in candidates if r["reason"]
+    ]
+    eligible = [r["id"] for r in candidates if not r["reason"]]
     rows = db.execute(
         """SELECT t.id,t.started,t.status,count(w.sid) n,coalesce(sum(length(cast(w.evidence AS blob))+length(cast(w.errors AS blob))+coalesce(length(cast(w.frozen AS blob)),0)),0) bytes
-    FROM tasks t LEFT JOIN work w ON t.id=w.task WHERE t.scope=? AND t.status IN ('完成','部分失败','已取消','失败')
-    AND (?=0 OR t.id=?) AND (?=0 OR t.started<?)
-    AND NOT EXISTS(SELECT 1 FROM work x WHERE x.task=t.id AND x.state='待处理')
-    AND NOT EXISTS(SELECT 1 FROM retry_links WHERE parent=t.id)
-    AND NOT EXISTS(SELECT 1 FROM scan_dispatch WHERE scan=t.id AND state IN ('等待','等待来源'))
-    AND NOT EXISTS(SELECT 1 FROM scan_links l JOIN batches b ON b.id=l.batch WHERE scan=t.id AND
-        (b.state IN ('运行中','暂停','中断') OR EXISTS(SELECT 1 FROM batch_items WHERE batch=b.id AND state='待复核')))
-    GROUP BY t.id ORDER BY t.id""",
-        (cmd.scope, cmd.tid, cmd.tid, cmd.before, cmd.before),
+        FROM tasks t LEFT JOIN work w ON t.id=w.task WHERE t.id IN (SELECT value FROM json_each(?)) GROUP BY t.id ORDER BY t.id""",
+        (json.dumps(eligible),),
     ).fetchall()
     if cmd.duplicates_only:
         rows = _duplicate_tasks(db, rows)
@@ -218,6 +226,7 @@ def cleanup(db, cmd, cat):
     )
     info = {
         "ids": ids,
+        "protected": protected,
         "duplicates": sum(r["n"] for r in rows) if cmd.duplicates_only else duplicates,
         "bytes": sum(r["bytes"] for r in rows),
         "token": token,

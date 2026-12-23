@@ -82,7 +82,7 @@ def test_v2_backup_and_restore(cat):
         db.execute("INSERT INTO tracks(scope,sid,summary) VALUES('a','old','{}')")
         db.execute("INSERT INTO tasks(kind,scope) VALUES('probe','a')")
     result = cat.run(cat.overview, "a", "", "", False, 0)
-    assert result["version"] == 9 and len(result["backups"]) == 1
+    assert result["version"] == 10 and len(result["backups"]) == 1
     with pytest.raises(Failure):
         cat.run(inv.analyze, library.Command(action="report", scope="a", latest=True))
     cat.run(catalog._put, "a", "2", "getSong", {"title": "new"})

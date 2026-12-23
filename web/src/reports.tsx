@@ -396,7 +396,13 @@ const describe = (v: Info) =>
     .filter(Boolean)
     .join(" · ");
 /** 只对显式确认的单曲改变资料库内的专辑归属。 */
-export function Albums({ scope }: { scope: string }) {
+export function Albums({
+  scope,
+  changed,
+}: {
+  scope: string;
+  changed: () => void;
+}) {
   const [result, R] = useState<{ total: number; items: Album[] }>(),
     [page, P] = useState(0);
   async function load(n = 0) {
@@ -405,6 +411,7 @@ export function Albums({ scope }: { scope: string }) {
   }
   async function decide(tid: number, name: string, accept: boolean) {
     await api("library", { action: "decide", scope, tid, name, accept });
+    changed();
     notify("已保存归属决定");
     await load(page);
   }

@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from "react";
 import { Replay } from "./replay";
-import { api, messages, requestId } from "./api";
+import { api, messages, requestId, when } from "./api";
 import { Button, Panel, notify } from "./ui";
 import { Song, keys, type Source } from "./online";
 
@@ -24,12 +24,19 @@ type View = {
   retries: number[];
   scans: number[];
   atReview: number;
-  jobs: { id: number; state: string; stamp: number; reason: string }[];
+  jobs: {
+    id: number;
+    state: string;
+    stamp: number;
+    ended: number;
+    reason: string;
+  }[];
   batch: number;
   counts: Record<string, number>;
   items: Item[];
   more: boolean;
   options: {
+    dispatch?: boolean;
     parent?: number;
     retryOf?: number;
     scan?: number;
@@ -43,6 +50,7 @@ type Preview = {
   request_id: string;
   total: number;
   pending: number;
+  skipped: Record<string, number>;
   counts: Record<string, number>;
   token: string;
   sources: string[];
@@ -64,6 +72,7 @@ export function Batch({
   seed = 0,
   scan = 0,
   scanQuery = "",
+  scanChange = "",
   scanField = "",
   selected = [],
   album = "",
@@ -74,6 +83,7 @@ export function Batch({
   seed?: number;
   scan?: number;
   scanQuery?: string;
+  scanChange?: string;
   scanField?: string;
   selected?: string[];
   album?: string;
@@ -92,6 +102,7 @@ export function Batch({
       album,
       scan,
       scan_query: scanQuery,
+      scan_change: scanChange,
       scan_field: scanField,
       selected: !!selected.length,
       ids: selected,
@@ -103,7 +114,17 @@ export function Batch({
     [preview, V] = useState<Preview>(),
     [view, D] = useState<View>(),
     [batch, B] = useState(seed),
-    [filters, F] = useState(initial),
+    [filters, F] = useState<typeof initial>(() => {
+      if (!seed) return initial;
+      const key = "batchFilters:" + scope + ":" + seed;
+      try {
+        const stored = sessionStorage.getItem(key);
+        sessionStorage.removeItem(key);
+        return stored ? JSON.parse(stored) : initial;
+      } catch {
+        return initial;
+      }
+    }),
     [picked, pick] = useState<string[]>([]),
     [review, R] = useState<Item | undefined>(
       reviewSid
@@ -138,6 +159,12 @@ export function Batch({
   }, [scope]);
   useEffect(() => {
     if (!scope || !seed) return;
+    const persist = () =>
+      sessionStorage.setItem(
+        "batchFilters:" + scope + ":" + seed,
+        JSON.stringify(filters),
+      );
+    window.addEventListener("pagehide", persist);
     let timer: number;
     const id = ++serial.current;
     async function refresh() {
@@ -146,7 +173,7 @@ export function Batch({
         if (id !== serial.current) return;
         D(v);
         E("");
-        if (v.jobs.some((j) => j.state === "运行中"))
+        if (v.jobs.some((j) => j.id === batch && j.state === "运行中"))
           timer = window.setTimeout(refresh, 2000);
       } catch (e) {
         if (id === serial.current) E(String(e));
@@ -154,6 +181,7 @@ export function Batch({
     }
     refresh();
     return () => {
+      window.removeEventListener("pagehide", persist);
       serial.current++;
       clearTimeout(timer);
     };
@@ -196,16 +224,31 @@ export function Batch({
   const closed = job && ["完成", "已取消"].includes(job.state);
   async function control(action: string, sid = "") {
     if (!job) return;
-    if (
-      action === "rollback" &&
-      !confirm(
-        "回退批次 #" + job.id + " 的自动写入？后续人工修订和锁定值会保留。",
+    let token = "";
+    if (action === "rollback") {
+      const plan = await call("rollbackPreview", { batch: job.id });
+      const reasons = Object.entries(plan.reasons)
+        .map(([k, n]) => k + " " + n + " 项")
+        .join("，");
+      if (
+        !confirm(
+          "批次 #" +
+            job.id +
+            " 写入 " +
+            plan.total +
+            " 项，可回退 " +
+            plan.allowed +
+            " 项。" +
+            reasons +
+            "\n确认回退并结束该批次？",
+        )
       )
-    )
-      return;
+        return;
+      token = plan.token;
+    }
     if (action === "cancel" && !confirm("取消剩余任务？已写入的字段会保留。"))
       return;
-    const res = await call(action, { batch: job.id, sid, linked: true });
+    const res = await call(action, { batch: job.id, sid, linked: true, token });
     if (action === "retry") {
       open("batch", res.batch);
       return;
@@ -235,7 +278,7 @@ export function Batch({
           {!!params.scan && (
             <p>
               限定扫描 #{params.scan} 的缺失项 {params.scan_query}{" "}
-              {fields[params.scan_field]}{" "}
+              {params.scan_change} {fields[params.scan_field]}{" "}
               <Button variant="outline" onClick={() => change({ scan: 0 })}>
                 切换到当前库
               </Button>
@@ -371,7 +414,10 @@ export function Batch({
             </label>
             <Button
               disabled={
-                !params.fields.length || params.delay < 1 || params.delay > 60
+                (params.selected && !params.ids.length) ||
+                !params.fields.length ||
+                params.delay < 1 ||
+                params.delay > 60
               }
               job={async () => {
                 const id = ++previewSeq.current;
@@ -392,6 +438,11 @@ export function Batch({
               <p>
                 {Object.entries(preview.counts)
                   .map(([k, v]) => fields[k] + " " + v)
+                  .join(" · ")}
+              </p>
+              <p>
+                {Object.entries(preview.skipped)
+                  .map(([k, n]) => k + " " + n + " 首")
                   .join(" · ")}
               </p>
               <p>
@@ -438,6 +489,16 @@ export function Batch({
           ) : (
             <>
               <div className="lib-bar">
+                <span>
+                  {when(job.stamp)} {job.ended && "至 " + when(job.ended)} ·{" "}
+                  {view.options.retryOf
+                    ? "失败重试"
+                    : view.options.parent
+                      ? "候选重评"
+                      : view.options.dispatch
+                        ? "扫描后自动补全"
+                        : "手动补全"}
+                </span>
                 {view.scans.map((id) => (
                   <Button
                     key={id}
@@ -520,7 +581,7 @@ export function Batch({
                   count={counts["待复核"] || 0}
                   fields={fields}
                   name={name}
-                  onStart={select}
+                  onStart={(id) => open("batch", id)}
                   ids={picked}
                   clear={() => pick([])}
                 />
@@ -653,9 +714,12 @@ export function Batch({
           sid={review.sid}
           sources={sources}
           fields={fields}
-          batch={review.state === "待复核" ? job.id : undefined}
+          batch={
+            ["待复核", "已复核"].includes(review.state) ? job.id : undefined
+          }
           refresh={async () => {
             change({});
+            changed();
             update((x) => x + 1);
           }}
           complete={

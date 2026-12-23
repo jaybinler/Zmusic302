@@ -144,7 +144,9 @@ def snapshot(db, scope, sid):
         current[k] = r["id"]
         base[k] = r["content"] or r["value"]
         proof = json.loads(r["evidence"])
-        source = proof.get("coverSource") if k == "coverArt" else proof["source"]
+        source = (proof.get("coverSource") if k == "coverArt" else None) or proof[
+            "source"
+        ]
         origins[k] = (
             r["decision"]
             + " · "
@@ -231,6 +233,16 @@ def commit(db, cmd, row, decision):
     if cmd.version != state["version"]:
         raise Failure(409, "selection_changed")
     tid = state["track"]
+    if cmd.batch and decision == "确认":
+        required = {row["source"]}
+        if "coverArt" in cmd.fields and row.get("coverSource"):
+            required.add(row["coverSource"])
+        enabled = {
+            r[0]
+            for r in db.execute("SELECT source FROM online_sources WHERE enabled=1")
+        }
+        if not required <= enabled:
+            raise Failure(409, "source_disabled")
     if not cmd.fields or len(set(cmd.fields)) != len(cmd.fields):
         raise Failure(400, "invalid_input")
     for k in cmd.fields:
@@ -258,6 +270,14 @@ def commit(db, cmd, row, decision):
             raise Failure(409, "selection_changed")
         value, ref = None, None
         proof = {a: b for a, b in row.items() if a not in ("lyrics", "coverArt")}
+        if cmd.batch:
+            proof["reviewBatch"] = cmd.batch
+        if decision == "自动":
+            proof["trackIdentity"] = digest(
+                db.execute("SELECT identity FROM tracks WHERE id=?", (tid,)).fetchone()[
+                    0
+                ]
+            )
         if decision in ("撤销", "批次回退"):
             dest = db.execute(
                 "SELECT previous FROM online_events WHERE id=? AND track=? AND field=?",
@@ -301,4 +321,9 @@ def commit(db, cmd, row, decision):
             )
         else:
             db.execute("DELETE FROM online_current WHERE track=? AND field=?", (tid, k))
-    return snapshot(db, cmd.scope, cmd.sid)
+    after = snapshot(db, cmd.scope, cmd.sid)
+    if cmd.batch and decision in ("确认", "编辑", "锁定", "拒绝"):
+        from .followup import record
+
+        record(db, cmd, after, decision, cmd.fields)
+    return after

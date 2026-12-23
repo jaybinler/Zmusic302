@@ -138,7 +138,12 @@ def plan(db, cmd):
             skipped["记录已变化"] += 1
             continue
         targets = _remaining(
-            snap, [k for k in json.loads(i["fields"]) if k in opt["fields"]]
+            snap,
+            [
+                k
+                for k in json.loads(i["remaining"] or i["fields"])
+                if k in opt["fields"]
+            ],
         )
         if not targets:
             skipped["无可补缺项或已保护"] += 1
