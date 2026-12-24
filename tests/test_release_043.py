@@ -237,6 +237,6 @@ def test_rate_isolation(tmp_path, monkeypatch):
                 await app.execute(BatchRequest(action="view", scope="a", batch=bid))
             )["counts"] == {"成功": 1}
             await app.execute(BatchRequest(action="rollback", scope="a", batch=bid))
-        assert calls.count(("lrc", "Happy Loving 0 甲")) == 2 and len(calls) == 3
+        assert calls.count(("lrc", "Happy Loving 0 甲")) == 2 and len(calls) == 2
 
     asyncio.run(flow())

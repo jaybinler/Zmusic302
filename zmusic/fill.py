@@ -17,6 +17,7 @@ ITEMS = """WITH live AS (
  WHEN b.state='已回退' THEN '已回退'
  WHEN EXISTS(SELECT 1 FROM fill_metrics f JOIN batches child ON child.id=f.batch
  WHERE f.parent=i.batch AND f.track=i.track AND child.state!='已回退') THEN '已转交'
+ WHEN m.route='等待重试' AND (b.state='已取消' OR NOT EXISTS(SELECT 1 FROM fill_diagnostics d WHERE d.batch=i.batch AND d.track=i.track AND d.due IS NOT NULL)) THEN '重试已结束'
  ELSE coalesce(m.route,i.state) END AS route
  FROM batch_items i JOIN batches b ON b.id=i.batch
  LEFT JOIN fill_metrics m ON i.batch=m.batch AND i.track=m.track)

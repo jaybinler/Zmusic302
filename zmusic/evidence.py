@@ -1,6 +1,8 @@
 """仅复用同发行的专辑证据，资源比较不更改原始内容。"""
 
 import json
+import re
+import unicodedata
 from collections import defaultdict
 
 from . import quality
@@ -19,8 +21,8 @@ def credits(db, batch):
     groups = defaultdict(lambda: defaultdict(dict))
     for (raw,) in db.execute(
         """SELECT i.candidates FROM batch_items i JOIN tracks t ON t.id=i.track
-      WHERE i.batch=? AND t.review=0 AND i.state IN ('成功','待复核','已复核')""",
-        (batch,),
+      WHERE i.batch IN (SELECT value FROM json_each(?)) AND t.review=0 AND i.state IN ('成功','待复核','已复核')""",
+        (json.dumps(batch if isinstance(batch, list) else [batch]),),
     ):
         for row in json.loads(raw):
             if (
@@ -59,10 +61,48 @@ def apply(rows, index):
     return rows
 
 
+def _lines(text):
+    result = []
+    for line in text.splitlines():
+        line = unicodedata.normalize("NFKC", line.strip())
+        if not line or re.fullmatch(r"\[(?:ti|ar|al|by|offset):[^]]*\]", line, re.I):
+            continue
+        m = re.fullmatch(r"\[(\d{1,3}):([0-5]\d)(?:[.:](\d{1,3}))?\]([^\[\]]+)", line)
+        if not m:
+            return []
+        body = re.sub(r"[\s,，.。!?！？、…]+", "", m[4]).casefold()
+        if not body:
+            return []
+        result.append(
+            (
+                body,
+                int(m[1]) * 60000 + int(m[2]) * 1000 + int(((m[3] or "") + "000")[:3]),
+            )
+        )
+    return result
+
+
+def _same_timeline(values):
+    lines = [_lines(v) for v in values]
+    if not lines or len(lines[0]) < 3 or len({len(v) for v in lines}) != 1:
+        return False
+    for group in zip(*lines):
+        stamps = [t for _, t in group]
+        if len({s for s, _ in group}) != 1 or max(stamps) - min(stamps) > 300:
+            return False
+    for row in lines[1:]:
+        delta = [a[1] - b[1] for a, b in zip(lines[0], row)]
+        if max(delta) - min(delta) > 100:
+            return False
+    return True
+
+
 def equivalent(field, values):
     """合并相同正文和时间轴，或经校验且视觉近似的同版封面。"""
     if field == "lyrics":
-        return len({tuple(quality.lyric_signature(v)) for v in values}) == 1
+        return len(
+            {tuple(quality.lyric_signature(v)) for v in values}
+        ) == 1 or _same_timeline(values)
     if field != "coverArt":
         return False
     samples = [group[0].get("coverPixels", "") for group in values.values()]

@@ -3,8 +3,10 @@ import { api } from "./api";
 import { Button } from "./ui";
 import { keys } from "./online";
 
+import { Series, type Totals } from "./series";
 type Counts = Record<string, number>;
 type Summary = {
+  manual?: boolean;
   fields: Record<string, Counts>;
   outcomes: Counts;
   reasons: Counts;
@@ -47,7 +49,8 @@ export function Mode({
   );
 }
 const errors: CountsLabel = {
-  source_rate: "限流或暂不可用",
+  source_rate: "请求限流",
+  source_unavailable: "服务暂不可用",
   source_cooling: "暂时退避",
   source_restricted: "访问受限",
   timeout: "超时",
@@ -240,14 +243,20 @@ function Numbers({
             <tr>
               <th>字段</th>
               <th>目标</th>
-              <th>{forecast ? "离线可采纳" : "自动写入"}</th>
+              <th>
+                {forecast
+                  ? "离线可采纳"
+                  : data.manual
+                    ? "人工采纳"
+                    : "自动写入"}
+              </th>
               {forecast ? (
                 <>
                   <th>仍有疑问</th>
                   <th>无可用值</th>
                 </>
               ) : (
-                <th>未自动写入</th>
+                <th>{data.manual ? "未采纳" : "未自动写入"}</th>
               )}
             </tr>
           </thead>
@@ -306,7 +315,10 @@ export function Replay({
   ids: string[];
   clear: () => void;
 }) {
-  const [report, setReport] = useState<Report>(),
+  const [series, totals] = useState<Totals>(),
+    [joint, link] = useState(false),
+    [album, allow] = useState(false),
+    [report, setReport] = useState<Report>(),
     [preview, setPreview] = useState<Preview>(),
     [mode, setMode] = useState("smart"),
     [search, setSearch] = useState(false),
@@ -319,6 +331,8 @@ export function Replay({
     batch,
     scope,
     count,
+    joint,
+    album,
     ids,
     targets,
     resources,
@@ -331,6 +345,13 @@ export function Replay({
   }, [fingerprint]);
   useEffect(() => {
     let live = true;
+    api<Totals>("batch", { scope, batch, action: "series" })
+      .then((r) => {
+        if (live) totals(r);
+      })
+      .catch((e) => {
+        if (live) setError(String(e));
+      });
     api<Report>("batch", { scope, batch, action: "report" })
       .then((r) => {
         if (live) setReport(r);
@@ -342,7 +363,21 @@ export function Replay({
       live = false;
     };
   }, [batch, scope, count]);
-  const args = { scope, batch, ids, fields: targets, resources, mode, search };
+  const linked = joint && !ids.length;
+  const total = series
+    ? Object.values(series.routes).reduce((a, b) => a + b, 0)
+    : 0;
+  const args = {
+    scope,
+    batch,
+    ids,
+    joint: linked,
+    album_search: search && album && mode !== "strict",
+    fields: targets,
+    resources,
+    mode,
+    search,
+  };
   const apply = async () => {
     if (
       !preview ||
@@ -351,7 +386,8 @@ export function Replay({
           preview.pending +
           " 首曲目执行高置信度补缺。" +
           (search
-            ? "未解决项将向已启用的原来源发送曲名和歌手。"
+            ? "未解决项将向已启用的原来源发送曲名和歌手。" +
+              (args.album_search ? "同时发送专辑名。" : "")
             : resources
               ? "最多为 " + preview.lookups + " 首按标识补取详情。"
               : "全程离线。") +
@@ -382,18 +418,35 @@ export function Replay({
             {report.outcomes["未补全"] || 0}
           </summary>
           <p>
-            按本批次目标字段和自动写入记录统计，不含后续人工操作或回退。没有目标字段的记录不计入。
+            按本批次目标字段和{report.manual ? "人工采纳" : "自动写入"}
+            记录统计，不含后续人工操作或回退。没有目标字段的记录不计入。
           </p>
           <Diagnosis batch={batch} data={report} labels={fields} name={name} />
           <Numbers data={report} labels={fields} />
         </details>
       )}
-      {count > 0 && (
+      {series && (
+        <Series {...{ data: series, batch, scope, fields, name, onStart }} />
+      )}
+      {(count > 0 || total > 0) && (
         <>
           <h3>重评已有候选</h3>
+          {series && series.batches.length > 1 && (
+            <label>
+              <input
+                type="checkbox"
+                checked={linked}
+                disabled={busy || !!ids.length}
+                onChange={(e) => link(e.target.checked)}
+              />{" "}
+              联合重评关联批次（去重后 {total} 首，勾选曲目时仅处理本批）
+            </label>
+          )}
           <p>
             来源批次 #{batch} ·{" "}
-            {ids.length ? "已勾选 " + ids.length : "全部未决 " + count}{" "}
+            {ids.length
+              ? "已勾选 " + ids.length
+              : "全部未决 " + (linked ? total : count)}{" "}
             首。仅处理仍缺失且未受保护的字段。下方列表筛选不改变范围，可勾选曲目缩小范围。
           </p>
           <div className="lib-bar">
@@ -409,6 +462,17 @@ export function Replay({
             </label>
           </div>
           <div className="lib-bar">
+            {search && mode !== "strict" && (
+              <label>
+                <input
+                  type="checkbox"
+                  checked={album}
+                  disabled={busy}
+                  onChange={(e) => allow(e.target.checked)}
+                />{" "}
+                允许向已启用的网易云和 QQ 音乐发送专辑名核对曲目
+              </label>
+            )}
             {keys.map((k) => (
               <label key={k}>
                 <input
@@ -447,7 +511,7 @@ export function Replay({
               </Button>
             )}
             <Button
-              disabled={busy || !targets.length}
+              disabled={busy || !targets.length || !(linked ? total : count)}
               job={async () => {
                 const id = ++seq.current;
                 setBusy(true);

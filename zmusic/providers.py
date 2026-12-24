@@ -25,7 +25,7 @@ SOURCES = {
     "tencent": ("腾讯云音速达", "授权曲库检索、歌手、专辑、时长"),
 }
 KEY_FILE = Path("/run/secrets/yinsuda.json")
-UA = "ZMusic302/0.4.9 ( https://github.com/jaybinler/Zmusic302 )"
+UA = "ZMusic302/0.4.10 ( https://github.com/jaybinler/Zmusic302 )"
 UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
 LIMIT = 2 * 1024**2
 
@@ -217,13 +217,21 @@ async def fetch(src, query, timeout):
                         continue
                     if response.status_code == 404:
                         return []
-                    if response.status_code in (401, 403, 429, 503):
-                        raise Failure(
+                    if response.status_code in (429, 503):
+                        from .health import retry_after
+
+                        failure = Failure(
                             502,
-                            "source_credentials"
-                            if response.status_code in (401, 403)
-                            else "source_rate",
+                            "source_rate"
+                            if response.status_code == 429
+                            else "source_unavailable",
                         )
+                        failure.retry_after = retry_after(
+                            response.headers.get("retry-after", "")
+                        )
+                        raise failure
+                    if response.status_code in (401, 403):
+                        raise Failure(502, "source_credentials")
                     if (
                         response.status_code != 200
                         or response.headers.get("content-encoding", "identity")

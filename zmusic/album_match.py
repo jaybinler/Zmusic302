@@ -1,0 +1,297 @@
+"""以资料库分区内的专辑标识聚合，仅共享明确的发行信息。"""
+
+import base64
+import json
+import re
+from collections import defaultdict
+
+from . import companions, matching, quality, rules
+from .settings import Failure
+from .storage import digest
+
+SHARED = ("album", "albumArtist", "year", "coverArt")
+POSITIONS = {"discNumber", "track"}
+
+
+def comparable(local, row):
+    """有碟号标记时必须与候选碟号一致，比较后保留原始专辑名。"""
+    orig = row.get("album", "")
+    base = dict(local)
+    candidate = dict(row)
+    for s in (base, candidate):
+        raw = s.get("album", "")
+        m = re.search(r"(?i)\s*[-_（( ](?:cd|disc)\s*(\d+)[)）]?\s*$", raw)
+        if (
+            m
+            and str(row.get("discNumber")) == str(int(m[1]))
+            and (
+                not local.get("discNumber")
+                or str(local["discNumber"]) == str(int(m[1]))
+            )
+        ):
+            s["album"] = raw[: m.start()].strip()
+    result = matching.assess(base, candidate)
+    if orig:
+        result["album"] = orig
+    return result
+
+
+def norm(k, v):
+    """仅清理比较值，不改写原标签。"""
+    if k == "album":
+        v = re.sub(r"(?i)\s*[-_（( ](?:cd|disc)\s*\d+[)）]?\s*$", "", v)
+    return quality.normalize(k, v)[0]
+
+
+def title(v, artist):
+    """移除已知歌手前缀与音质描述，保留版本标记。"""
+    v = re.sub(
+        r"(?i)[（(【\[](高品质|无损音质|无损|HQ|SQ|320kbps)[)）】\]]\s*$", "", v
+    ).strip()
+    prefix, sep, rest = v.partition(" - ")
+    if sep and artist and rest and norm("artist", prefix) == norm("artist", artist):
+        return rest.strip()
+    return v
+
+
+class Book:
+    """本次任务内的原始专辑目录，自动写入不能作为新一轮独立证据。"""
+
+    def __init__(self, db, scope, subset=None):
+        restrict = " AND t.id IN (SELECT value FROM json_each(?))" if subset else ""
+        args = (scope, json.dumps(list(subset))) if subset else (scope,)
+        self.stable = set()
+        self.groups = defaultdict(dict)
+        self.track = {}
+        self.values = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
+        self.remote = {}
+        for tid, raw, original, detail, art in db.execute(
+            """SELECT t.id,t.summary,r.value,d.value,coalesce(a.preview,c.preview)
+        FROM tracks t JOIN observations d ON d.track=t.id AND d.verified=1 AND d.source='getSong'
+        LEFT JOIN observations r ON r.track=t.id AND r.verified=1 AND r.source='原曲'
+        LEFT JOIN assets a ON a.track=t.id AND r.track IS NOT NULL
+        LEFT JOIN covers c ON c.track=t.id
+        WHERE t.scope=? AND t.review=0"""
+            + restrict,
+            args,
+        ):
+            song = json.loads(raw or "{}")
+            base = json.loads(original or "{}")
+            detail = json.loads(detail)
+            aid = detail.get("albumId") or song.get("albumId")
+            if not aid or aid == "0":
+                if song.get("album") and song.get("artist"):
+                    key = digest(
+                        scope,
+                        "search",
+                        norm("album", song["album"]),
+                        norm("artist", song["artist"]),
+                    )
+                    self.track[tid] = key
+                    self.groups[key][tid] = song
+                continue
+            if base.get("albumId") and base["albumId"] != aid:
+                continue
+            group = digest(scope, aid)
+            self.stable.add(group)
+            self.groups[group][tid] = song
+            self.track[tid] = group
+            for k in SHARED:
+                seen = set()
+                for data in (base, detail):
+                    v = art if k == "coverArt" else data.get(k)
+                    if not v or v in seen:
+                        continue
+                    seen.add(v)
+                    self._add(group, tid, k, v, False)
+        for tid, k, v in db.execute(
+            """SELECT e.track,e.field,coalesce(e.value,r.content) FROM online_current c
+        JOIN online_events e ON e.id=c.event JOIN tracks t ON t.id=c.track LEFT JOIN online_resources r ON r.hash=e.resource
+        WHERE t.scope=? AND t.review=0 AND e.decision IN ('确认','编辑','专辑确认') AND e.field IN ('album','albumArtist','year','coverArt')"""
+            + restrict,
+            args,
+        ):
+            if tid in self.track and k in SHARED and v:
+                self._add(self.track[tid], tid, k, v, True)
+
+    def _add(self, group, tid, k, v, confirmed):
+        if k == "year" and rules.validity(k, v) != "有效":
+            return
+        if k == "coverArt":
+            if (
+                not isinstance(v, str)
+                or len(v) > 2000000
+                or not re.match(r"^data:image/(?:jpeg|png|webp|gif);base64,", v)
+            ):
+                return
+            try:
+                if not companions.image_ok(
+                    base64.b64decode(v.partition(",")[2], validate=True)
+                ):
+                    return
+            except ValueError:
+                return
+        key = digest(v) if k == "coverArt" else norm(k, v)
+        if key:
+            entries = self.values[group][k][key]
+            entries.append((tid, entries[0][1] if entries else v, confirmed))
+
+    def select(self, snap, targets):
+        """相同稳定 ID、专辑名称和年份无冲突，需两首独立原始曲目或人工确认。"""
+        tid = snap["track"]
+        group = self.track.get(tid)
+        if group not in self.stable:
+            return {}
+        local = snap["local"]
+        vals = self.values[group]
+        for k in ("album", "year", "albumArtist"):
+            if (
+                len(vals[k]) > 1
+                or local.get(k)
+                and vals[k]
+                and norm(k, local[k]) not in vals[k]
+            ):
+                return {}
+        if len(vals["album"]) != 1:
+            return {}
+        out = {}
+        for k in SHARED:
+            if k == "album" and len({r[1] for v in vals[k].values() for r in v}) > 1:
+                continue
+            if (
+                k not in targets
+                or len(vals[k]) != 1
+                or k not in local["missing"]
+                or local.get(k)
+                or k in local["manual"]
+            ):
+                continue
+            refs = [r for r in next(iter(vals[k].values())) if r[0] != tid]
+            if len({r[0] for r in refs}) < 2 and not any(r[2] for r in refs):
+                continue
+            out[k] = {
+                "id": group,
+                "source": "library",
+                "blocked": {},
+                k: refs[0][1],
+                "peerCount": len({r[0] for r in refs}),
+            }
+        return out
+
+    async def lookup(self, online, cmd, snap, prefs, gaps):
+        """按专辑查询，最多核实每来源两个发行版本，缓存仅对本任务生效。"""
+        tid = snap["track"]
+        key = self.track.get(tid)
+        if (
+            not key
+            or not set(gaps).intersection((*SHARED, *POSITIONS))
+            or len(self.groups[key]) < 2
+        ):
+            return [], {}
+        local = snap["local"]
+        album = local.get("album", "")
+        if (
+            not album
+            or not local.get("artist")
+            or len(album) > 128
+            or re.search(
+                r"(?i)[\\:/?=&\x00-\x1f]|token|cookie|password|authorization", album
+            )
+        ):
+            return [], {}
+        if key not in self.remote:
+            matches = defaultdict(list)
+            errors = {}
+            for src in ("netease", "qq"):
+                if src not in prefs:
+                    continue
+                try:
+                    results = await online._read(cmd, src, {"albumSearch": album})
+                    exact = {
+                        r["id"]
+                        for r in results
+                        if norm("album", r["title"]) == norm("album", album)
+                    }
+                    if len(exact) > 2:
+                        continue
+                    for release in sorted(exact):
+                        items = await online._read(
+                            cmd,
+                            src,
+                            {"albumLookup": release, "positions": True, "art": True},
+                        )
+                        if not items or items[0]["id"] != release:
+                            continue
+                        rated = compare(self.groups[key], items)
+                        for t, r in rated.items():
+                            matches[t].append(r)
+                except Failure as exc:
+                    if exc.code == "source_disabled":
+                        raise
+                    errors[src] = exc.code
+            if len(self.remote) >= 6:
+                self.remote.pop(next(iter(self.remote)))
+            self.remote[key] = matches, errors
+        matches, errors = self.remote[key]
+        return matches.get(tid, []), dict(errors)
+
+
+def compare(songs, items):
+    """以曲名唯一映射、艺人、时长、曲序及发行证据计算可审计的整专辑分数。"""
+    header = items[0]
+    rows = items[1:]
+    if len(rows) < 2 or len(songs) < 2:
+        return {}
+    index = defaultdict(list)
+    for r in rows:
+        index[norm("title", title(r["title"], r.get("artist", "")))].append(r)
+    hits = {}
+    seen = set()
+    year = order = False
+    for tid, s in songs.items():
+        if not s.get("album") or norm("album", s["album"]) != norm(
+            "album", header["title"]
+        ):
+            return {}
+        if s.get("year") and header.get("year"):
+            if norm("year", s["year"]) != norm("year", header["year"]):
+                return {}
+            year = True
+        if (
+            s.get("albumArtist")
+            and header.get("albumArtist")
+            and norm("albumArtist", s["albumArtist"])
+            != norm("albumArtist", header["albumArtist"])
+        ):
+            return {}
+        name = title(s.get("title", ""), s.get("artist", ""))
+        choices = index[norm("title", name)]
+        if len(choices) != 1:
+            continue
+        r = choices[0]
+        if r["id"] in seen:
+            return {}
+        row = {k: v for k, v in header.items() if k not in ("title", "id")}
+        row.update(
+            r, release=header["id"], album=header["title"], source=header["source"]
+        )
+        scored = comparable(
+            dict(s, title=name),
+            dict(row, title=title(row["title"], row.get("artist", ""))),
+        )
+        if any(c.endswith("不一致") for c in scored["conflicts"]):
+            return {}
+        if not all(scored["points"][k] for k in ("曲名", "歌手", "时长", "版本")):
+            continue
+        if row.get("edition"):
+            return {}
+        if s.get("track") and row.get("track"):
+            order = True
+        seen.add(row["id"])
+        hits[tid] = row
+    score = round(35 * len(hits) / len(songs)) + 20 + 20 + 15 + 5 * year + 5 * order
+    if len(hits) < 2 or score < 90 or len(hits) / len(songs) < 0.8:
+        return {}
+    for row in hits.values():
+        row["albumScore"] = score
+    return hits

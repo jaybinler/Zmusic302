@@ -212,7 +212,7 @@ def test_migration(tmp_path):
             "DROP TABLE correction_history; ALTER TABLE corrections DROP COLUMN evidence_hash; PRAGMA user_version=5;"
         )
     view = c.run(c.overview, "a", "", "", False, 0)
-    assert view["version"] == 12 and view["total"] == 1 and view["backups"]
+    assert view["version"] == 13 and view["total"] == 1 and view["backups"]
 
 
 def test_duration_selection_shows_song_and_preserves_source(tmp_path):

@@ -5,6 +5,7 @@ import time
 from collections import Counter, defaultdict
 
 from . import (
+    album_match,
     batch_store,
     diagnosis,
     domestic,
@@ -13,6 +14,7 @@ from . import (
     matching,
     providers,
     rescore,
+    series,
 )
 from .fill import ITEMS
 from .settings import Failure
@@ -53,7 +55,8 @@ def explain(reason):
     if "；" in reason:
         return "；".join(explain(part) for part in reason.split("；"))
     errors = {
-        "source_rate": "限流或暂时不可用",
+        "source_rate": "请求限流",
+        "source_unavailable": "服务暂时不可用",
         "source_restricted": "匿名访问受限",
         "source_disabled": "来源已停用",
         "timeout": "请求超时",
@@ -77,12 +80,15 @@ def explain(reason):
 
 def report(db, cmd):
     """按批次写入事件而非当前展示值统计，允许在回退后查看历史。"""
-    batch_store._job(db, cmd.scope, cmd.batch)
+    manual = json.loads(batch_store._job(db, cmd.scope, cmd.batch)["options"]).get(
+        "groupReview", False
+    )
     result = _summary()
+    result["manual"] = manual
     events = defaultdict(set)
     proof = defaultdict(list)
     for tid, k, value, source in db.execute(
-        """SELECT e.track,e.field,e.value,case when e.field='coverArt' then json_extract(e.evidence,'$.coverSource') else json_extract(e.evidence,'$.source') end FROM batch_events b JOIN online_events e ON e.id=b.event WHERE b.batch=?""",
+        """SELECT e.track,e.field,e.value,case when e.field='coverArt' then coalesce(json_extract(e.evidence,'$.coverSource'),json_extract(e.evidence,'$.source')) else json_extract(e.evidence,'$.source') end FROM batch_events b JOIN online_events e ON e.id=b.event WHERE b.batch=?""",
         (cmd.batch,),
     ):
         events[tid].add(k)
@@ -157,6 +163,15 @@ def plan(db, cmd, *, retry=None):
     ):
         raise Failure(409, "selection_changed")
     opts = json.loads(parent["options"])
+    ids = series.family(db, cmd.scope, cmd.batch) if cmd.joint else [cmd.batch]
+    if cmd.joint:
+        permitted = set(opts["sources"])
+        for (raw,) in db.execute(
+            "SELECT options FROM batches WHERE id IN (SELECT value FROM json_each(?))",
+            (json.dumps(ids),),
+        ):
+            permitted.intersection_update(json.loads(raw).get("sources", []))
+        opts["sources"] = sorted(permitted)
     enabled = []
     if cmd.resources and set(cmd.fields) & rescore.RESOURCE:
         enabled = sorted(
@@ -179,6 +194,8 @@ def plan(db, cmd, *, retry=None):
         raise Failure(409, "source_disabled")
     opt = {
         "mode": cmd.mode,
+        "joint": cmd.joint,
+        "albumSearch": cmd.album_search and cmd.search,
         "search": search,
         "sources": opts["sources"],
         "parent": cmd.batch,
@@ -198,16 +215,13 @@ def plan(db, cmd, *, retry=None):
     marks = []
     forecast = Counter()
     credits = (
-        evidence.credits(db, cmd.batch)
+        evidence.credits(db, ids)
         if cmd.mode != "strict" and "albumArtist" in opt["fields"]
         else {}
     )
-    for i in db.execute(
-        ITEMS
-        + """SELECT i.*,t.sid,t.review FROM live i JOIN tracks t ON t.id=i.track
-        WHERE batch=? AND t.scope=? AND i.state='待复核' AND i.route!='已转交' ORDER BY i.track""",
-        (cmd.batch, cmd.scope),
-    ):
+    book = album_match.Book(db, cmd.scope) if cmd.mode != "strict" else None
+    parents = []
+    for i in series.pending(db, cmd.scope, ids):
         if selection and i["sid"] not in selection:
             continue
         if i["review"]:
@@ -235,7 +249,11 @@ def plan(db, cmd, *, retry=None):
             json.dumps(candidates, ensure_ascii=False) if credits else i["candidates"]
         )
         rows = rescore.rank(local, candidates)
-        accepted, reasons = rescore.decide(local, rows, targets, cmd.mode)
+        reuse = book.select(snap, targets) if book else {}
+        accepted, reasons = rescore.decide(
+            local, rows, [k for k in targets if k not in reuse], cmd.mode
+        )
+        accepted.update(reuse)
         forecast[
             "成功"
             if not reasons
@@ -274,7 +292,10 @@ def plan(db, cmd, *, retry=None):
                     ],
                 }
             )
-        signature = digest(cmd.batch, i["track"], snap["version"], targets, encoded)
+        parents.append((i["track"], i["batch"]))
+        signature = digest(
+            i["batch"], i["track"], snap["version"], targets, encoded, reuse
+        )
         marks.append(signature)
         items.append(
             (
@@ -310,8 +331,12 @@ def plan(db, cmd, *, retry=None):
         VALUES(?,?,'待执行',?,?,?,?,?)""",
         ((bid, *item) for item in items),
     )
+    if cmd.joint:
+        db.executemany(
+            "INSERT INTO fill_links VALUES(?,?,?)", ((bid, t, p) for t, p in parents)
+        )
     db.execute(
-        "INSERT OR IGNORE INTO scan_links SELECT scan,? FROM scan_links WHERE batch=?",
-        (bid, cmd.batch),
+        "INSERT OR IGNORE INTO scan_links SELECT scan,? FROM scan_links WHERE batch IN (SELECT value FROM json_each(?))",
+        (bid, json.dumps(ids)),
     )
     return bid

@@ -19,6 +19,7 @@ COMMIT;
 TRANSIENT = {
     "timeout",
     "source_rate",
+    "source_unavailable",
     "source_cooling",
     "upstream_error",
     "worker_failed",
@@ -152,8 +153,9 @@ def claim(db, enabled):
     now = int(time.time())
     row = db.execute(
         """SELECT d.batch,d.retry,b.scope,b.options FROM fill_diagnostics d JOIN batches b ON b.id=d.batch
-        WHERE d.due<=? AND b.ended+300<=? AND b.state='完成' ORDER BY d.due LIMIT 1""",
-        (now, now),
+        WHERE d.due<=? AND b.ended+300<=? AND b.state='完成'
+        AND NOT EXISTS(SELECT 1 FROM source_health h JOIN json_each(d.retry) j ON h.source=j.value WHERE h.until>?) ORDER BY d.due LIMIT 1""",
+        (now, now, now),
     ).fetchone()
     if not row:
         return None
@@ -188,6 +190,7 @@ def claim(db, enabled):
             batch=bid,
             mode=opt["mode"],
             fields=opt["fields"],
+            album_search=opt.get("albumSearch", False),
             search=True,
         ),
         retry=(set(ids), sorted(sources)),

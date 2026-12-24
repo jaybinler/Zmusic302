@@ -9,7 +9,7 @@ from typing import Literal
 
 from pydantic import Field
 
-from . import domestic, matching, providers, rescore
+from . import domestic, health, matching, providers, rescore
 from . import enrichment as store
 from .settings import Failure, Model
 
@@ -73,12 +73,18 @@ class Online:
     def invalidate(self):
         """恢复数据库后作废所有预览并中断旧库的在途查询。"""
         self.generation += 1
+        self.cooldown.clear()
         self.cache.clear()
         for task in self.active.values():
             task.cancel()
 
     async def _read(self, cmd, src, query):
         async with self.locks[src]:
+            if src not in self.cooldown:
+                self.cooldown[src] = (
+                    0,
+                    time.monotonic() + await self.db(health.read, src),
+                )
             if self.cooldown.get(src, (0, 0))[1] > time.monotonic():
                 raise Failure(429, "source_cooling")
             delay = self.last.get(src, 0) + 1.05 - time.monotonic()
@@ -96,11 +102,12 @@ class Online:
             self.active[src] = task
             try:
                 result = await task
-                self.cooldown.pop(src, None)
+                self.cooldown[src] = (0, 0)
                 return result
             except Failure as exc:
                 if exc.code in (
                     "source_rate",
+                    "source_unavailable",
                     "source_restricted",
                     "timeout",
                     "upstream_error",
@@ -110,10 +117,14 @@ class Online:
                     seconds = (
                         min(300, 10 * 2 ** (count - 1))
                         if count >= 3
-                        or exc.code in ("source_rate", "source_restricted")
+                        or exc.code
+                        in ("source_rate", "source_restricted", "source_unavailable")
                         else 0
                     )
+                    seconds = max(seconds, getattr(exc, "retry_after", 0))
                     self.cooldown[src] = (count, time.monotonic() + seconds)
+                    if seconds:
+                        await self.db(health.record, src, seconds, exc.code)
                 raise
             except asyncio.CancelledError:
                 if asyncio.current_task().cancelling():
@@ -265,7 +276,9 @@ class Online:
         """共享来源限速及版本判断，仅返回候选和允许补缺的字段。"""
         local = snapshot["local"]
         original, artist = local.get("title", ""), local.get("artist", "")
-        title = rescore.title(original)
+        from .album_match import title as clean_title
+
+        title = clean_title(rescore.title(original), artist)
         query = cmd.query.strip()
         if not query or query == " ".join(filter(None, [original, artist])):
             query = " ".join(filter(None, [title, artist]))
@@ -354,11 +367,38 @@ class Online:
             primary = (
                 domestic.SOURCES if re.search(r"[一-鿿]", query) else {"mb", "lrc"}
             )
-            groups = [
-                [s for s in sources if s in primary],
-                [s for s in sources if s not in primary],
+            from .diagnosis import CAPABILITIES
+
+            usable = [
+                s
+                for s in sources
+                if set(targets) & CAPABILITIES[s]
+                or s == "mb"
+                and "coverArt" in targets
+                and "caa" in prefs
             ]
+            if not usable:
+                return [], {}, []
+            # 中文检索最后才查询 MusicBrainz，已有可靠资料时直接结束。
+            groups = [
+                [s for s in usable if s in primary],
+                [s for s in usable if s not in primary and s != "mb"],
+            ]
+            if "mb" in usable and "mb" not in primary:
+                groups.append(["mb"])
         for group in groups:
+            if rows and targets and mode != "strict" and cmd.auto:
+                gaps = set(targets) - set(
+                    rescore.decide(local, rescore.rank(local, rows), targets, mode)[0]
+                )
+                group = [
+                    s
+                    for s in group
+                    if gaps & CAPABILITIES[s]
+                    or s == "mb"
+                    and "coverArt" in gaps
+                    and "caa" in prefs
+                ]
             if not group:
                 continue
             results = await asyncio.gather(

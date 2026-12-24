@@ -89,6 +89,13 @@ async def _qq(query):
                     for x in data.song.itemlist[:10]
                     if x.mid
                 ]
+            if "albumSearch" in query:
+                data = await client.search.quick_search(keyword=query["albumSearch"])
+                return [
+                    dict(id=x.mid, title=x.name)
+                    for x in data.album.itemlist[:8]
+                    if x.mid and x.name
+                ]
             if "albumLookup" in query:
                 data = await client.album.get_detail(query["albumLookup"])
                 songs = []
@@ -100,6 +107,8 @@ async def _qq(query):
                             songs = [
                                 dict(
                                     id=s.mid,
+                                    artist=" / ".join(a.name for a in s.singer),
+                                    duration=s.interval,
                                     title=s.name,
                                     discNumber=s.index_cd,
                                     track=s.index_album,
@@ -115,6 +124,7 @@ async def _qq(query):
                     dict(
                         id=data.album.mid,
                         title=data.album.name,
+                        _image=data.album.cover_url(500) if query.get("art") else "",
                         date=data.album.time_public,
                         albumArtist=" / ".join(a.name for a in data.singers),
                     ),
@@ -221,6 +231,11 @@ async def fetch(src, query, timeout):
     try:
         async with asyncio.timeout(timeout):
             detail = isinstance(query, dict)
+            if detail and "albumSearch" in query:
+                if src not in ("qq", "netease"):
+                    raise Failure(400, "invalid_input")
+                items = await (_qq(query) if src == "qq" else _worker(src, query))
+                return [_clean(src, item) for item in items[:8]]
             if detail and "albumLookup" in query:
                 release = query["albumLookup"]
                 if src not in ("qq", "netease") or not re.fullmatch(
@@ -230,7 +245,21 @@ async def fetch(src, query, timeout):
                 items = await (_qq(query) if src == "qq" else _worker(src, query))
                 if not items or str(items[0].get("id")) != release:
                     raise Failure(409, "selection_changed")
-                return [_clean(src, item) for item in items[:101]]
+                cleaned = [_clean(src, item) for item in items[:101]]
+                if query.get("art") and items[0].get("_image"):
+                    try:
+                        cleaned[0].update(
+                            await _cover(src, items[0]["_image"]), coverSource=src
+                        )
+                    except (
+                        Failure,
+                        httpx.HTTPError,
+                        httpx.InvalidURL,
+                        OSError,
+                        ValueError,
+                    ):
+                        cleaned[0]["coverError"] = "invalid_cover"
+                return cleaned
             if detail:
                 query = {k: query[k] for k in _KEYS if k in query}
             items = await (_qq(query) if src == "qq" else _worker(src, query))

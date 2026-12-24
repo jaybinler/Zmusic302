@@ -205,6 +205,11 @@ def preferences(db, scope):
         )[0],
         alias=row["alias"] if row else "",
         auto=bool(row and row["auto"]),
+        albumSearch=bool(
+            db.execute(
+                "SELECT 1 FROM album_preferences WHERE scope=? AND enabled=1", (scope,)
+            ).fetchone()
+        ),
         fields=json.loads(row["fields"]) if row else list(matching.FIELDS),
         sources=[
             s
@@ -229,6 +234,10 @@ def save(db, cmd):
         ),
     )
     db.execute("INSERT OR REPLACE INTO fill_modes VALUES(?,?)", (cmd.scope, cmd.mode))
+    db.execute(
+        "INSERT OR REPLACE INTO album_preferences VALUES(?,?)",
+        (cmd.scope, cmd.album_search),
+    )
     return preferences(db, cmd.scope)
 
 

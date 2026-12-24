@@ -3,7 +3,7 @@
 import re
 from collections import defaultdict
 
-from . import domestic, matching, quality, rules
+from . import album_match, domestic, matching, quality, rules
 from . import evidence as support
 
 RESOURCE = {"coverArt", "lyrics"}
@@ -37,7 +37,10 @@ def title(text):
 
 def rank(local, rows):
     """移除历史评分，以本地实际可用证据为分母。相同平台、录音和发行下的重复条目只计一次。"""
-    base = dict(local, title=title(local.get("title", "")))
+    base = dict(
+        local,
+        title=album_match.title(title(local.get("title", "")), local.get("artist", "")),
+    )
     denominator = 100 - sum(
         w
         for k, w in (("album", 15), ("artist", 25), ("duration", 20))
@@ -52,7 +55,12 @@ def rank(local, rows):
             row["discNumber"] = domestic.disc_position(row["discNumber"])
         if row.get("lyrics"):
             row["synced"] = bool(matching.STAMP.search(row["lyrics"]))
-        scored = matching.assess(base, dict(row, title=title(row["title"])))
+        scored = album_match.comparable(
+            base,
+            dict(
+                row, title=album_match.title(title(row["title"]), row.get("artist", ""))
+            ),
+        )
         scored["title"] = row["title"]
         scored["score"] = min(
             100, round(100 * sum(scored["points"].values()) / denominator)
@@ -405,6 +413,7 @@ def route(rows, reasons, errors, auto):
                 {
                     "timeout",
                     "source_rate",
+                    "source_unavailable",
                     "source_cooling",
                     "upstream_error",
                     "worker_failed",

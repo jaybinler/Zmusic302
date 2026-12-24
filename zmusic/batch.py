@@ -7,8 +7,8 @@ from typing import Literal
 
 from pydantic import Field
 
+from . import album_match, diagnosis, enrichment, matching, replay, rescore
 from . import batch_store as data
-from . import diagnosis, enrichment, matching, replay, rescore
 from .online import Request, requests_made
 from .settings import Failure, Model
 
@@ -18,6 +18,9 @@ class BatchRequest(Model):
 
     action: Literal[
         "options",
+        "series",
+        "groups",
+        "group_apply",
         "preview",
         "rescore_preview",
         "rescore_start",
@@ -53,6 +56,9 @@ class BatchRequest(Model):
     album: str = Field(default="", pattern=r"^([0-9a-f]{0,64}|unknown)$")
     token: str = Field(default="", max_length=64)
     delay: int = Field(default=2, ge=1, le=60)
+    baseline: int = Field(default=0, ge=0, le=2147483647)
+    joint: bool = False
+    album_search: bool = False
     auto: bool = False
     mode: Literal["strict", "smart", "relaxed"] = "smart"
     search: bool = False
@@ -80,6 +86,16 @@ class Batches:
         async with self.library.control:
             if self.library.restoring:
                 raise Failure(409, "busy")
+            if cmd.action == "series":
+                from .series import report
+
+                return await self.db(report, cmd)
+            if cmd.action in ("groups", "group_apply"):
+                from .album_review import review
+
+                if cmd.action == "group_apply" and self.job and not self.job.done():
+                    raise Failure(409, "busy")
+                return await self.db(review, cmd)
             if cmd.action == "view":
                 return await self.db(data.view, cmd)
             if cmd.action == "options":
@@ -152,6 +168,7 @@ class Batches:
     async def _run(self, scope, bid):
         self.albums = {}
         failures = 0
+        self.book = None
         try:
             while work := await self.db(data.next_item, scope, bid):
                 item, opt, prefs = work
@@ -161,13 +178,20 @@ class Batches:
                     status, requested = await self._item(scope, item, opt, prefs)
                 finally:
                     requests_made.reset(token)
+                if opt.get("automaticRetry") and set(
+                    item.get("errors", {}).values()
+                ) & (diagnosis.TRANSIENT | {"source_restricted"}):
+                    from .health import stop
+
+                    await self.db(stop, bid)
+                    return
                 failures = failures + 1 if status == "失败" else 0
                 if not await self.db(data.has_pending, bid):
                     return
                 if failures >= 3:
                     await self.db(data.halt, bid, "连续三首失败，请检查来源后继续")
                     return
-                if requested:
+                if requested and item["network"]:
                     await asyncio.sleep(opt["delay"] * (2**failures))
         except Exception as exc:  # noqa: BLE001 — 后台任务只暴露安全分类
             reason = exc.code if isinstance(exc, Failure) else "storage_error"
@@ -179,6 +203,71 @@ class Batches:
 
         finally:
             self.albums.clear()
+            self.book = None
+
+    async def _gather(self, cmd, opt, snap, prefs, item, targets):
+        """离线、本地专辑、发行标识、整专辑、单曲逐级补查，已满足的字段无需重复检索。"""
+        local = snap["local"]
+        mode = opt.get("mode", "strict")
+        parent = opt.get("parent")
+        rows = rescore.rank(local, json.loads(item["candidates"])) if parent else []
+        errors = {}
+
+        def missing():
+            accepted, _ = rescore.decide(local, rows, targets, mode)
+            return set(targets) - set(accepted)
+
+        if not targets:
+            return rows, errors
+        if parent:
+            gaps = missing()
+            target = rescore.detail_target(
+                local, rows, gaps, set(opt["details"]).intersection(prefs)
+            )
+            if target:
+                try:
+                    detail = await self.online.resources(cmd, local, target)
+                    if "lyrics" not in gaps:
+                        detail.pop("lyrics", None)
+                    rows = rescore.rank(local, [detail, *rows])
+                except Failure as exc:
+                    errors[target["source"]] = exc.code
+            if not opt.get("search"):
+                return rows, errors
+            gaps = missing()
+            if gaps and mode != "strict":
+                eligible = [r for r in rows if r["source"] in prefs]
+                await self.online._album_data(
+                    cmd, local, eligible, prefs, gaps, self.albums, errors
+                )
+                rows = rescore.rank(local, rows)
+        gaps = missing()
+        if self.book and opt.get("albumSearch") and gaps:
+            extra, problems = await self.book.lookup(
+                self.online, cmd, snap, prefs, gaps
+            )
+            errors.update(problems)
+            rows = rescore.rank(local, rows + extra)
+            gaps = missing()
+        if gaps:
+            try:
+                fresh, problems, _ = await self.online.candidates(
+                    cmd,
+                    snap,
+                    prefs,
+                    batch=True,
+                    targets=gaps,
+                    mode=mode,
+                    albums=self.albums,
+                )
+            except Failure as exc:
+                if exc.code != "invalid_keyword" or not rows:
+                    raise
+                errors["检索"] = exc.code
+            else:
+                errors.update(problems)
+                rows = rescore.rank(local, rows + fresh)
+        return rows, errors
 
     async def _item(self, scope, item, opt, prefs):
         cmd = Request(
@@ -197,72 +286,18 @@ class Batches:
             targets = json.loads(item["fields"])
             local = snap["local"]
             mode = opt.get("mode", "strict")
-            if opt.get("parent"):
-                rows = rescore.rank(local, json.loads(item["candidates"]))
-                errors = {}
-                cached, _ = rescore.decide(local, rows, targets, mode)
-                target = rescore.detail_target(
-                    local,
-                    rows,
-                    set(targets) - set(cached),
-                    set(opt["details"]).intersection(prefs),
-                )
-                if target:
-                    requested = True
-                    try:
-                        detail = await self.online.resources(cmd, local, target)
-                        # 补封面时由 SDK 一并返回的歌词不参与已有歌词的重新竞争。
-                        if "lyrics" in cached:
-                            detail.pop("lyrics", None)
-                        rows = rescore.rank(
-                            local, [detail if r is target else r for r in rows]
-                        )
-                    except Failure as exc:
-                        errors[target["source"]] = exc.code
-                if opt.get("search"):
-                    accepted, _ = rescore.decide(local, rows, targets, mode)
-                    gaps = set(targets) - set(accepted)
-                    if gaps and mode != "strict":
-                        # 先按已匹配的发行标识查曲序和署名，避免为同一专辑重复关键词检索。
-                        eligible = [r for r in rows if r["source"] in prefs]
-                        await self.online._album_data(
-                            cmd, local, eligible, prefs, gaps, self.albums, errors
-                        )
-                        requested = requested or bool(item.get("network"))
-                        rows = rescore.rank(local, rows)
-                        accepted, _ = rescore.decide(local, rows, targets, mode)
-                        gaps = set(targets) - set(accepted)
-                    if gaps:
-                        requested = True
-                        try:
-                            fresh, problems, _ = await self.online.candidates(
-                                cmd,
-                                snap,
-                                prefs,
-                                batch=True,
-                                targets=gaps,
-                                mode=mode,
-                                albums=self.albums,
-                            )
-                        except Failure as exc:
-                            if exc.code != "invalid_keyword":
-                                raise
-                            errors["检索"] = exc.code
-                        else:
-                            errors.update(problems)
-                            rows = rescore.rank(local, rows + fresh)
-            else:
-                rows, errors, _ = await self.online.candidates(
-                    cmd,
-                    snap,
-                    prefs,
-                    batch=True,
-                    targets=targets,
-                    mode=mode,
-                    albums=self.albums,
-                )
-                rows = rescore.rank(local, rows)
-            fields, reasons = rescore.decide(local, rows, targets, mode)
+            if mode != "strict" and opt["auto"] and self.book is None:
+                self.book = await self.db(album_match.Book, scope)
+            reuse = self.book.select(snap, targets) if self.book else {}
+            if reuse:
+                item["peers"] = list(self.book.groups[self.book.track[snap["track"]]])
+            pending = [k for k in targets if k not in reuse]
+            rows, errors = await self._gather(cmd, opt, snap, prefs, item, pending)
+            requested = bool(item.get("network")) or bool(
+                errors and not opt.get("parent")
+            )
+            fields, reasons = rescore.decide(local, rows, pending, mode)
+            fields.update(reuse)
             for r in rows:
                 for k, key in (("coverArt", "coverError"), ("lyrics", "lyricError")):
                     if k in reasons and r.get(key) and r.get("loaded") is not False:
@@ -280,7 +315,7 @@ class Batches:
             if not opt["auto"]:
                 fields = {}
             notes = [f"{s} · {code}" for s, code in errors.items()]
-            if not rows:
+            if not rows and not fields:
                 status = "失败" if errors else "待复核"
                 if not errors:
                     notes.append("没有匹配候选")

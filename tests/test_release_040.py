@@ -177,7 +177,7 @@ def test_lifecycle(lib, tmp_path, monkeypatch):
     [
         (401, "source_credentials"),
         (429, "source_rate"),
-        (503, "source_rate"),
+        (503, "source_unavailable"),
         (500, "upstream_error"),
         (302, "invalid_target"),
         (200, "invalid_cover"),

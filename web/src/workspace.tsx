@@ -11,6 +11,7 @@ export type Prefs = {
   sourceNames: Labels;
   alias: string;
   auto: boolean;
+  albumSearch: boolean;
   fields: string[];
   sources: string[];
 };
@@ -513,13 +514,18 @@ function List({
                 })
               }
             >
-              {["待复核", "待补查", "等待重试", "来源不可用", "无匹配"].map(
-                (q) => (
-                  <option key={q} value={q}>
-                    {q}
-                  </option>
-                ),
-              )}
+              {[
+                "待复核",
+                "待补查",
+                "等待重试",
+                "重试已结束",
+                "来源不可用",
+                "无匹配",
+              ].map((q) => (
+                <option key={q} value={q}>
+                  {q}
+                </option>
+              ))}
               <option value="done">已处理</option>
             </select>
             <select
@@ -1082,6 +1088,15 @@ export function Preferences({
               value={p.alias}
               onChange={(e) => set({ ...p, alias: e.target.value })}
             />
+            <label>
+              <input
+                type="checkbox"
+                disabled={p.mode === "strict"}
+                checked={p.albumSearch}
+                onChange={(e) => set({ ...p, albumSearch: e.target.checked })}
+              />{" "}
+              智能补全时向已启用的网易云和 QQ 音乐发送专辑名核对曲目
+            </label>
             <Mode value={p.mode} set={(mode) => set({ ...p, mode })} />
             <label>
               <input
@@ -1130,6 +1145,7 @@ export function Preferences({
                 scope,
                 name: p.alias,
                 auto_fill: p.auto,
+                album_search: p.albumSearch,
                 mode: p.mode,
                 fields: p.fields,
               });

@@ -145,6 +145,7 @@ def test_retry_and_preservation(tmp_path, monkeypatch, disable):
         assert set(snap["current"]) == {"year", "lyrics"}
 
         def ready(db):
+            db.execute("UPDATE source_health SET until=0")
             db.execute("UPDATE batches SET ended=1 WHERE id=?", (bid,))
             db.execute("UPDATE fill_diagnostics SET due=1 WHERE batch=?", (bid,))
 

@@ -5,7 +5,7 @@ import re
 import time
 from collections import Counter
 
-from . import diagnosis, matching, rescore, rules
+from . import diagnosis, matching, rescore, rules, series
 from . import enrichment as store
 from .fill import ITEMS
 from .online import Request
@@ -102,6 +102,7 @@ def _options(db, cmd):
         "fields": sorted(set(cmd.fields)),
         "auto": cmd.auto,
         "mode": cmd.mode,
+        "albumSearch": cmd.album_search,
         "delay": cmd.delay,
         "incremental": cmd.incremental,
         "folder": cmd.folder,
@@ -210,6 +211,7 @@ def plan(db, cmd, dispatch=None):
             scan_change=cmd.scan_change,
         )
     if dispatch:
+        opt["albumSearch"] = dispatch.get("albumSearch", False)
         opt.update(
             sources=dispatch["sources"],
             mode=dispatch.get("mode", "strict"),
@@ -238,6 +240,8 @@ def plan(db, cmd, dispatch=None):
             db, cmd, t, opt, snap, frozen.get(t["sid"]), bool(dispatch)
         )
         sig = digest(snap["version"], opt["sources"], fields, cmd.auto, opt["mode"])
+        if opt.get("albumSearch"):
+            sig = digest(sig, "albumSearch")
         if not fields and not reason:
             reason = "已有任务或待复核记录"
         elif fields and cmd.incremental:
@@ -459,9 +463,14 @@ def transition(db, cmd):
         ).rowcount:
             raise Failure(409, "selection_changed")
         db.execute(
-            "INSERT INTO scan_links SELECT scan,? FROM scan_links WHERE batch=?",
+            "INSERT OR IGNORE INTO scan_links SELECT scan,? FROM scan_links WHERE batch=?",
             (child, bid),
         )
+        if opts.get("joint"):
+            db.execute(
+                """INSERT INTO fill_links SELECT ?,l.track,l.parent FROM fill_links l JOIN batch_items i ON i.track=l.track AND i.batch=? WHERE l.batch=?""",
+                (child, child, bid),
+            )
         return child
     if cmd.action == "cancel":
         db.execute(
@@ -535,6 +544,7 @@ def next_item(db, scope, bid):
         return None
     opt = json.loads(job["options"])
     item = dict(r)
+    opt = series.parent(db, item, opt)
     if opt.get("parent"):
         item["valid"] = _still_pending(db, opt["parent"], item)
     return item, opt, _check_sources(db, opt)
@@ -584,7 +594,7 @@ def finish(db, cmd, item, rows, fields, status, reason):
         != "待执行"
     ):
         return
-    opt = json.loads(job["options"])
+    opt = series.parent(db, item, json.loads(job["options"]))
     if not opt.get("parent") or opt.get("search"):
         _check_sources(db, opt)
     elif item.get("network") and not set(item["network"]) <= set(
@@ -606,7 +616,7 @@ def finish(db, cmd, item, rows, fields, status, reason):
     if status == "待复核" and not rows:
         if store.snapshot(db, cmd.scope, cmd.sid)["version"] != version:
             raise Failure(409, "selection_changed")
-    if rows or opt.get("parent") and status == "待复核":
+    if rows or fields or opt.get("parent") and status == "待复核":
         if opt.get("parent") and not _still_pending(db, opt["parent"], item):
             db.execute(
                 "UPDATE batch_items SET state='跳过',reason='原记录已复核' WHERE batch=? AND track=?",
@@ -617,6 +627,12 @@ def finish(db, cmd, item, rows, fields, status, reason):
         if snap["version"] != version:
             raise Failure(409, "selection_changed")
         if fields:
+            if item.get("peers"):
+                from .album_match import Book
+
+                reuse = {k: v for k, v in fields.items() if v["source"] == "library"}
+                if Book(db, cmd.scope, item["peers"]).select(snap, reuse) != reuse:
+                    raise Failure(409, "selection_changed")
             # 字段可以来自不同录音来源，各自写入真实证据；同一事务中任一步失败全部回滚。
             for k, row in fields.items():
                 snap = store.commit(
@@ -634,6 +650,8 @@ def finish(db, cmd, item, rows, fields, status, reason):
                 opt["auto"],
                 opt.get("mode", "strict"),
             )
+            if opt.get("albumSearch"):
+                sig = digest(sig, "albumSearch")
             db.executemany(
                 "INSERT INTO batch_events VALUES(?,?)",
                 ((snap["current"][k], bid) for k in fields),

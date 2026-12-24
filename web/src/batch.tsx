@@ -13,7 +13,14 @@ type Track = {
   folder?: string;
   label?: string;
 };
-const actionable = ["待复核", "待补查", "等待重试", "来源不可用", "无匹配"];
+const actionable = [
+  "待复核",
+  "待补查",
+  "等待重试",
+  "重试已结束",
+  "来源不可用",
+  "无匹配",
+];
 type Item = {
   sid: string;
   title: string;
@@ -112,6 +119,7 @@ export function Batch({
       ids: selected,
       incremental: true,
       auto: false,
+      album_search: false,
       mode: "smart",
       delay: 2,
     }),
@@ -408,6 +416,15 @@ export function Batch({
                 onChange={(e) => change({ incremental: e.target.checked })}
               />{" "}
               跳过未变化的记录
+            </label>
+            <label>
+              <input
+                type="checkbox"
+                disabled={!params.auto || params.mode === "strict"}
+                checked={params.album_search}
+                onChange={(e) => change({ album_search: e.target.checked })}
+              />{" "}
+              智能自动补全时允许发送专辑名核对曲目
             </label>
             <Mode value={params.mode} set={(mode) => change({ mode })} />
             <label>

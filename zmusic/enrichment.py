@@ -142,6 +142,8 @@ def snapshot(db, scope, sid):
     ):
         k = r["field"]
         current[k] = r["id"]
+        if r["decision"] == "专辑确认":
+            manual.add(k)
         base[k] = r["content"] or r["value"]
         proof = json.loads(r["evidence"])
         source = (proof.get("coverSource") if k == "coverArt" else None) or proof[
@@ -157,7 +159,7 @@ def snapshot(db, scope, sid):
     manual.update(
         r[0]
         for r in db.execute(
-            "SELECT DISTINCT field FROM online_events WHERE track=? AND decision NOT IN ('自动','锁定','解锁','批次回退')",
+            "SELECT DISTINCT field FROM online_events WHERE track=? AND decision NOT IN ('自动','锁定','解锁','批次回退','专辑确认')",
             (tid,),
         )
     )
@@ -276,7 +278,7 @@ def commit(db, cmd, row, decision):
         }
         if cmd.batch:
             proof["reviewBatch"] = cmd.batch
-        if decision == "自动":
+        if decision in ("自动", "专辑确认"):
             proof["trackIdentity"] = digest(
                 db.execute("SELECT identity FROM tracks WHERE id=?", (tid,)).fetchone()[
                     0
