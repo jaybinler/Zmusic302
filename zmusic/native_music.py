@@ -42,6 +42,27 @@ def _netease(client, query):
     if isinstance(query, str):
         data = _body(client.search(query, limit=12))["result"]
         return [_netease_song(r) for r in data.get("songs", [])[:12]]
+    if "albumLookup" in query:
+        data = _body(client.album(query["albumLookup"]))
+        album = data["album"]
+        artists = album.get("artists") or [album.get("artist") or {}]
+        return [
+            dict(
+                id=album["id"],
+                title=album["name"],
+                albumArtist=" / ".join(a["name"] for a in artists if a.get("name")),
+            ),
+            *[
+                dict(
+                    id=t["id"],
+                    title=t["name"],
+                    discNumber=t.get("cd"),
+                    track=t.get("no"),
+                )
+                for t in data.get("songs", [])[:100]
+                if str((t.get("al") or {}).get("id")) == query["albumLookup"]
+            ],
+        ]
     item = _body(client.song_detail(query["id"]))["songs"][0]
     row = _netease_song(item)
     if str(row["id"]) != query["id"]:

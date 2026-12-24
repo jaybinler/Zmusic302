@@ -4,6 +4,7 @@ import json
 import time
 
 from . import enrichment
+from .fill import ITEMS
 from .settings import Failure
 
 
@@ -36,9 +37,10 @@ def migrate(db):
 
 def _item(db, cmd, snap):
     row = db.execute(
-        """SELECT i.state,i.version,i.fields,coalesce(i.remaining,i.fields) remaining
-        FROM batch_items i JOIN batches b ON b.id=i.batch
-        WHERE b.scope=? AND b.id=? AND i.track=?""",
+        ITEMS
+        + """SELECT i.state,i.version,i.fields,coalesce(i.remaining,i.fields) remaining
+        FROM live i JOIN batches b ON b.id=i.batch
+        WHERE i.route NOT IN ('已转交','已回退') AND b.scope=? AND b.id=? AND i.track=?""",
         (cmd.scope, cmd.batch, snap["track"]),
     ).fetchone()
     if not row or row["state"] not in ("待复核", "已复核"):

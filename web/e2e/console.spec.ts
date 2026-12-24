@@ -282,11 +282,21 @@ runpy.run_module("zmusic", run_name="__main__")`,
       fullPage: true,
     });
     await button("查看补全任务 #1").click();
+    await page.getByText(/查看本批次写入统计/).click();
+    const summary = await page
+      .getByText("导出脱敏统计 JSON")
+      .getAttribute("href");
+    expect(decodeURIComponent(summary || "")).not.toContain("测试单曲");
+    await expect(page.getByText(/有效目标 · 排除跳过项/)).toBeVisible();
     await button("离线预览重评").click();
     await expect(
       page.getByText(/可处理 1 首 · 预计按标识补取 0 首/),
     ).toBeVisible();
     page.once("dialog", (d) => d.accept());
+    await page.screenshot({
+      path: info.outputPath("diagnosis.png"),
+      fullPage: true,
+    });
     await button("离线重评并自动采纳").click();
     await expect(page.getByText(/重评自 #1/)).toBeVisible();
     await button("复核候选").click();
@@ -426,7 +436,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await page.getByRole("button", { name: "资料库维护" }).click();
     await page.getByRole("button", { name: "立即备份" }).click();
     await expect(page.getByText(/library-.*bak/)).toBeVisible();
-    await expect(page.getByText(/数据库版本 10/)).toBeVisible();
+    await expect(page.getByText(/数据库版本 11/)).toBeVisible();
     await button("检查完整性").click();
     await page.screenshot({
       path: info.outputPath("maintenance.png"),
@@ -778,6 +788,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
           .getByRole("button", { name: /^待处理/ })
           .first()
           .click();
+        await page.getByLabel("复核状态").selectOption("待补查");
         await page.getByLabel("待处理字段").selectOption("lyrics");
         await page.locator(".review-list .lib-entry").first().click();
         await expect(button("忽略歌词")).toBeVisible();

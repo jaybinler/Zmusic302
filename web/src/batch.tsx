@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { Replay } from "./replay";
+import { Replay, Mode } from "./replay";
 import { api, messages, requestId, when } from "./api";
 import { Button, Panel, notify } from "./ui";
 import { Song, keys, type Source } from "./online";
@@ -13,6 +13,7 @@ type Track = {
   folder?: string;
   label?: string;
 };
+const actionable = ["待复核", "待补查", "等待重试", "来源不可用", "无匹配"];
 type Item = {
   sid: string;
   title: string;
@@ -41,6 +42,8 @@ type View = {
     retryOf?: number;
     scan?: number;
     details?: string[];
+    search?: string[];
+    mode?: string;
     sources: string[];
     auto: boolean;
     delay: number;
@@ -108,6 +111,7 @@ export function Batch({
       ids: selected,
       incremental: true,
       auto: false,
+      mode: "smart",
       delay: 2,
     }),
     [query, Q] = useState(""),
@@ -404,6 +408,7 @@ export function Batch({
               />{" "}
               跳过未变化的记录
             </label>
+            <Mode value={params.mode} set={(mode) => change({ mode })} />
             <label>
               <input
                 type="checkbox"
@@ -511,7 +516,7 @@ export function Batch({
                 <Button variant="outline" onClick={() => open("inbox", job.id)}>
                   去复核 {counts["待复核"] || 0} 首
                 </Button>
-                <span>当时待复核 {view.atReview} 首</span>
+                <span>当时未决 {view.atReview} 首</span>
                 {view.options.scan && !view.scans.length && (
                   <span>扫描快照已清理</span>
                 )}
@@ -559,12 +564,20 @@ export function Batch({
                 {view.options.parent
                   ? "重评自 #" +
                     view.options.parent +
-                    (view.options.details?.length
-                      ? " · 按需补取"
-                      : " · 全程离线")
+                    (view.options.search?.length
+                      ? " · 联网补查"
+                      : view.options.details?.length
+                        ? " · 按需补取"
+                        : " · 全程离线")
                   : view.options.auto
                     ? "高置信度自动补缺"
                     : "仅生成候选"}{" "}
+                ·{" "}
+                {view.options.mode === "smart"
+                  ? "智能"
+                  : view.options.mode === "relaxed"
+                    ? "宽松"
+                    : "严格"}{" "}
                 · {view.options.sources.map(name).join("、")}
                 {view.options.delay > 0 &&
                   " · 每曲间隔 " + view.options.delay + " 秒"}
@@ -578,7 +591,7 @@ export function Batch({
                   key={job.id}
                   scope={scope}
                   batch={job.id}
-                  count={counts["待复核"] || 0}
+                  count={actionable.reduce((n, k) => n + (counts[k] || 0), 0)}
                   fields={fields}
                   name={name}
                   onStart={(id) => open("batch", id)}
@@ -653,7 +666,7 @@ export function Batch({
                     {view.items.map((i) => (
                       <tr key={i.sid}>
                         <td>
-                          {closed && i.state === "待复核" && (
+                          {closed && actionable.includes(i.state) && (
                             <input
                               type="checkbox"
                               aria-label={"选择重评 " + i.title}
@@ -677,7 +690,9 @@ export function Batch({
                             </Button>
                           ) : (
                             <Button variant="ghost" onClick={() => R(i)}>
-                              {i.state === "待复核" ? "复核候选" : "核对单曲"}
+                              {actionable.includes(i.state)
+                                ? "复核候选"
+                                : "核对单曲"}
                             </Button>
                           )}
                         </td>
@@ -715,7 +730,9 @@ export function Batch({
           sources={sources}
           fields={fields}
           batch={
-            ["待复核", "已复核"].includes(review.state) ? job.id : undefined
+            [...actionable, "已复核"].includes(review.state)
+              ? job.id
+              : undefined
           }
           refresh={async () => {
             change({});
@@ -723,7 +740,7 @@ export function Batch({
             update((x) => x + 1);
           }}
           complete={
-            review.state === "待复核"
+            actionable.includes(review.state)
               ? async (token) => {
                   pick([]);
                   await call("reviewed", {

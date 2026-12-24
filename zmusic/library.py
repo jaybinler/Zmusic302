@@ -85,6 +85,8 @@ class Command(MusicAuth):
     fields: list[str] = Field(default_factory=list, max_length=8)
     request_id: str = Field(default="", pattern=r"^[a-f0-9]{0,64}$")
     auto_fill: bool = False
+    mode: Literal["strict", "smart", "relaxed"] = "smart"
+    queue: Literal["待复核", "待补查", "等待重试", "来源不可用", "无匹配"] = "待复核"
     completed: bool = False
     score: int = Field(default=0, ge=0, le=100)
     album_key: str = Field(default="", max_length=64)
@@ -620,7 +622,10 @@ class Library:
                     if not set(pref["sources"]) - {"caa"}:
                         raise Failure(409, "source_disabled")
                     self.options.update(
-                        autoFill=True, fields=pref["fields"], sources=pref["sources"]
+                        autoFill=True,
+                        mode=pref["mode"],
+                        fields=pref["fields"],
+                        sources=pref["sources"],
                     )
             if restart:
                 a, cmd.ids, self.options = await self.db(inv.restart, scope, cmd.tid)

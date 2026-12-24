@@ -5,7 +5,9 @@ import { api, when, messages, size } from "./api";
 import { Button, Panel, notify } from "./ui";
 import { keys, Song } from "./online";
 
+import { Mode } from "./replay";
 export type Prefs = {
+  mode: string;
   sourceNames: Labels;
   alias: string;
   auto: boolean;
@@ -122,6 +124,7 @@ type Props = {
       scroll: number;
       score?: number;
       completed?: boolean;
+      queue?: string;
     }
   >;
 };
@@ -350,6 +353,7 @@ function List({
       ? {
           score: prior.score || 0,
           completed: !!prior.completed,
+          queue: prior.queue || "待复核",
           page: prior.page,
           q: prior.q,
           change: prior.change,
@@ -360,6 +364,7 @@ function List({
       : {
           score: 0,
           completed: false,
+          queue: "待复核",
           page: 0,
           q: "",
           change: "",
@@ -500,10 +505,21 @@ function List({
             </select>
             <select
               aria-label="复核状态"
-              value={filters.completed ? "done" : "open"}
-              onChange={(e) => change({ completed: e.target.value === "done" })}
+              value={filters.completed ? "done" : filters.queue}
+              onChange={(e) =>
+                change({
+                  completed: e.target.value === "done",
+                  queue: e.target.value === "done" ? "待复核" : e.target.value,
+                })
+              }
             >
-              <option value="open">待复核</option>
+              {["待复核", "待补查", "等待重试", "来源不可用", "无匹配"].map(
+                (q) => (
+                  <option key={q} value={q}>
+                    {q}
+                  </option>
+                ),
+              )}
               <option value="done">已处理</option>
             </select>
             <select
@@ -1066,6 +1082,7 @@ export function Preferences({
               value={p.alias}
               onChange={(e) => set({ ...p, alias: e.target.value })}
             />
+            <Mode value={p.mode} set={(mode) => set({ ...p, mode })} />
             <label>
               <input
                 type="checkbox"
@@ -1113,6 +1130,7 @@ export function Preferences({
                 scope,
                 name: p.alias,
                 auto_fill: p.auto,
+                mode: p.mode,
                 fields: p.fields,
               });
               await refresh();

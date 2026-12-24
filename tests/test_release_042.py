@@ -273,7 +273,7 @@ def test_partial_incremental_and_failure_atomicity(service, monkeypatch):
             "pending"
         ] == 0
         assert (await service.execute(_cmd("view", batch=bid)))["counts"] == {
-            "待复核": 1
+            "待补查": 1
         }
         await service.db(
             lambda db: db.execute(

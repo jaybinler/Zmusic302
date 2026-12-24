@@ -89,6 +89,16 @@ async def _qq(query):
                     for x in data.song.itemlist[:10]
                     if x.mid
                 ]
+            if "albumLookup" in query:
+                data = await client.album.get_detail(query["albumLookup"])
+                return [
+                    dict(
+                        id=data.album.mid,
+                        title=data.album.name,
+                        date=data.album.time_public,
+                        albumArtist=" / ".join(a.name for a in data.singers),
+                    )
+                ]
             mid = query["id"]
             song = (await client.song.get_detail(mid)).track
             if song.mid != mid:
@@ -183,6 +193,16 @@ async def fetch(src, query, timeout):
     try:
         async with asyncio.timeout(timeout):
             detail = isinstance(query, dict)
+            if detail and "albumLookup" in query:
+                release = query["albumLookup"]
+                if src not in ("qq", "netease") or not re.fullmatch(
+                    r"[A-Za-z0-9_-]{1,128}", release
+                ):
+                    raise Failure(400, "invalid_input")
+                items = await (_qq(query) if src == "qq" else _worker(src, query))
+                if not items or str(items[0].get("id")) != release:
+                    raise Failure(409, "selection_changed")
+                return [_clean(src, item) for item in items[:101]]
             if detail:
                 query = {k: query[k] for k in _KEYS if k in query}
             items = await (_qq(query) if src == "qq" else _worker(src, query))

@@ -9,7 +9,7 @@ from pydantic import Field
 
 from . import batch_store as data
 from . import enrichment, matching, replay, rescore
-from .online import Request
+from .online import Request, requests_made
 from .settings import Failure, Model
 
 
@@ -54,6 +54,8 @@ class BatchRequest(Model):
     token: str = Field(default="", max_length=64)
     delay: int = Field(default=2, ge=1, le=60)
     auto: bool = False
+    mode: Literal["strict", "smart", "relaxed"] = "smart"
+    search: bool = False
     resources: bool = False
     incremental: bool = True
     source: str = Field(default="", max_length=20)
@@ -148,11 +150,17 @@ class Batches:
                 continue
 
     async def _run(self, scope, bid):
+        self.albums = {}
         failures = 0
         try:
             while work := await self.db(data.next_item, scope, bid):
                 item, opt, prefs = work
-                status, requested = await self._item(scope, item, opt, prefs)
+                item["network"] = []
+                token = requests_made.set(item["network"])
+                try:
+                    status, requested = await self._item(scope, item, opt, prefs)
+                finally:
+                    requests_made.reset(token)
                 failures = failures + 1 if status == "失败" else 0
                 if not await self.db(data.has_pending, bid):
                     return
@@ -168,6 +176,9 @@ class Batches:
             except (OSError, sqlite3.Error, Failure):
                 # 恢复存储并重启时由 Catalog 将运行中的任务转为中断。
                 return
+
+        finally:
+            self.albums.clear()
 
     async def _item(self, scope, item, opt, prefs):
         cmd = Request(
@@ -185,12 +196,16 @@ class Batches:
                 return "跳过", False
             targets = json.loads(item["fields"])
             local = snap["local"]
+            mode = opt.get("mode", "strict")
             if opt.get("parent"):
                 rows = rescore.rank(local, json.loads(item["candidates"]))
                 errors = {}
-                cached, _ = rescore.decide(local, rows, targets)
+                cached, _ = rescore.decide(local, rows, targets, mode)
                 target = rescore.detail_target(
-                    local, rows, set(targets) - set(cached), prefs
+                    local,
+                    rows,
+                    set(targets) - set(cached),
+                    set(opt["details"]).intersection(prefs),
                 )
                 if target:
                     requested = True
@@ -204,12 +219,40 @@ class Batches:
                         )
                     except Failure as exc:
                         errors[target["source"]] = exc.code
+                if opt.get("search"):
+                    accepted, _ = rescore.decide(local, rows, targets, mode)
+                    gaps = set(targets) - set(accepted)
+                    if gaps:
+                        requested = True
+                        try:
+                            fresh, problems, _ = await self.online.candidates(
+                                cmd,
+                                snap,
+                                prefs,
+                                batch=True,
+                                targets=gaps,
+                                mode=mode,
+                                albums=self.albums,
+                            )
+                        except Failure as exc:
+                            if exc.code != "invalid_keyword":
+                                raise
+                            errors["检索"] = exc.code
+                        else:
+                            errors.update(problems)
+                            rows = rescore.rank(local, rows + fresh)
             else:
                 rows, errors, _ = await self.online.candidates(
-                    cmd, snap, prefs, batch=True
+                    cmd,
+                    snap,
+                    prefs,
+                    batch=True,
+                    targets=targets,
+                    mode=mode,
+                    albums=self.albums,
                 )
                 rows = rescore.rank(local, rows)
-            fields, reasons = rescore.decide(local, rows, targets)
+            fields, reasons = rescore.decide(local, rows, targets, mode)
             if not opt["auto"]:
                 fields = {}
             notes = [f"{s} · {code}" for s, code in errors.items()]
@@ -224,6 +267,8 @@ class Batches:
                     notes.append("仅生成候选")
             else:
                 status = "成功"
+            if status == "待复核" and mode != "strict":
+                item["route"] = rescore.route(rows, reasons, errors, opt["auto"])
             if fields:
                 notes.insert(0, "已补 " + "、".join(rescore.LABELS[k] for k in fields))
             await self.db(

@@ -127,9 +127,10 @@ def _value(k, rows):
     return choices
 
 
-def decide(local, rows, targets):
+def decide(local, rows, targets, mode="strict"):
     """逐字段选择可追溯的候选。缺少歌手或发行锚点时要求独立平台交叉验证。"""
-    strong = [r for r in rows if _recording(local, r)]
+    smart = mode in ("smart", "relaxed")
+    strong = [r for r in rows if (aligned(local, r) if smart else _recording(local, r))]
     needs_artist = not local.get("artist")
     needs_album = not local.get("album")
     artists = _value("artist", strong)
@@ -150,10 +151,28 @@ def decide(local, rows, targets):
         if not strong:
             reasons[k] = "版本冲突或录音证据不足" if rows else "无候选"
             continue
+        if smart and (
+            (needs_artist and len(artists) > 1)
+            or (needs_album and k not in ("lyrics", "artist") and len(albums) > 1)
+        ):
+            reasons[k] = "候选值不一致"
+            continue
         if needs_artist and not confirmed(artists):
             reasons[k] = "歌手缺少跨平台佐证"
             continue
-        if k not in ("artist", "lyrics") and needs_album and not confirmed(albums):
+        if (
+            k not in ("artist", "lyrics")
+            and needs_album
+            and not confirmed(albums)
+            and not (
+                smart
+                and len(albums) == 1
+                and any(
+                    r.get("release") and r.get("album") and r["points"]["时长"]
+                    for r in strong
+                )
+            )
+        ):
             reasons[k] = "专辑缺少跨平台佐证"
             continue
         evidence = (
@@ -162,7 +181,9 @@ def decide(local, rows, targets):
             else [
                 r
                 for r in strong
-                if r.get("album") and "年份不一致" not in r["conflicts"]
+                if r.get("album")
+                and "年份不一致" not in r["conflicts"]
+                and (not smart or not local.get("album") or r["points"]["专辑"])
             ]
         )
         values = _value(k, evidence)
@@ -183,18 +204,39 @@ def decide(local, rows, targets):
             reasons[k] = "候选值不一致"
             continue
         group = next(iter(values.values()))
-        if k not in ("artist", "lyrics", "album") and any(
-            len(_value(key, evidence)) > 1
-            for key in ("year", "track", "discNumber", "albumArtist")
+        if (
+            not smart
+            and k not in ("artist", "lyrics", "album")
+            and any(
+                len(_value(key, evidence)) > 1
+                for key in ("year", "track", "discNumber", "albumArtist")
+            )
         ):
             reasons[k] = "发行版本有分歧"
             continue
         if (
-            k in ("discNumber", "track")
+            not smart
+            and k in ("discNumber", "track")
             and not local.get("discNumber")
             and not confirmed(values)
         ):
             reasons[k] = "碟轨缺少跨平台佐证"
+            continue
+        if (
+            smart
+            and not confirmed(values)
+            and not any(
+                r["points"]["时长"]
+                or (
+                    mode == "relaxed"
+                    and r["points"]["专辑"]
+                    and r.get("release")
+                    and k not in RESOURCE
+                )
+                for r in group
+            )
+        ):
+            reasons[k] = "时长不足且缺少跨平台佐证"
             continue
         chosen = group[0].copy()
         chosen["corroborated"] = sorted({r["source"] for r in group})
@@ -244,3 +286,63 @@ def detail_target(local, rows, remaining, enabled):
             continue
         return row
     return None
+
+
+def aligned(local, row):
+    """匹配同一录音，允许相同版本标记，拒绝未知发行说明及已知矛盾。"""
+    p = row["points"]
+    if (
+        not p["曲名"]
+        or not p["版本"]
+        or (local.get("multi") and local.get("discNumber"))
+        or row.get("edition")
+    ):
+        return False
+    if not (p["歌手"] if local.get("artist") else p["专辑"] and row.get("artist")):
+        return False
+    if any(c.endswith("不一致") for c in row["conflicts"]):
+        return False
+    if p["时长"]:
+        return True
+    return bool(p["歌手"] and p["专辑"] and row.get("release"))
+
+
+def route(rows, reasons, errors, auto):
+    """区分需要人作选择的冲突和仍可自动查找的缺项。"""
+    if not auto or any(
+        reason in ("候选值不一致", "发行版本有分歧") for reason in reasons.values()
+    ):
+        return "待复核"
+    if (
+        any(
+            r["points"]["曲名"]
+            and r["points"]["歌手"]
+            and (
+                not r["points"]["版本"]
+                or r.get("edition")
+                or any(c.endswith("不一致") for c in r["conflicts"])
+            )
+            for r in rows
+        )
+        and "版本冲突或录音证据不足" in reasons.values()
+    ):
+        return "待复核"
+    if errors:
+        return (
+            "等待重试"
+            if set(errors.values()).intersection(
+                {
+                    "timeout",
+                    "source_rate",
+                    "source_cooling",
+                    "upstream_error",
+                    "worker_failed",
+                }
+            )
+            else "来源不可用"
+        )
+    return (
+        "待补查"
+        if any(r["points"]["曲名"] and r["points"]["歌手"] for r in rows)
+        else "无匹配"
+    )

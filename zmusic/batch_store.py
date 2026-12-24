@@ -7,6 +7,7 @@ from collections import Counter
 
 from . import enrichment as store
 from . import matching, rescore, rules
+from .fill import ITEMS
 from .online import Request
 from .settings import Failure
 from .storage import digest
@@ -100,10 +101,24 @@ def _options(db, cmd):
         "sources": enabled,
         "fields": sorted(set(cmd.fields)),
         "auto": cmd.auto,
+        "mode": cmd.mode,
         "delay": cmd.delay,
         "incremental": cmd.incremental,
         "folder": cmd.folder,
         "album": cmd.album,
+    }
+
+
+def ignored_fields(db, track, version):
+    """跨批次保留同一资料版本上每个字段的最后一次人工决定。"""
+    return {
+        r[0]
+        for r in db.execute(
+            """SELECT field FROM review_log WHERE id IN (
+        SELECT max(id) FROM review_log WHERE track=? AND version=? GROUP BY field)
+        AND decision IN ('忽略','保留现状')""",
+            (track, version),
+        )
     }
 
 
@@ -137,23 +152,17 @@ def _targets(db, cmd, t, opt, snap, record, dispatch):
             if set(targets).intersection(snap["locked"])
             else "已补齐或受保护"
         )
-    if dispatch and fields:
-        ignored = {
-            r[0]
-            for r in db.execute(
-                """SELECT field FROM review_log WHERE id IN (SELECT max(id) FROM review_log WHERE track=? AND version=?
-            GROUP BY field) AND decision IN ('忽略','保留现状')""",
-                (t["id"], snap["version"]),
-            )
-        }
+    if (dispatch or cmd.auto) and fields:
+        ignored = ignored_fields(db, t["id"], snap["version"])
         fields = [k for k in fields if k not in ignored]
         if not fields:
             reason = "已忽略或保留现状"
     if fields and (dispatch or cmd.incremental):
         for bid, targets in db.execute(
-            """SELECT i.batch,coalesce(i.remaining,i.fields) FROM batch_items i JOIN batches b ON b.id=i.batch
+            ITEMS
+            + """SELECT i.batch,coalesce(i.remaining,i.fields) FROM live i JOIN batches b ON b.id=i.batch
             WHERE i.track=? AND i.version=? AND b.scope=? AND
-            ((i.state='待执行' AND b.state IN ('运行中','暂停','中断')) OR (i.state='待复核' AND ?)) ORDER BY i.batch DESC""",
+            ((i.state='待执行' AND b.state IN ('运行中','暂停','中断')) OR (i.route='待复核' AND ?)) ORDER BY i.batch DESC""",
             (t["id"], snap["version"], cmd.scope, bool(dispatch)),
         ):
             existing = set(json.loads(targets))
@@ -201,7 +210,11 @@ def plan(db, cmd, dispatch=None):
             scan_change=cmd.scan_change,
         )
     if dispatch:
-        opt.update(sources=dispatch["sources"], dispatch=True)
+        opt.update(
+            sources=dispatch["sources"],
+            mode=dispatch.get("mode", "strict"),
+            dispatch=True,
+        )
     chosen = set(cmd.ids)
     items = []
     counts = Counter()
@@ -224,15 +237,29 @@ def plan(db, cmd, dispatch=None):
         fields, reason = _targets(
             db, cmd, t, opt, snap, frozen.get(t["sid"]), bool(dispatch)
         )
-        sig = digest(snap["version"], opt["sources"], fields, cmd.auto)
+        sig = digest(snap["version"], opt["sources"], fields, cmd.auto, opt["mode"])
         if not fields and not reason:
             reason = "已有任务或待复核记录"
         elif fields and cmd.incremental:
             old = db.execute(
-                """SELECT signature,i.state,reason FROM batch_items i WHERE track=? AND state NOT IN ('待执行','已取消') AND (state!='跳过' OR reason='没有匹配候选') ORDER BY batch DESC LIMIT 1""",
+                ITEMS
+                + """SELECT signature,i.route,reason FROM live i WHERE track=? AND state NOT IN ('待执行','已取消') AND (state!='跳过' OR reason='没有匹配候选') ORDER BY batch DESC LIMIT 1""",
                 (t["id"],),
             ).fetchone()
-            if old and old[0] == sig and old[1] in ("成功", "待复核", "已复核", "跳过"):
+            if (
+                old
+                and old[0] == sig
+                and old[1]
+                in (
+                    "成功",
+                    "待复核",
+                    "已复核",
+                    "跳过",
+                    "待补查",
+                    "无匹配",
+                    "来源不可用",
+                )
+            ):
                 reason = "资料未变化"
         if not reason:
             counts.update(fields)
@@ -355,12 +382,15 @@ def view(db, cmd):
     job = _job(db, cmd.scope, bid)
     counts = dict(
         db.execute(
-            "SELECT state,count(*) FROM batch_items WHERE batch=? GROUP BY state",
+            ITEMS + "SELECT route,count(*) FROM live WHERE batch=? GROUP BY route",
             (bid,),
         )
     )
-    query = """SELECT sid,title,state,reason,case when state='待复核' then coalesce(remaining,fields) else fields end fields FROM batch_items i JOIN tracks t ON t.id=i.track
-        WHERE batch=? AND (?='' OR state=?)"""
+    query = (
+        ITEMS
+        + """SELECT sid,title,route state,reason,case when state='待复核' then coalesce(remaining,fields) else fields end fields FROM live i JOIN tracks t ON t.id=i.track
+        WHERE batch=? AND (?='' OR route=?)"""
+    )
     args = [bid, cmd.status, cmd.status]
     if cmd.source or cmd.score or cmd.conflict:
         query += """ AND EXISTS(SELECT 1 FROM json_each(i.candidates) c
@@ -457,6 +487,11 @@ def transition(db, cmd):
 def _check_sources(db, opt):
     if opt.get("parent"):
         # 离线重评不依赖开关，补取只允许原先选定且当前仍启用的来源。
+        if opt.get("search"):
+            prefs = store.preferences(db, Request(action="overview"))
+            if not all(prefs.get(s, (False,))[0] for s in opt["search"]):
+                raise Failure(409, "source_disabled")
+            return {s: prefs[s] for s in opt["search"]}
         return (
             {
                 s: True
@@ -477,7 +512,8 @@ def _check_sources(db, opt):
 def _still_pending(db, parent, item):
     """重评期间已忽略或已处理的字段不允许再次写入。"""
     row = db.execute(
-        """SELECT coalesce(remaining,fields) FROM batch_items WHERE batch=? AND track=?
+        ITEMS
+        + """SELECT coalesce(remaining,fields) FROM live WHERE route!='已转交' AND batch=? AND track=?
         AND state='待复核' AND version=?""",
         (parent, item["track"], item["version"]),
     ).fetchone()
@@ -547,14 +583,28 @@ def finish(db, cmd, item, rows, fields, status, reason):
     ):
         return
     opt = json.loads(job["options"])
-    if not opt.get("parent"):
+    if not opt.get("parent") or opt.get("search"):
         _check_sources(db, opt)
+    elif item.get("network") and not set(item["network"]) <= set(
+        _check_sources(db, opt)
+    ):
+        raise Failure(409, "source_disabled")
     version = item["version"]
     sig = item["signature"]
+    if (
+        opt["auto"]
+        and status in ("待复核", "成功")
+        and ignored_fields(db, tid, version).intersection(json.loads(item["fields"]))
+    ):
+        db.execute(
+            "UPDATE batch_items SET state='跳过',reason='人工决定已变化' WHERE batch=? AND track=?",
+            (bid, tid),
+        )
+        return
     if status == "待复核" and not rows:
         if store.snapshot(db, cmd.scope, cmd.sid)["version"] != version:
             raise Failure(409, "selection_changed")
-    if rows:
+    if rows or opt.get("parent") and status == "待复核":
         if opt.get("parent") and not _still_pending(db, opt["parent"], item):
             db.execute(
                 "UPDATE batch_items SET state='跳过',reason='原记录已复核' WHERE batch=? AND track=?",
@@ -575,12 +625,46 @@ def finish(db, cmd, item, rows, fields, status, reason):
                 )
             version = snap["version"]
             remaining = [k for k in json.loads(item["fields"]) if k not in fields]
-            sig = digest(version, opt["sources"], remaining, opt["auto"])
+            sig = digest(
+                version,
+                opt["sources"],
+                remaining,
+                opt["auto"],
+                opt.get("mode", "strict"),
+            )
             db.executemany(
                 "INSERT INTO batch_events VALUES(?,?)",
                 ((snap["current"][k], bid) for k in fields),
             )
     remaining = [k for k in json.loads(item["fields"]) if k not in fields]
+    parent = opt.get("parent") if status in ("成功", "待复核") else None
+    if not parent and status in ("成功", "待复核") and opt["auto"]:
+        prior = db.execute(
+            ITEMS
+            + """SELECT batch,coalesce(remaining,fields) FROM live
+        WHERE track=? AND version=? AND batch<? AND route='等待重试' ORDER BY batch DESC LIMIT 1""",
+            (tid, item["version"], bid),
+        ).fetchone()
+        if prior and set(json.loads(prior[1])) <= set(json.loads(item["fields"])):
+            parent = prior[0]
+    route = item.get("route", status)
+    if parent:
+        previous = db.execute(
+            "SELECT coalesce(remaining,fields) FROM batch_items WHERE batch=? AND track=?",
+            (parent, tid),
+        ).fetchone()
+        excluded = set(json.loads(item["fields"])) | ignored_fields(
+            db, tid, item["version"]
+        )
+        extra = [k for k in json.loads(previous[0]) if k not in excluded]
+        if extra:
+            remaining.extend(extra)
+            route = status = "待复核"
+            reason += "；保留未选字段"
+    db.execute(
+        "INSERT OR REPLACE INTO fill_metrics VALUES(?,?,?,?,?)",
+        (bid, tid, parent, route, len(item.get("network", []))),
+    )
     db.execute(
         "UPDATE batch_items SET state=?,reason=?,candidates=?,version=?,signature=?,remaining=? WHERE batch=? AND track=?",
         (status, reason, _compact(rows), version, sig, json.dumps(remaining), bid, tid),
@@ -592,7 +676,8 @@ def review_rows(db, cmd):
     _job(db, cmd.scope, cmd.batch)
     snap = store.snapshot(db, cmd.scope, cmd.sid)
     r = db.execute(
-        "SELECT candidates,version FROM batch_items WHERE batch=? AND track=? AND state='待复核' ",
+        ITEMS
+        + "SELECT candidates,version FROM live WHERE batch=? AND track=? AND state='待复核' AND route NOT IN ('已转交','已回退')",
         (cmd.batch, snap["track"]),
     ).fetchone()
     if not r or snap["version"] != cmd.version or r[1] != cmd.version:

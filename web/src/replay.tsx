@@ -9,7 +9,131 @@ type Summary = {
   outcomes: Counts;
   reasons: Counts;
 };
+type Report = Summary & {
+  activity: Counts;
+  routes: Counts;
+  effective: Summary;
+  sources: Counts;
+  evidence: Counts;
+  samples: {
+    title: string;
+    values: { field: string; source: string; value: string }[];
+  }[];
+};
+/** 仅影响自动补缺的证据要求，始终保留版本与锁定检查。 */
+export function Mode({
+  value,
+  set,
+}: {
+  value: string;
+  set: (mode: string) => void;
+}) {
+  return (
+    <label>
+      补全策略{" "}
+      <select value={value} onChange={(e) => set(e.target.value)}>
+        <option value="strict">严格 · 跨平台核对碟轨</option>
+        <option value="smart">智能 · 按字段判断</option>
+        <option value="relaxed">宽松 · 可缺时长证据</option>
+      </select>
+    </label>
+  );
+}
+function Diagnosis({
+  data,
+  labels,
+  name,
+}: {
+  data: Report;
+  labels: Labels;
+  name: (s: string) => string;
+}) {
+  const { effective, activity, routes, sources, evidence } = data;
+  const entries = Object.values(effective.fields);
+  const rate = (a: number, b: number) =>
+    b ? ((100 * a) / b).toFixed(1) + "%" : "暂无数据";
+  const stats = {
+    activity,
+    routes,
+    sources,
+    evidence,
+    fields: effective.fields,
+    outcomes: effective.outcomes,
+  };
+  return (
+    <>
+      <h4>有效目标 · 排除跳过项</h4>
+      <p>
+        至少写入一项{" "}
+        {rate(
+          (effective.outcomes["全部补全"] || 0) +
+            (effective.outcomes["部分补全"] || 0),
+          Object.values(effective.outcomes).reduce((a, b) => a + b, 0),
+        )}{" "}
+        · 字段写入率{" "}
+        {rate(
+          entries.reduce((n, v) => n + (v["采纳"] || 0), 0),
+          entries.reduce((n, v) => n + v["目标"], 0),
+        )}
+      </p>
+      <p>
+        {Object.entries(activity)
+          .map(([k, n]) => k + " " + n + (k === "请求次数" ? " 次" : " 首"))
+          .join(" · ")}
+      </p>
+      <p>
+        当前状态 ·{" "}
+        {Object.entries(routes)
+          .map(([k, n]) => k + " " + n)
+          .join(" · ")}
+      </p>
+      <p>
+        有候选的歌曲 ·{" "}
+        {Object.entries(sources)
+          .map(([k, n]) => name(k) + " " + n)
+          .join(" · ") || "无"}
+      </p>
+      <p>
+        存有候选值的歌曲（不含未缓存正文） ·{" "}
+        {Object.entries(evidence)
+          .map(([k, n]) => labels[k] + " " + n)
+          .join(" · ") || "无"}
+      </p>
+      <a
+        download="fill-summary.json"
+        href={
+          "data:application/json;charset=utf-8," +
+          encodeURIComponent(JSON.stringify(stats, null, 2))
+        }
+      >
+        导出脱敏统计 JSON
+      </a>
+      {!!data.samples.length && (
+        <details>
+          <summary>抽查已写入记录 · 前 30 首</summary>
+          {data.samples.map((s, i) => (
+            <p key={i}>
+              {s.title} ·{" "}
+              {s.values
+                .map(
+                  (v) =>
+                    labels[v.field] +
+                    " " +
+                    v.value +
+                    "（" +
+                    name(v.source) +
+                    "）",
+                )
+                .join("、")}
+            </p>
+          ))}
+        </details>
+      )}
+    </>
+  );
+}
 type Preview = Summary & {
+  forecast: Counts;
   pending: number;
   lookups: number;
   token: string;
@@ -49,7 +173,7 @@ function Numbers({
               <th>{forecast ? "离线可采纳" : "自动写入"}</th>
               {forecast ? (
                 <>
-                  <th>仍需复核</th>
+                  <th>仍有疑问</th>
                   <th>无可用值</th>
                 </>
               ) : (
@@ -112,8 +236,10 @@ export function Replay({
   ids: string[];
   clear: () => void;
 }) {
-  const [report, setReport] = useState<Summary>(),
+  const [report, setReport] = useState<Report>(),
     [preview, setPreview] = useState<Preview>(),
+    [mode, setMode] = useState("smart"),
+    [search, setSearch] = useState(false),
     [resources, setResources] = useState(false),
     [targets, setTargets] = useState<string[]>([...keys]),
     [error, setError] = useState(""),
@@ -126,6 +252,8 @@ export function Replay({
     ids,
     targets,
     resources,
+    mode,
+    search,
   ]);
   useEffect(() => {
     seq.current++;
@@ -133,7 +261,7 @@ export function Replay({
   }, [fingerprint]);
   useEffect(() => {
     let live = true;
-    api<Summary>("batch", { scope, batch, action: "report" })
+    api<Report>("batch", { scope, batch, action: "report" })
       .then((r) => {
         if (live) setReport(r);
       })
@@ -144,7 +272,7 @@ export function Replay({
       live = false;
     };
   }, [batch, scope, count]);
-  const args = { scope, batch, ids, fields: targets, resources };
+  const args = { scope, batch, ids, fields: targets, resources, mode, search };
   const apply = async () => {
     if (
       !preview ||
@@ -152,9 +280,11 @@ export function Replay({
         "将对 " +
           preview.pending +
           " 首曲目执行高置信度补缺。" +
-          (resources
-            ? "最多为 " + preview.lookups + " 首按标识补取详情。"
-            : "全程离线。") +
+          (search
+            ? "未解决项将向已启用的原来源发送曲名和歌手。"
+            : resources
+              ? "最多为 " + preview.lookups + " 首按标识补取详情。"
+              : "全程离线。") +
           "修改单独记录，可按新批次回退。",
       )
     )
@@ -184,6 +314,7 @@ export function Replay({
           <p>
             按本批次目标字段和自动写入记录统计，不含后续人工操作或回退。没有目标字段的记录不计入。
           </p>
+          <Diagnosis data={report} labels={fields} name={name} />
           <Numbers data={report} labels={fields} />
         </details>
       )}
@@ -192,9 +323,21 @@ export function Replay({
           <h3>重评已有候选</h3>
           <p>
             来源批次 #{batch} ·{" "}
-            {ids.length ? "已勾选 " + ids.length : "全部待复核 " + count}{" "}
+            {ids.length ? "已勾选 " + ids.length : "全部未决 " + count}{" "}
             首。仅处理仍缺失且未受保护的字段。下方列表筛选不改变范围，可勾选曲目缩小范围。
           </p>
+          <div className="lib-bar">
+            <Mode value={mode} set={setMode} />
+            <label>
+              <input
+                type="checkbox"
+                checked={search}
+                disabled={busy}
+                onChange={(e) => setSearch(e.target.checked)}
+              />{" "}
+              允许联网补查未解决项（发送曲名和歌手）
+            </label>
+          </div>
           <div className="lib-bar">
             {keys.map((k) => (
               <label key={k}>
@@ -256,7 +399,8 @@ export function Replay({
           {preview && (
             <div>
               <strong>
-                可处理 {preview.pending} 首 · 预计按标识补取 {preview.lookups}{" "}
+                可处理 {preview.pending} 首 ·{" "}
+                {search ? "预计联网补查" : "预计按标识补取"} {preview.lookups}{" "}
                 首
               </strong>
               {Object.entries(preview.skipped).map(([k, n]) => (
@@ -265,7 +409,16 @@ export function Replay({
                 </p>
               ))}
               <p>
-                以下预估仅使用已存候选。旧版未缓存待复核封面和国内来源歌词正文。补取仅在执行时进行，每首最多选一个已启用的国内来源，不重新搜索。
+                以下预估仅使用已存候选。旧版未缓存待复核封面和国内来源歌词正文。
+                {search
+                  ? "执行时仅对未解决项重新搜索。"
+                  : "按标识补取仅在执行时进行，每首最多选一个已启用的国内来源，不重新搜索。"}
+              </p>
+              <p>
+                预计离线结果 ·{" "}
+                {Object.entries(preview.forecast)
+                  .map(([k, n]) => k + " " + n + " 首")
+                  .join(" · ")}
               </p>
               <Numbers data={preview} labels={fields} forecast />
               {!!preview.samples.length && (
@@ -286,7 +439,11 @@ export function Replay({
                 </details>
               )}
               <Button disabled={busy || !preview.pending} job={apply}>
-                {resources ? "重评并按需补取" : "离线重评并自动采纳"}
+                {search
+                  ? "重评并联网补查"
+                  : resources
+                    ? "重评并按需补取"
+                    : "离线重评并自动采纳"}
               </Button>
             </div>
           )}

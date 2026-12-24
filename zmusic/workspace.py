@@ -5,6 +5,7 @@ import time
 import unicodedata
 
 from . import enrichment, matching
+from .fill import ITEMS
 from .settings import Failure
 from .storage import digest
 
@@ -198,6 +199,10 @@ def preferences(db, scope):
     ).fetchone()
     return dict(
         sourceNames={key: entry[0] for key, entry in SOURCES.items()},
+        mode=(
+            db.execute("SELECT mode FROM fill_modes WHERE scope=?", (scope,)).fetchone()
+            or ["smart"]
+        )[0],
         alias=row["alias"] if row else "",
         auto=bool(row and row["auto"]),
         fields=json.loads(row["fields"]) if row else list(matching.FIELDS),
@@ -223,6 +228,7 @@ def save(db, cmd):
             json.dumps(sorted(set(cmd.fields))),
         ),
     )
+    db.execute("INSERT OR REPLACE INTO fill_modes VALUES(?,?)", (cmd.scope, cmd.mode))
     return preferences(db, cmd.scope)
 
 
@@ -269,7 +275,8 @@ def overview(db, scope, indexed=False):
         (scope,),
     ).fetchone()
     pending = db.execute(
-        "SELECT count(distinct track) FROM batch_items i JOIN tracks t ON i.track=t.id WHERE t.scope=? AND i.state='待复核' AND t.review=0",
+        ITEMS
+        + "SELECT count(distinct track) FROM live i JOIN tracks t ON i.track=t.id WHERE t.scope=? AND i.route='待复核' AND t.review=0",
         (scope,),
     ).fetchone()[0]
     recent = db.execute(
@@ -342,7 +349,7 @@ def _fill_progress(db, scope, scan):
     ):
         counts = dict(
             db.execute(
-                "SELECT state,count(*) FROM batch_items WHERE batch=? GROUP BY state",
+                ITEMS + "SELECT route,count(*) FROM live WHERE batch=? GROUP BY route",
                 (bid,),
             )
         )
@@ -411,11 +418,12 @@ def query(db, cmd):
         page = _page(
             db,
             cmd,
-            """SELECT * FROM (SELECT i.batch,t.sid,i.title,i.track,i.reason,i.state,
+            ITEMS
+            + """SELECT * FROM (SELECT i.batch,t.sid,i.title,i.track,i.reason,i.state,
         json_extract(t.summary,'$.artist') artist,coalesce(i.remaining,i.fields) fields,
         row_number() OVER(PARTITION BY track,case when i.state='已复核' then i.batch end ORDER BY i.batch DESC) AS position
-        FROM batch_items i JOIN tracks t ON t.id=i.track JOIN batches b ON b.id=i.batch
-        WHERE t.scope=? AND b.scope=t.scope AND t.review=0 AND i.state=? AND (?=0 OR i.batch=?)
+        FROM live i JOIN tracks t ON t.id=i.track JOIN batches b ON b.id=i.batch
+        WHERE t.scope=? AND b.scope=t.scope AND t.review=0 AND i.route=? AND (?=0 OR i.batch=?)
         AND instr(lower(i.title||t.sid||coalesce(json_extract(t.summary,'$.artist'),'')),lower(?))
         AND (?='' OR EXISTS(SELECT 1 FROM json_each(CASE WHEN i.state='已复核' THEN i.fields ELSE coalesce(i.remaining,i.fields) END) WHERE value=?))
         AND ((?='' AND ?=0) OR EXISTS(SELECT 1 FROM json_each(i.candidates) WHERE
@@ -423,7 +431,7 @@ def query(db, cmd):
         AND (?='' OR instr(i.reason,?))) WHERE position=1""",
             (
                 scope,
-                "已复核" if cmd.completed else "待复核",
+                "已复核" if cmd.completed else cmd.queue,
                 cmd.tid,
                 cmd.tid,
                 cmd.q,
@@ -644,7 +652,7 @@ def task_summary(db, item):
         opts = json.loads(row[0])
         counts = dict(
             db.execute(
-                "SELECT state,count(*) FROM batch_items WHERE batch=? GROUP BY state",
+                ITEMS + "SELECT route,count(*) FROM live WHERE batch=? GROUP BY route",
                 (tid,),
             )
         )

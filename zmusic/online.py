@@ -4,6 +4,7 @@ import asyncio
 import re
 import secrets
 import time
+from contextvars import ContextVar
 from typing import Literal
 
 from pydantic import Field
@@ -11,6 +12,8 @@ from pydantic import Field
 from . import domestic, matching, providers, rescore
 from . import enrichment as store
 from .settings import Failure, Model
+
+requests_made = ContextVar("requests_made", default=None)
 
 
 class Request(Model):
@@ -86,6 +89,9 @@ class Online:
             if not enabled:
                 raise Failure(409, "source_disabled")
             self.last[src] = time.monotonic()
+            meter = requests_made.get()
+            if meter is not None:
+                meter.append(src)
             task = asyncio.create_task(providers.fetch(src, query, timeout))
             self.active[src] = task
             try:
@@ -123,7 +129,105 @@ class Online:
             raise Failure(404, "not_found")
         return matching.assess(local, items[0])
 
-    async def candidates(self, cmd, snapshot, prefs, *, batch=False):
+    async def _album_data(self, cmd, local, rows, prefs, targets, albums, errors):
+        """同一批次只复用同平台同发行的专辑资料，曲序与歌词永不共享。"""
+        if albums is None:
+            return
+        fetched = False
+        for row in rows:
+            if (
+                not row.get("release")
+                or not row["points"]["专辑"]
+                or not rescore.aligned(local, row)
+            ):
+                continue
+            key = (row["source"], row["release"], row["album"])
+            cache = albums.get(key, {})
+            if (
+                row["source"] in ("netease", "qq")
+                and not cache.get("checked")
+                and (
+                    ("albumArtist" in targets and not row.get("albumArtist"))
+                    or row["source"] == "netease"
+                    and any(
+                        k in targets and not row.get(k) for k in ("discNumber", "track")
+                    )
+                )
+            ):
+                cache["checked"] = True
+                try:
+                    info = await self._read(
+                        cmd, row["source"], {"albumLookup": row["release"]}
+                    )
+                    if (
+                        info
+                        and info[0].get("id") == row["release"]
+                        and info[0].get("title") == row["album"]
+                    ):
+                        for k in ("albumArtist", "year"):
+                            if info[0].get(k):
+                                cache[k] = info[0][k]
+                        cache["songs"] = {t["id"]: t for t in info[1:101]}
+                except Failure as exc:
+                    errors[row["source"]] = exc.code
+            song = cache.get("songs", {}).get(row["id"], {})
+            if song.get("title") == row["title"]:
+                for k in ("track", "discNumber"):
+                    if song.get(k):
+                        row.setdefault(k, song[k])
+            for k in ("albumArtist", "year", "coverArt", "image", "coverSource"):
+                if k in cache:
+                    row.setdefault(k, cache[k])
+            if (
+                "coverArt" in targets
+                and not row.get("coverArt")
+                and not fetched
+                and row["source"] == "mb"
+                and prefs.get("caa", (False,))[0]
+                and row["points"]["时长"]
+                and len(
+                    {
+                        r.get("release")
+                        for r in rows
+                        if r["source"] == "mb" and rescore.aligned(local, r)
+                    }
+                )
+                == 1
+            ):
+                fetched = True
+                try:
+                    result = await self._read(cmd, "caa", row["release"])
+                    if result:
+                        row.update(result[0], coverSource="caa")
+                except Failure as exc:
+                    errors["caa"] = exc.code
+            if key not in albums and len(albums) >= 12:
+                albums.pop(next(iter(albums)))
+            cache.update(
+                {
+                    k: row[k]
+                    for k in ("albumArtist", "year", "coverArt", "image", "coverSource")
+                    if row.get(k)
+                    and k not in row["blocked"]
+                    and not (
+                        k in ("coverArt", "image", "coverSource")
+                        and row.get("coverError")
+                    )
+                }
+            )
+            albums[key] = cache
+
+    async def candidates(
+        self,
+        cmd,
+        snapshot,
+        prefs,
+        *,
+        batch=False,
+        targets=(),
+        mode="strict",
+        albums=None,
+    ):
         """共享来源限速及版本判断，仅返回候选和允许补缺的字段。"""
         local = snapshot["local"]
         original, artist = local.get("title", ""), local.get("artist", "")
@@ -154,7 +258,18 @@ class Online:
         generation = self.generation
 
         async def candidates(src):
-            items = await self._read(cmd, src, mb_query if src == "mb" else query)
+            keyword = mb_query if src == "mb" else query
+            try:
+                items = await self._read(cmd, src, keyword)
+            except Failure as exc:
+                if (
+                    not targets
+                    or mode == "strict"
+                    or len(sources) < 2
+                    or exc.code not in ("timeout", "upstream_error")
+                ):
+                    raise
+                items = await self._read(cmd, src, keyword)
             ranked = (
                 rescore.rank(local, items)
                 if batch
@@ -166,35 +281,70 @@ class Online:
                 for item in ranked:
                     item["loaded"] = False
                     item["eligible"] = False
-                # 快速搜索缺少专辑与时长。只对首个曲名、歌手都吻合的候选追加一次详情核查。
-                if (
-                    cmd.auto
-                    and ranked[0]["points"]["曲名"]
-                    and ranked[0]["points"]["歌手"]
-                ):
+                limit = 3 if targets and mode != "strict" else 1
+                for idx, row in enumerate(ranked[:limit]):
+                    if (
+                        not cmd.auto
+                        or not row["points"]["曲名"]
+                        or not row["points"]["歌手"]
+                    ):
+                        continue
+                    if limit > 1 and (
+                        not row["points"]["版本"]
+                        or any(c.endswith("不一致") for c in row["conflicts"])
+                    ):
+                        continue
                     try:
-                        ranked[0] = await self.resources(cmd, local, ranked[0])
+                        ranked[idx] = await self.resources(cmd, local, row)
                     except Failure as exc:
                         error = exc.code
+                        if error == "not_found":
+                            continue
+                        break
+                    if limit > 1 and set(targets) <= set(
+                        rescore.decide(
+                            local, rescore.rank(local, ranked), targets, mode
+                        )[0]
+                    ):
+                        break
             return ranked, error
 
-        results = await asyncio.gather(
-            *(candidates(s) for s in sources),
-            return_exceptions=True,
-        )
-        if generation != self.generation:
-            raise Failure(409, "selection_changed")
         rows, errors = [], {}
-        for src, items in zip(sources, results):
-            if isinstance(items, Exception):
-                errors[src] = (
-                    items.code if isinstance(items, Failure) else "upstream_error"
-                )
-            else:
-                ranked, problem = items
-                rows.extend(ranked)
-                if problem:
-                    errors[src] = problem
+        groups = [sources]
+        if targets and mode != "strict" and cmd.auto:
+            primary = (
+                domestic.SOURCES if re.search(r"[一-鿿]", query) else {"mb", "lrc"}
+            )
+            groups = [
+                [s for s in sources if s in primary],
+                [s for s in sources if s not in primary],
+            ]
+        for group in groups:
+            if not group:
+                continue
+            results = await asyncio.gather(
+                *(candidates(s) for s in group), return_exceptions=True
+            )
+            if generation != self.generation:
+                raise Failure(409, "selection_changed")
+            for src, items in zip(group, results):
+                if isinstance(items, Exception):
+                    errors[src] = (
+                        items.code if isinstance(items, Failure) else "upstream_error"
+                    )
+                else:
+                    ranked, problem = items
+                    rows.extend(ranked)
+                    if problem:
+                        errors[src] = problem
+            if targets and mode != "strict" and cmd.auto:
+                await self._album_data(cmd, local, rows, prefs, targets, albums, errors)
+                if generation != self.generation:
+                    raise Failure(409, "selection_changed")
+                if set(targets) <= set(
+                    rescore.decide(local, rescore.rank(local, rows), targets, mode)[0]
+                ):
+                    break
         rows.sort(key=lambda r: (r["score"], bool(r.get("synced"))), reverse=True)
         if batch:
             return rows, errors, []

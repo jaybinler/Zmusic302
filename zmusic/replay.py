@@ -5,6 +5,7 @@ import time
 from collections import Counter, defaultdict
 
 from . import batch_store, domestic, enrichment, matching, providers, rescore
+from .fill import ITEMS
 from .settings import Failure
 from .storage import digest
 
@@ -70,22 +71,69 @@ def report(db, cmd):
     batch_store._job(db, cmd.scope, cmd.batch)
     result = _summary()
     events = defaultdict(set)
-    for tid, k in db.execute(
-        """SELECT e.track,e.field FROM batch_events b JOIN online_events e ON e.id=b.event WHERE b.batch=?""",
+    proof = defaultdict(list)
+    for tid, k, value, source in db.execute(
+        """SELECT e.track,e.field,e.value,case when e.field='coverArt' then json_extract(e.evidence,'$.coverSource') else json_extract(e.evidence,'$.source') end FROM batch_events b JOIN online_events e ON e.id=b.event WHERE b.batch=?""",
         (cmd.batch,),
     ):
         events[tid].add(k)
-    for tid, fields, state, reason in db.execute(
-        "SELECT track,fields,state,reason FROM batch_items WHERE batch=?", (cmd.batch,)
+        proof[tid].append(
+            dict(
+                field=k,
+                source=source or "",
+                value=value if k not in rescore.RESOURCE else "已校验",
+            )
+        )
+    sources = Counter()
+    evidence = Counter()
+    stats = Counter()
+    routes = Counter()
+    effective = _summary()
+    samples = []
+    for tid, fields, state, reason, route, network, title, candidates in db.execute(
+        ITEMS
+        + "SELECT i.track,i.fields,i.state,i.reason,i.route,m.network,i.title,i.candidates FROM live i LEFT JOIN fill_metrics m USING(batch,track) WHERE i.batch=? ORDER BY i.track",
+        (cmd.batch,),
     ):
         if state in ("待执行", "已取消"):
             continue
+        if state != "跳过":
+            saved = json.loads(candidates)
+            sources.update(
+                {r["source"] for r in saved if r.get("source") in providers.SOURCES}
+            )
+            evidence.update(
+                {
+                    k
+                    for k in json.loads(fields)
+                    if k in matching.FIELDS and any(r.get(k) for r in saved)
+                }
+            )
+        routes[route] += 1
         _count(result, json.loads(fields), events[tid])
+        if state == "跳过":
+            stats["跳过"] += 1
+        else:
+            stats[
+                "旧版未记录" if network is None else "实际联网" if network else "未联网"
+            ] += 1
+            stats["请求次数"] += network or 0
+            _count(effective, json.loads(fields), events[tid])
+        if events[tid] and len(samples) < 30:
+            samples.append(dict(title=title, values=proof[tid]))
         if state in ("失败", "待复核", "跳过"):
             for problem in set(explain(reason).split("；")):
                 if problem.startswith("已补 "):
                     continue
                 result["reasons"][problem or "原批次未记录具体原因"] += 1
+    result.update(
+        sources=sources,
+        evidence=evidence,
+        activity=stats,
+        routes=routes,
+        effective=effective,
+        samples=samples,
+    )
     return result
 
 
@@ -108,13 +156,26 @@ def plan(db, cmd):
         )
         if not enabled:
             raise Failure(409, "source_disabled")
+    search = (
+        sorted(
+            s
+            for (s,) in db.execute("SELECT source FROM online_sources WHERE enabled=1")
+            if s in opts["sources"]
+        )
+        if cmd.search
+        else []
+    )
+    if cmd.search and not set(search) - {"caa"}:
+        raise Failure(409, "source_disabled")
     opt = {
+        "mode": cmd.mode,
+        "search": search,
         "sources": opts["sources"],
         "parent": cmd.batch,
         "details": enabled,
         "auto": True,
         "fields": sorted(set(cmd.fields)),
-        "delay": (opts["delay"] or 2) if enabled else 0,
+        "delay": (opts["delay"] or 2) if enabled or search else 0,
     }
     result = _summary()
     items = []
@@ -123,9 +184,11 @@ def plan(db, cmd):
     samples = []
     lookups = 0
     marks = []
+    forecast = Counter()
     for i in db.execute(
-        """SELECT i.*,t.sid,t.review FROM batch_items i JOIN tracks t ON t.id=i.track
-        WHERE batch=? AND t.scope=? AND i.state='待复核' ORDER BY i.track""",
+        ITEMS
+        + """SELECT i.*,t.sid,t.review FROM live i JOIN tracks t ON t.id=i.track
+        WHERE batch=? AND t.scope=? AND i.state='待复核' AND i.route!='已转交' ORDER BY i.track""",
         (cmd.batch, cmd.scope),
     ):
         if selection and i["sid"] not in selection:
@@ -137,12 +200,13 @@ def plan(db, cmd):
         if snap["version"] != i["version"]:
             skipped["记录已变化"] += 1
             continue
+        ignored = batch_store.ignored_fields(db, i["track"], snap["version"])
         targets = _remaining(
             snap,
             [
                 k
                 for k in json.loads(i["remaining"] or i["fields"])
-                if k in opt["fields"]
+                if k in opt["fields"] and k not in ignored
             ],
         )
         if not targets:
@@ -150,7 +214,14 @@ def plan(db, cmd):
             continue
         local = snap["local"]
         rows = rescore.rank(local, json.loads(i["candidates"]))
-        accepted, reasons = rescore.decide(local, rows, targets)
+        accepted, reasons = rescore.decide(local, rows, targets, cmd.mode)
+        forecast[
+            "成功"
+            if not reasons
+            else rescore.route(rows, reasons, {}, True)
+            if cmd.mode != "strict"
+            else "待复核"
+        ] += 1
         _count(result, targets, accepted)
         result["reasons"].update(set(reasons.values()))
         for k, reason in reasons.items():
@@ -159,7 +230,9 @@ def plan(db, cmd):
                 if reason in ("无候选", "无字段候选", "资源正文未缓存")
                 else "复核"
             ] += 1
-        if rescore.detail_target(local, rows, set(targets) - set(accepted), enabled):
+        if (search and len(accepted) < len(targets)) or rescore.detail_target(
+            local, rows, set(targets) - set(accepted), enabled
+        ):
             lookups += 1
         if accepted and len(samples) < 30:
             samples.append(
@@ -203,6 +276,7 @@ def plan(db, cmd):
             pending=len(items),
             skipped=skipped,
             lookups=lookups,
+            forecast=forecast,
             samples=samples,
         )
     if not items or cmd.token != token:
@@ -215,5 +289,9 @@ def plan(db, cmd):
         """INSERT INTO batch_items(batch,track,state,version,signature,fields,title,candidates)
         SELECT ?,?,'待执行',?,?,?,?,candidates FROM batch_items WHERE batch=? AND track=?""",
         ((bid, *item) for item in items),
+    )
+    db.execute(
+        "INSERT OR IGNORE INTO scan_links SELECT scan,? FROM scan_links WHERE batch=?",
+        (bid, cmd.batch),
     )
     return bid
