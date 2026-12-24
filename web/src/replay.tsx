@@ -10,6 +10,13 @@ type Summary = {
   reasons: Counts;
 };
 type Report = Summary & {
+  diagnostics: {
+    legacy: number;
+    scheduled: number;
+    fieldReasons: Record<string, Counts>;
+    sourceErrors: Record<string, Counts>;
+    sourceCalls: Counts;
+  };
   activity: Counts;
   routes: Counts;
   effective: Summary;
@@ -39,11 +46,30 @@ export function Mode({
     </label>
   );
 }
+const errors: CountsLabel = {
+  source_rate: "限流或暂不可用",
+  source_cooling: "暂时退避",
+  source_restricted: "访问受限",
+  timeout: "超时",
+  upstream_error: "上游异常",
+  worker_failed: "子进程异常",
+  invalid_cover: "封面无效",
+  cover_limit: "封面超限",
+  lyric_mismatch: "歌词不匹配",
+  source_disabled: "来源停用",
+  not_found: "无详情",
+  other: "其他异常",
+  selection_changed: "记录已变化",
+  source_credentials: "授权异常",
+};
+type CountsLabel = Record<string, string>;
 function Diagnosis({
+  batch,
   data,
   labels,
   name,
 }: {
+  batch: number;
   data: Report;
   labels: Labels;
   name: (s: string) => string;
@@ -52,7 +78,15 @@ function Diagnosis({
   const entries = Object.values(effective.fields);
   const rate = (a: number, b: number) =>
     b ? ((100 * a) / b).toFixed(1) + "%" : "暂无数据";
+  const d = data.diagnostics;
+  const detail = (values: Counts) =>
+    Object.entries(values)
+      .sort((a, b) => b[1] - a[1])
+      .map(([k, n]) => (errors[k] || k) + " " + n + " 首")
+      .join(" · ");
   const stats = {
+    batch,
+    diagnostics: d,
     activity,
     routes,
     sources,
@@ -99,8 +133,44 @@ function Diagnosis({
           .map(([k, n]) => labels[k] + " " + n)
           .join(" · ") || "无"}
       </p>
+      {!!d.scheduled && (
+        <p>
+          已安排自动重试 {d.scheduled} 首。批次完成 5
+          分钟后仅向相关来源再查一次，结果单独记录。
+        </p>
+      )}
+      <details>
+        <summary>字段未写入原因与来源异常</summary>
+        {!!d.legacy && (
+          <p>
+            旧记录 {d.legacy}{" "}
+            首，仅提取已保存的平台错误，缺失的逐字段原因无法还原。
+          </p>
+        )}
+        {Object.entries(d.fieldReasons).map(([k, v]) => (
+          <p key={k}>
+            <strong>{labels[k]}</strong> · {detail(v)}
+          </p>
+        ))}
+        {Array.from(
+          new Set([
+            ...Object.keys(d.sourceCalls),
+            ...Object.keys(d.sourceErrors),
+          ]),
+        ).map((k) => (
+          <p key={k}>
+            <strong>{name(k)}</strong> · {d.sourceCalls[k] ?? 0} 次已记录调用 ·{" "}
+            {detail(d.sourceErrors[k] || {}) || "无已记录异常"}
+          </p>
+        ))}
+        {!d.legacy &&
+          !Object.keys(d.fieldReasons).length &&
+          !Object.keys(d.sourceErrors).length && (
+            <p>无未写入原因或来源异常记录</p>
+          )}
+      </details>
       <a
-        download="fill-summary.json"
+        download={`fill-summary-${batch}.json`}
         href={
           "data:application/json;charset=utf-8," +
           encodeURIComponent(JSON.stringify(stats, null, 2))
@@ -314,7 +384,7 @@ export function Replay({
           <p>
             按本批次目标字段和自动写入记录统计，不含后续人工操作或回退。没有目标字段的记录不计入。
           </p>
-          <Diagnosis data={report} labels={fields} name={name} />
+          <Diagnosis batch={batch} data={report} labels={fields} name={name} />
           <Numbers data={report} labels={fields} />
         </details>
       )}
@@ -335,7 +405,7 @@ export function Replay({
                 disabled={busy}
                 onChange={(e) => setSearch(e.target.checked)}
               />{" "}
-              允许联网补查未解决项（发送曲名和歌手）
+              允许联网补查未解决项（发送曲名和歌手，临时失败最多自动重试一轮）
             </label>
           </div>
           <div className="lib-bar">

@@ -269,7 +269,11 @@ def commit(db, cmd, row, decision):
         if decision in ("撤销", "批次回退") and not prev:
             raise Failure(409, "selection_changed")
         value, ref = None, None
-        proof = {a: b for a, b in row.items() if a not in ("lyrics", "coverArt")}
+        proof = {
+            a: b
+            for a, b in row.items()
+            if a not in ("lyrics", "coverArt", "coverPixels", "coverArea")
+        }
         if cmd.batch:
             proof["reviewBatch"] = cmd.batch
         if decision == "自动":

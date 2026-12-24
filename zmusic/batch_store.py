@@ -5,8 +5,8 @@ import re
 import time
 from collections import Counter
 
+from . import diagnosis, matching, rescore, rules
 from . import enrichment as store
-from . import matching, rescore, rules
 from .fill import ITEMS
 from .online import Request
 from .settings import Failure
@@ -353,7 +353,7 @@ def claim(db):
         )
         if bid:
             return scope, bid
-    return None
+    return diagnosis.claim(db, enabled)
 
 
 def _job(db, scope, bid):
@@ -514,7 +514,7 @@ def _still_pending(db, parent, item):
     row = db.execute(
         ITEMS
         + """SELECT coalesce(remaining,fields) FROM live WHERE route!='已转交' AND batch=? AND track=?
-        AND state='待复核' AND version=?""",
+        AND route!='已回退' AND state='待复核' AND version=?""",
         (parent, item["track"], item["version"]),
     ).fetchone()
     return bool(row and set(json.loads(item["fields"])) <= set(json.loads(row[0])))
@@ -558,7 +558,9 @@ def _compact(rows):
             continue
         counts[src] += 1
         row = {
-            k: v for k, v in r.items() if k not in ("coverArt", "image", "coverSource")
+            k: v
+            for k, v in r.items()
+            if k not in ("coverArt", "image", "coverSource", "coverPixels", "coverArea")
         }
         if "loaded" in row:
             row["loaded"] = False
@@ -661,6 +663,7 @@ def finish(db, cmd, item, rows, fields, status, reason):
             remaining.extend(extra)
             route = status = "待复核"
             reason += "；保留未选字段"
+    diagnosis.record(db, item, opt, route)
     db.execute(
         "INSERT OR REPLACE INTO fill_metrics VALUES(?,?,?,?,?)",
         (bid, tid, parent, route, len(item.get("network", []))),

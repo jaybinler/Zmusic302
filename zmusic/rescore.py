@@ -4,6 +4,7 @@ import re
 from collections import defaultdict
 
 from . import domestic, matching, quality, rules
+from . import evidence as support
 
 RESOURCE = {"coverArt", "lyrics"}
 LABELS = {
@@ -47,6 +48,8 @@ def rank(local, rows):
         row = {k: v for k, v in raw.items() if k not in _DERIVED}
         if not row.get("id") or not row.get("title") or not row.get("source"):
             continue
+        if row.get("discNumber") and row["source"] in domestic.SOURCES:
+            row["discNumber"] = domestic.disc_position(row["discNumber"])
         if row.get("lyrics"):
             row["synced"] = bool(matching.STAMP.search(row["lyrics"]))
         scored = matching.assess(base, dict(row, title=title(row["title"])))
@@ -148,6 +151,33 @@ def decide(local, rows, targets, mode="strict"):
         if local.get(k) or k in local["manual"] or k not in local["missing"]:
             reasons[k] = "已有值或受保护"
             continue
+        if smart and k == "lyrics" and local.get("artist"):
+            recordings = [r for r in rows if recording_match(r)]
+            if recordings:
+                synced = _value(k, recordings)
+                if (
+                    synced
+                    and (len(synced) == 1 or support.equivalent(k, synced))
+                    and (
+                        any(
+                            "专辑不一致" not in r["conflicts"]
+                            for group in synced.values()
+                            for r in group
+                        )
+                        or len(
+                            {r["source"] for group in synced.values() for r in group}
+                        )
+                        >= 2
+                    )
+                ):
+                    matches = [r for group in synced.values() for r in group]
+                    selected[k] = dict(
+                        matches[0], corroborated=sorted({r["source"] for r in matches})
+                    )
+                    continue
+                if len(synced) > 1:
+                    reasons[k] = "候选值不一致"
+                    continue
         if not strong:
             reasons[k] = "版本冲突或录音证据不足" if rows else "无候选"
             continue
@@ -200,10 +230,24 @@ def decide(local, rows, targets, mode="strict"):
                 else "无字段候选"
             )
             continue
-        if len(values) > 1:
+        if len(values) > 1 and smart and support.equivalent(k, values):
+            group = sorted(
+                (r for v in values.values() for r in v),
+                key=lambda r: r.get("coverArea", 0),
+                reverse=True,
+            )
+        elif (
+            len(values) > 1
+            and smart
+            and k in ("albumArtist", "discNumber", "track")
+            and (consensus := support.consensus(values))
+        ):
+            group = consensus
+        elif len(values) > 1:
             reasons[k] = "候选值不一致"
             continue
-        group = next(iter(values.values()))
+        else:
+            group = next(iter(values.values()))
         if (
             not smart
             and k not in ("artist", "lyrics", "album")
@@ -225,6 +269,15 @@ def decide(local, rows, targets, mode="strict"):
         if (
             smart
             and not confirmed(values)
+            and not (
+                k == "albumArtist"
+                and any(
+                    r.get("sharedCredit")
+                    and r["points"]["专辑"]
+                    and r["points"]["歌手"]
+                    for r in group
+                )
+            )
             and not any(
                 r["points"]["时长"]
                 or (
@@ -238,6 +291,10 @@ def decide(local, rows, targets, mode="strict"):
         ):
             reasons[k] = "时长不足且缺少跨平台佐证"
             continue
+        if smart and any(r["points"]["时长"] for r in group):
+            group = [r for r in group if r["points"]["时长"]] + [
+                r for r in group if not r["points"]["时长"]
+            ]
         chosen = group[0].copy()
         chosen["corroborated"] = sorted({r["source"] for r in group})
         selected[k] = chosen
@@ -288,13 +345,27 @@ def detail_target(local, rows, remaining, enabled):
     return None
 
 
+def recording_match(row):
+    """同一录音的同步歌词不依赖发行年份、曲序或专辑名称。"""
+    p = row["points"]
+    return (
+        all(p[k] for k in ("曲名", "歌手", "时长", "版本"))
+        and not row.get("edition")
+        and "碟号不一致" not in row["conflicts"]
+    )
+
+
 def aligned(local, row):
     """匹配同一录音，允许相同版本标记，拒绝未知发行说明及已知矛盾。"""
     p = row["points"]
     if (
         not p["曲名"]
         or not p["版本"]
-        or (local.get("multi") and local.get("discNumber"))
+        or (
+            local.get("multi")
+            and local.get("discNumber")
+            and ("碟号不一致" in row["conflicts"] or not row.get("discNumber"))
+        )
         or row.get("edition")
     ):
         return False

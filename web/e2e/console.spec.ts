@@ -287,6 +287,9 @@ runpy.run_module("zmusic", run_name="__main__")`,
       .getByText("导出脱敏统计 JSON")
       .getAttribute("href");
     expect(decodeURIComponent(summary || "")).not.toContain("测试单曲");
+    expect(decodeURIComponent(summary || "")).toContain("fieldReasons");
+    await page.getByText("字段未写入原因与来源异常").click();
+    await expect(page.getByText(/次已记录调用/).first()).toBeVisible();
     await expect(page.getByText(/有效目标 · 排除跳过项/)).toBeVisible();
     await button("离线预览重评").click();
     await expect(
@@ -436,7 +439,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await page.getByRole("button", { name: "资料库维护" }).click();
     await page.getByRole("button", { name: "立即备份" }).click();
     await expect(page.getByText(/library-.*bak/)).toBeVisible();
-    await expect(page.getByText(/数据库版本 11/)).toBeVisible();
+    await expect(page.getByText(/数据库版本 12/)).toBeVisible();
     await button("检查完整性").click();
     await page.screenshot({
       path: info.outputPath("maintenance.png"),

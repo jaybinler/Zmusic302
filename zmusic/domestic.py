@@ -91,13 +91,34 @@ async def _qq(query):
                 ]
             if "albumLookup" in query:
                 data = await client.album.get_detail(query["albumLookup"])
+                songs = []
+                if query.get("positions") and data.album.mid == query["albumLookup"]:
+                    await asyncio.sleep(1.05)
+                    try:
+                        listing = await client.album.get_song(data.album.mid, num=100)
+                        if listing.album_mid == data.album.mid:
+                            songs = [
+                                dict(
+                                    id=s.mid,
+                                    title=s.name,
+                                    discNumber=s.index_cd,
+                                    track=s.index_album,
+                                )
+                                for s in listing.song_list[:100]
+                                if s.mid and s.name and s.album.mid == data.album.mid
+                            ]
+                    except (RatelimitedError, LoginError):
+                        raise
+                    except Exception:  # noqa: BLE001 — 曲序查询不可用时保留已验证的专辑详情。
+                        songs = []
                 return [
                     dict(
                         id=data.album.mid,
                         title=data.album.name,
                         date=data.album.time_public,
                         albumArtist=" / ".join(a.name for a in data.singers),
-                    )
+                    ),
+                    *songs,
                 ]
             mid = query["id"]
             song = (await client.song.get_detail(mid)).track
@@ -128,6 +149,11 @@ async def _qq(query):
         raise Failure(403, "source_restricted") from None
 
 
+def disc_position(value):
+    """只转换明确的 CD 或 Disc 编号，不推断未知碟号。"""
+    return re.sub(r"(?i)^(?:CD|DISC)\s*0*([1-9]\d{0,2})$", r"\1", value)
+
+
 def _clean(src, item):
     result = {"source": src}
     for k in (*_KEYS, "track", "discNumber", "date", "albumArtist", "lyrics"):
@@ -141,6 +167,8 @@ def _clean(src, item):
             or re.search(r"(?i)://|(?:token|cookie|accesskey|password|sig)=", text)
         ):
             continue
+        if k == "discNumber":
+            text = disc_position(text)
         result[k] = text
     if not re.fullmatch(
         r"[a-zA-Z0-9_-]{1,128}", result.get("id", "")

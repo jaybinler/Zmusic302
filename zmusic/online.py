@@ -143,22 +143,32 @@ class Online:
                 continue
             key = (row["source"], row["release"], row["album"])
             cache = albums.get(key, {})
+            positions = any(
+                k in targets and not row.get(k) for k in ("discNumber", "track")
+            )
             if (
                 row["source"] in ("netease", "qq")
-                and not cache.get("checked")
                 and (
-                    ("albumArtist" in targets and not row.get("albumArtist"))
-                    or row["source"] == "netease"
-                    and any(
-                        k in targets and not row.get(k) for k in ("discNumber", "track")
+                    (
+                        not cache.get("checked")
+                        and "albumArtist" in targets
+                        and not row.get("albumArtist")
                     )
+                    or (positions and not cache.get("positions"))
                 )
+                and row["source"] not in errors
             ):
-                cache["checked"] = True
                 try:
                     info = await self._read(
-                        cmd, row["source"], {"albumLookup": row["release"]}
+                        cmd,
+                        row["source"],
+                        {
+                            "albumLookup": row["release"],
+                            "positions": positions,
+                        },
                     )
+                    cache["checked"] = True
+                    cache["positions"] = positions or row["source"] == "netease"
                     if (
                         info
                         and info[0].get("id") == row["release"]
@@ -175,13 +185,22 @@ class Online:
                 for k in ("track", "discNumber"):
                     if song.get(k):
                         row.setdefault(k, song[k])
-            for k in ("albumArtist", "year", "coverArt", "image", "coverSource"):
+            for k in (
+                "albumArtist",
+                "year",
+                "coverArt",
+                "image",
+                "coverSource",
+                "coverArea",
+                "coverPixels",
+            ):
                 if k in cache:
                     row.setdefault(k, cache[k])
             if (
                 "coverArt" in targets
                 and not row.get("coverArt")
                 and not fetched
+                and "caa" not in errors
                 and row["source"] == "mb"
                 and prefs.get("caa", (False,))[0]
                 and row["points"]["时长"]
@@ -206,11 +225,26 @@ class Online:
             cache.update(
                 {
                     k: row[k]
-                    for k in ("albumArtist", "year", "coverArt", "image", "coverSource")
+                    for k in (
+                        "albumArtist",
+                        "year",
+                        "coverArt",
+                        "image",
+                        "coverSource",
+                        "coverArea",
+                        "coverPixels",
+                    )
                     if row.get(k)
                     and k not in row["blocked"]
                     and not (
-                        k in ("coverArt", "image", "coverSource")
+                        k
+                        in (
+                            "coverArt",
+                            "image",
+                            "coverSource",
+                            "coverArea",
+                            "coverPixels",
+                        )
                         and row.get("coverError")
                     )
                 }
@@ -291,7 +325,12 @@ class Online:
                         continue
                     if limit > 1 and (
                         not row["points"]["版本"]
-                        or any(c.endswith("不一致") for c in row["conflicts"])
+                        or (
+                            any(c.endswith("不一致") for c in row["conflicts"])
+                            and not (
+                                "lyrics" in targets and rescore.recording_match(row)
+                            )
+                        )
                     ):
                         continue
                     try:

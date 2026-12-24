@@ -213,7 +213,7 @@ def _put(db, scope, sid, source, value, identity=None, seen=None):
 def _check(db):
     if (
         db.execute("PRAGMA user_version").fetchone()[0]
-        not in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
+        not in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
         or db.execute("PRAGMA integrity_check").fetchone()[0] != "ok"
         or db.execute("PRAGMA foreign_key_check").fetchone()
     ):
@@ -229,6 +229,10 @@ def _check(db):
         "failures",
     ):
         db.execute(f"SELECT 1 FROM {name} LIMIT 1")
+    if db.execute("PRAGMA user_version").fetchone()[0] >= 12:
+        db.execute(
+            "SELECT problems,errors,calls,retry,due FROM fill_diagnostics LIMIT 1"
+        )
     if db.execute("PRAGMA user_version").fetchone()[0] >= 11:
         db.execute("SELECT route,network,parent FROM fill_metrics LIMIT 1")
         db.execute("SELECT mode FROM fill_modes LIMIT 1")
@@ -287,7 +291,7 @@ class Catalog:
                 db.row_factory = sqlite3.Row
                 db.execute("PRAGMA foreign_keys=ON")
                 version = db.execute("PRAGMA user_version").fetchone()[0]
-                if version in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10):
+                if version in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11):
                     self.maintain(db, "backup", "")
                 if version == 0:
                     db.executescript(SCHEMA)
@@ -339,7 +343,12 @@ class Catalog:
                     from .fill import MIGRATION as upgrade_fill
 
                     db.executescript(upgrade_fill)
-                elif version != 11:
+                    version = 11
+                if version == 11:
+                    from .diagnosis import MIGRATION as upgrade_diagnosis
+
+                    db.executescript(upgrade_diagnosis)
+                elif version != 12:
                     raise Failure(409, "invalid_library")
                 if not self.started:
                     db.execute("UPDATE batches SET state='中断' WHERE state='运行中'")
@@ -489,7 +498,7 @@ class Catalog:
             ],
             "tasks": tasks,
             "bytes": self.path.stat().st_size,
-            "version": 11,
+            "version": 12,
             "backups": sorted(
                 [
                     p.name

@@ -226,7 +226,7 @@ def test_retry_after_cooling(tmp_path, monkeypatch):
 
     async def flow():
         await app.db(_legacy)
-        for src in ("qq", "mb"):
+        for src in ("qq", "mb","caa"):
             await app.db(
                 enrichment.preferences,
                 online.Request(action="configure", source=src, enabled=True),

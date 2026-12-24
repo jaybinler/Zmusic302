@@ -4,7 +4,16 @@ import json
 import time
 from collections import Counter, defaultdict
 
-from . import batch_store, domestic, enrichment, matching, providers, rescore
+from . import (
+    batch_store,
+    diagnosis,
+    domestic,
+    enrichment,
+    evidence,
+    matching,
+    providers,
+    rescore,
+)
 from .fill import ITEMS
 from .settings import Failure
 from .storage import digest
@@ -127,6 +136,7 @@ def report(db, cmd):
                     continue
                 result["reasons"][problem or "原批次未记录具体原因"] += 1
     result.update(
+        diagnostics=diagnosis.summarize(db, cmd.batch),
         sources=sources,
         evidence=evidence,
         activity=stats,
@@ -137,7 +147,7 @@ def report(db, cmd):
     return result
 
 
-def plan(db, cmd):
+def plan(db, cmd, *, retry=None):
     """复用父批次中的未决记录。精确绑定账号、原候选、当前版本、字段和联网许可。"""
     parent = batch_store._job(db, cmd.scope, cmd.batch)
     if (
@@ -177,14 +187,21 @@ def plan(db, cmd):
         "fields": sorted(set(cmd.fields)),
         "delay": (opts["delay"] or 2) if enabled or search else 0,
     }
+    if retry:
+        opt.update(search=retry[1], automaticRetry=True, retryOf=cmd.batch)
     result = _summary()
     items = []
-    selection = set(cmd.ids)
+    selection = retry[0] if retry else set(cmd.ids)
     skipped = Counter()
     samples = []
     lookups = 0
     marks = []
     forecast = Counter()
+    credits = (
+        evidence.credits(db, cmd.batch)
+        if cmd.mode != "strict" and "albumArtist" in opt["fields"]
+        else {}
+    )
     for i in db.execute(
         ITEMS
         + """SELECT i.*,t.sid,t.review FROM live i JOIN tracks t ON t.id=i.track
@@ -213,7 +230,11 @@ def plan(db, cmd):
             skipped["无可补缺项或已保护"] += 1
             continue
         local = snap["local"]
-        rows = rescore.rank(local, json.loads(i["candidates"]))
+        candidates = evidence.apply(json.loads(i["candidates"]), credits)
+        encoded = (
+            json.dumps(candidates, ensure_ascii=False) if credits else i["candidates"]
+        )
+        rows = rescore.rank(local, candidates)
         accepted, reasons = rescore.decide(local, rows, targets, cmd.mode)
         forecast[
             "成功"
@@ -253,9 +274,7 @@ def plan(db, cmd):
                     ],
                 }
             )
-        signature = digest(
-            cmd.batch, i["track"], snap["version"], targets, i["candidates"]
-        )
+        signature = digest(cmd.batch, i["track"], snap["version"], targets, encoded)
         marks.append(signature)
         items.append(
             (
@@ -264,8 +283,7 @@ def plan(db, cmd):
                 signature,
                 json.dumps(targets),
                 i["title"],
-                cmd.batch,
-                i["track"],
+                encoded,
             )
         )
     token = digest(cmd.scope, opt, sorted(selection), marks)
@@ -279,7 +297,9 @@ def plan(db, cmd):
             forecast=forecast,
             samples=samples,
         )
-    if not items or cmd.token != token:
+    if retry and not items:
+        return None
+    if not items or (not retry and cmd.token != token):
         raise Failure(409, "selection_changed")
     bid = db.execute(
         "INSERT INTO batches(scope,state,stamp,options) VALUES(?,'运行中',?,?)",
@@ -287,7 +307,7 @@ def plan(db, cmd):
     ).lastrowid
     db.executemany(
         """INSERT INTO batch_items(batch,track,state,version,signature,fields,title,candidates)
-        SELECT ?,?,'待执行',?,?,?,?,candidates FROM batch_items WHERE batch=? AND track=?""",
+        VALUES(?,?,'待执行',?,?,?,?,?)""",
         ((bid, *item) for item in items),
     )
     db.execute(

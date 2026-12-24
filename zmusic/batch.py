@@ -8,7 +8,7 @@ from typing import Literal
 from pydantic import Field
 
 from . import batch_store as data
-from . import enrichment, matching, replay, rescore
+from . import diagnosis, enrichment, matching, replay, rescore
 from .online import Request, requests_made
 from .settings import Failure, Model
 
@@ -222,6 +222,16 @@ class Batches:
                 if opt.get("search"):
                     accepted, _ = rescore.decide(local, rows, targets, mode)
                     gaps = set(targets) - set(accepted)
+                    if gaps and mode != "strict":
+                        # 先按已匹配的发行标识查曲序和署名，避免为同一专辑重复关键词检索。
+                        eligible = [r for r in rows if r["source"] in prefs]
+                        await self.online._album_data(
+                            cmd, local, eligible, prefs, gaps, self.albums, errors
+                        )
+                        requested = requested or bool(item.get("network"))
+                        rows = rescore.rank(local, rows)
+                        accepted, _ = rescore.decide(local, rows, targets, mode)
+                        gaps = set(targets) - set(accepted)
                     if gaps:
                         requested = True
                         try:
@@ -253,6 +263,20 @@ class Batches:
                 )
                 rows = rescore.rank(local, rows)
             fields, reasons = rescore.decide(local, rows, targets, mode)
+            for r in rows:
+                for k, key in (("coverArt", "coverError"), ("lyrics", "lyricError")):
+                    if k in reasons and r.get(key) and r.get("loaded") is not False:
+                        errors.setdefault(r["source"], r[key])
+            item["errors"] = errors
+            item["problems"] = (
+                diagnosis.field_reasons(rows, reasons)
+                if opt["auto"]
+                else dict.fromkeys(targets, "仅生成候选")
+            )
+            relevant = diagnosis.relevant(errors, reasons, prefs)
+            item["retry"] = [
+                s for s, code in relevant.items() if code in diagnosis.TRANSIENT
+            ]
             if not opt["auto"]:
                 fields = {}
             notes = [f"{s} · {code}" for s, code in errors.items()]
@@ -268,7 +292,7 @@ class Batches:
             else:
                 status = "成功"
             if status == "待复核" and mode != "strict":
-                item["route"] = rescore.route(rows, reasons, errors, opt["auto"])
+                item["route"] = rescore.route(rows, reasons, relevant, opt["auto"])
             if fields:
                 notes.insert(0, "已补 " + "、".join(rescore.LABELS[k] for k in fields))
             await self.db(
@@ -283,6 +307,10 @@ class Batches:
                 # 运行期来源配置变更时保留未完成项。
                 raise
             status = "跳过" if exc.code == "selection_changed" else "失败"
+            item["problems"] = dict.fromkeys(
+                json.loads(item["fields"]),
+                "检索词无效" if exc.code == "invalid_keyword" else "未能完成字段校验",
+            )
             await self.db(data.finish, cmd, item, [], [], status, exc.code)
         return status, requested
 

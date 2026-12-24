@@ -25,7 +25,7 @@ SOURCES = {
     "tencent": ("腾讯云音速达", "授权曲库检索、歌手、专辑、时长"),
 }
 KEY_FILE = Path("/run/secrets/yinsuda.json")
-UA = "ZMusic302/0.4.8 ( https://github.com/jaybinler/Zmusic302 )"
+UA = "ZMusic302/0.4.9 ( https://github.com/jaybinler/Zmusic302 )"
 UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
 LIMIT = 2 * 1024**2
 
@@ -149,6 +149,11 @@ def _image(raw):
         raise Failure(422, "invalid_cover")
     with Image.open(io.BytesIO(raw)) as im:
         return {
+            "coverPixels": im.convert("RGB")
+            .resize((16, 16), Image.Resampling.LANCZOS)
+            .tobytes()
+            .hex(),
+            "coverArea": im.width * im.height,
             "coverArt": "data:image/"
             + im.format.lower()
             + ";base64,"

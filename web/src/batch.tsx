@@ -40,6 +40,7 @@ type View = {
     dispatch?: boolean;
     parent?: number;
     retryOf?: number;
+    automaticRetry?: boolean;
     scan?: number;
     details?: string[];
     search?: string[];
@@ -562,7 +563,9 @@ export function Batch({
               </div>
               <p>
                 {view.options.parent
-                  ? "重评自 #" +
+                  ? (view.options.automaticRetry
+                      ? "自动重试自 #"
+                      : "重评自 #") +
                     view.options.parent +
                     (view.options.search?.length
                       ? " · 联网补查"
@@ -578,7 +581,13 @@ export function Batch({
                   : view.options.mode === "relaxed"
                     ? "宽松"
                     : "严格"}{" "}
-                · {view.options.sources.map(name).join("、")}
+                ·{" "}
+                {(view.options.automaticRetry
+                  ? view.options.search || []
+                  : view.options.sources
+                )
+                  .map(name)
+                  .join("、")}
                 {view.options.delay > 0 &&
                   " · 每曲间隔 " + view.options.delay + " 秒"}
               </p>
