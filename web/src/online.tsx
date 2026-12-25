@@ -1,4 +1,4 @@
-import { AcoustID } from "./validation";
+import { AcoustID } from "./acoustid";
 import { useState, useEffect } from "react";
 import { api, messages, when } from "./api";
 import { Button, Panel, notify } from "./ui";

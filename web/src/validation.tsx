@@ -2,137 +2,6 @@ import { useEffect, useState } from "react";
 import { api, when } from "./api";
 import { Button, notify } from "./ui";
 
-type Auth = {
-  version: string;
-  state: string;
-  enabled: boolean;
-  tool: boolean;
-  code?: string;
-  expires?: string;
-  approval?: string;
-};
-const authLabels: Record<string, string> = {
-  approved: "已授权",
-  pending: "等待确认",
-  expired: "已过期",
-  unknown: "密钥无效",
-  denied: "已拒绝",
-  revoked: "已撤销",
-};
-/** 密钥仅在主动保存时发送，服务端永不回显。 */
-export function AcoustID() {
-  const [state, set] = useState<Auth>(),
-    [app, A] = useState(""),
-    [user, U] = useState("");
-  async function change(action: string) {
-    const next = await api<Auth>("validation", {
-      action,
-      version: state?.version,
-      ...(["save", "link"].includes(action)
-        ? { app_key: app.trim(), user_key: user.trim() }
-        : {}),
-    });
-    set(next);
-    A("");
-    U("");
-    if (next.approval) notify(authLabels[next.approval] || next.approval);
-  }
-  useEffect(() => {
-    change("status").catch((e) => notify(String(e)));
-  }, []);
-  useEffect(() => {
-    if (!state?.code || !state.expires) return;
-    const timer = window.setInterval(async () => {
-      if (Date.now() >= Date.parse(state.expires!)) {
-        clearInterval(timer);
-        set({ ...state, code: undefined, approval: "expired" });
-        return;
-      }
-      try {
-        const next = await api<Auth>("validation", {
-          action: "check",
-          version: state.version,
-        });
-        if (next.approval !== "pending") {
-          clearInterval(timer);
-          set(next);
-        }
-      } catch (e) {
-        clearInterval(timer);
-        notify(String(e));
-      }
-    }, 5000);
-    return () => clearInterval(timer);
-  }, [state]);
-  return (
-    <details className="trial">
-      <summary>
-        AcoustID · {state?.enabled ? "已启用" : "已停用"} · 仅限验证
-      </summary>
-      <p>
-        只向 AcoustID 发送标识或指纹和完整时长。请先保存并检测授权，再启用。
-        {state && !state.tool && "当前环境缺少 fpcalc，无法计算新指纹。"}
-      </p>
-      <div className="trial-actions">
-        <input
-          aria-label="AcoustID 应用密钥"
-          type="password"
-          autoComplete="new-password"
-          placeholder="应用密钥"
-          value={app}
-          onChange={(e) => A(e.target.value)}
-        />
-        <input
-          aria-label="AcoustID 用户密钥"
-          type="password"
-          autoComplete="new-password"
-          placeholder="用户密钥或使用短码"
-          value={user}
-          onChange={(e) => U(e.target.value)}
-        />
-        <Button disabled={!app || !user} job={() => change("save")}>
-          保存密钥
-        </Button>
-        <Button variant="outline" disabled={!app} job={() => change("link")}>
-          生成短码
-        </Button>
-        {state?.state === "ready" && (
-          <>
-            <Button variant="outline" job={() => change("check")}>
-              检测授权
-            </Button>
-            <Button job={() => change(state.enabled ? "disable" : "enable")}>
-              {state.enabled ? "停用" : "启用 AcoustID"}
-            </Button>
-          </>
-        )}
-        {state && state.state !== "empty" && (
-          <Button
-            variant="outline"
-            job={async () => {
-              if (confirm("清除此设备的 AcoustID 密钥并停止识别？"))
-                await change("disconnect");
-            }}
-          >
-            断开关联
-          </Button>
-        )}
-      </div>
-      {state?.code && (
-        <p>
-          在{" "}
-          <a href="https://acoustid.org/link" rel="noreferrer" target="_blank">
-            AcoustID 关联页
-          </a>{" "}
-          输入 <strong>{state.code}</strong>，有效至{" "}
-          {new Date(state.expires!).toLocaleString()}。
-        </p>
-      )}
-      {state?.approval && <p>{authLabels[state.approval]}</p>}
-      {state?.state === "broken" && <p>密钥无法读取，请断开后重新配置。</p>}
-    </details>
-  );
-}
 type Values = Record<string, string>;
 type Stage = {
   values: Values;
@@ -143,6 +12,13 @@ type Stage = {
   conflicts: string[];
 };
 type Item = {
+  diagnostic: {
+    recordings: number;
+    releases: number;
+    hints: Values;
+    summaryTrack?: string;
+    trackSource?: string;
+  };
   track: number;
   local: Values;
   targets: string[];
@@ -156,6 +32,8 @@ type Item = {
     source?: string;
     status: string;
     exceptions?: Values;
+    trackPolicy?: string;
+    weakTracks?: number;
     error?: string;
     score?: number;
   }[];
@@ -169,6 +47,7 @@ type Item = {
     similarity?: number;
     values: Values;
     conflicts: string[];
+    normalized: string[];
     blocked: Values;
     id: string;
     release?: string;
@@ -177,6 +56,8 @@ type Item = {
   }[];
 };
 type Summary = {
+  algorithm: string;
+  fieldReasons: Record<string, number>;
   count: number;
   writes: number;
   stats: Record<string, number>;
@@ -269,6 +150,8 @@ export function Validation({
   const filtered = view?.items.filter(
     (i) =>
       filter === "全部" ||
+      (filter === "碟号待复核" && !!i.diagnostic.hints.discNumber) ||
+      (filter === "轨号来源差异" && !!i.diagnostic.summaryTrack) ||
       (filter === "新增可靠候选"
         ? i.gained.length
         : filter === "仍需复核"
@@ -443,6 +326,22 @@ export function Validation({
             <strong>新增可靠候选 {stats.gained || 0} 项</strong>　实际写入{" "}
             {view.report.writes} 项　仍需复核 {stats.review || 0} 项
           </p>
+          <p>
+            算法 v{view.report.algorithm} · 跨发行碟号待复核 {stats.hints || 0}{" "}
+            项（未计入可靠候选） · 轨号来源差异 {stats.trackDifferences || 0} 首
+          </p>
+          <details>
+            <summary>未采纳原因 · 按字段统计</summary>
+            <ul>
+              {Object.entries(view.report.fieldReasons)
+                .sort((a, b) => b[1] - a[1])
+                .map(([reason, count]) => (
+                  <li key={reason}>
+                    {reason} · {count} 项
+                  </li>
+                ))}
+            </ul>
+          </details>
           <div className="trial-grid">
             {view.report.steps.map((s, i) => (
               <div key={i}>
@@ -501,6 +400,8 @@ export function Validation({
                   "全部",
                   "新增可靠候选",
                   "仍需复核",
+                  "碟号待复核",
+                  "轨号来源差异",
                   "错配",
                   ...view.items.map((i) => i.status),
                 ]),
@@ -531,6 +432,23 @@ export function Validation({
                   {i.gained.length} 项 {i.verdict}
                 </summary>
                 <p>本地 · {show(i.local)}</p>
+                <p>
+                  匹配录音 {i.diagnostic.recordings} 个 · 可比发行{" "}
+                  {i.diagnostic.releases} 个
+                </p>
+                {i.diagnostic.hints.discNumber && (
+                  <p>
+                    <strong>碟号待复核</strong> · 可比发行均标为第{" "}
+                    {i.diagnostic.hints.discNumber} 碟，具体发行未确定。
+                  </p>
+                )}
+                {i.diagnostic.summaryTrack && (
+                  <p>
+                    轨号来源差异 · 整专摘要 {i.diagnostic.summaryTrack} ·
+                    单曲快照 {i.local.track || "缺失"}（
+                    {i.diagnostic.trackSource}）
+                  </p>
+                )}
                 {Object.entries(i.ids).map(([s, v]) => (
                   <p key={s}>
                     {s} · {show(v)}
@@ -540,6 +458,10 @@ export function Validation({
                   <p key={n}>
                     专辑 · {a.source} {a.status} {a.score} {a.error}{" "}
                     {a.exceptions?.[i.track]}
+                    {a.weakTracks
+                      ? " · 摘要轨号冲突 " + a.weakTracks + " 首 "
+                      : ""}
+                    {a.trackPolicy}
                   </p>
                 ))}
                 {i.stages.map((s, n) => (
@@ -562,6 +484,8 @@ export function Validation({
                     #{r.rank} {r.origin} · {r.source} · {r.score} 分{" "}
                     {r.albumScore && "· 专辑 " + r.albumScore}{" "}
                     {r.aligned && "曲序一致"}{" "}
+                    {r.normalized.length > 0 &&
+                      "比较归一 · " + r.normalized.join("、") + " "}
                     {r.similarity && "指纹 " + r.similarity}　{show(r.values)}　
                     {r.conflicts.join("、")} {show(r.blocked)}
                     <br />

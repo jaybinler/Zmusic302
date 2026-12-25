@@ -105,6 +105,29 @@ export const messages: Record<string, string> = {
   invalid_audio: "旧记录未区分音频解析失败原因",
   invalid_audio_format_mismatch: "文件头与扩展名不符",
   missing_verified_detail: "请先核实当前分区的曲目详情",
+  acoustid_app_invalid:
+    "应用密钥无效。请从注册应用后的详情页复制应用密钥，个人 API Key 只能填在用户密钥栏。",
+  acoustid_user_invalid:
+    "用户密钥无效。请从个人 API Key 页面重新复制，或切换到短码授权。",
+  acoustid_user_required: "缺少用户密钥。请填写个人 API Key，或使用短码授权。",
+  acoustid_same_keys:
+    "两栏填写了相同的密钥。请分别使用应用密钥和个人用户密钥。",
+  acoustid_link_denied:
+    "短码申请被拒绝。请检查应用密钥及应用权限，个人 API Key 不能用于生成短码。",
+  acoustid_auth_denied:
+    "AcoustID 拒绝了授权请求。请分别检查应用密钥和用户密钥，并确认应用仍有访问权限。",
+  acoustid_rate: "AcoustID 请求过于频繁。",
+  acoustid_cooling: "AcoustID 暂停接受重试。",
+  acoustid_timeout: "连接 AcoustID 超时。请检查 NAS 网络连接。",
+  acoustid_network: "无法连接 AcoustID。请检查 NAS 的网络、DNS 和 HTTPS 访问。",
+  acoustid_unavailable: "AcoustID 服务暂时不可用。",
+  acoustid_response: "AcoustID 返回了无法识别的响应，请稍后重试。",
+  acoustid_pending: "此密钥仍在等待授权，请先在 AcoustID 确认关联。",
+  acoustid_unknown:
+    "用户密钥无效或已更换。请重新获取个人 API Key 或使用短码授权。",
+  acoustid_declined: "用户已拒绝授权。如需关联，请重新生成短码。",
+  acoustid_revoked: "授权已撤销。请重新关联或填写有效的用户密钥。",
+  acoustid_expired: "授权已过期。请重新生成短码或更新用户密钥。",
   source_credentials: "请核对来源授权及服务端凭据",
   worker_failed: "平台子进程启动失败或异常退出，请检查运行环境后重试",
   worker_limit: "平台返回数据过大，已停止本次读取",
@@ -190,8 +213,13 @@ export function headers() {
   return { Authorization: "Bearer " + (sessionStorage.token || "") };
 }
 /** 统一错误处理，禁止把请求正文写入 URL。 */
-export async function api<T = any>(path: string, body?: unknown): Promise<T> {
+export async function api<T = any>(
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
   const r = await fetch("/api/" + path, {
+    signal,
     headers: { ...headers(), "Content-Type": "application/json" },
     method: body ? "POST" : "GET",
     body: body ? JSON.stringify(body) : undefined,
@@ -200,6 +228,17 @@ export async function api<T = any>(path: string, body?: unknown): Promise<T> {
   if (!r.ok) {
     if (d.error === "login_required")
       window.dispatchEvent(new Event("expired"));
+    if (
+      path === "validation" &&
+      typeof d.error === "string" &&
+      d.error.startsWith("acoustid_")
+    ) {
+      const wait =
+        Number.isInteger(d.retryAfter) && d.retryAfter > 0
+          ? "请在 " + d.retryAfter + " 秒后重试。"
+          : "";
+      throw Error((messages[d.error] || "AcoustID 请求失败，请重试。") + wait);
+    }
     throw Error(
       [messages[d.error] || d.error, d.field, d.reason]
         .filter(Boolean)

@@ -14,7 +14,9 @@ from . import (
     evidence,
     identifiers,
     matching,
+    recognition,
     rescore,
+    rules,
 )
 from .settings import Failure, Model
 from .storage import digest
@@ -37,6 +39,7 @@ class Request(Model):
     action: Literal[
         "status",
         "save",
+        "save_check",
         "enable",
         "disable",
         "disconnect",
@@ -130,6 +133,14 @@ def freeze(db, cmd):
         pools[reason].append(
             dict(
                 track=tid,
+                trackSource=snap["origins"].get("track")
+                or (
+                    "getSong"
+                    if snap["detail"].get("track")
+                    else "原曲"
+                    if snap["raw"].get("track")
+                    else "缺失"
+                ),
                 identity=identity,
                 sid=row["sid"],
                 local=local,
@@ -183,6 +194,7 @@ def _brief(row, local, rank):
         albumScore=row.get("albumScore"),
         aligned=row.get("orderAligned", False),
         similarity=row.get("similarity"),
+        normalized=row.get("normalized", []),
         id=row["id"],
         release=row.get("release"),
         group=row.get("releaseGroup"),
@@ -197,17 +209,131 @@ def _brief(row, local, rank):
     )
 
 
-def album_evidence(songs, record):
+def _continuous_order(songs, items):
+    """仅当分碟清单完整、全组一一对应且跨碟有锚点时识别连续轨序。"""
+    if len(songs) < 3 or any(not s.get("track") for s in songs.values()):
+        return {}
+    positions = {}
+    for row in items[1:]:
+        disc = int(rules.number("discNumber", row.get("discNumber", "")) or 0)
+        track = int(rules.number("track", row.get("track", "")) or 0)
+        if not disc or not track or (disc, track) in positions:
+            return {}
+        positions[disc, track] = row
+    if len({d for d, t in positions}) < 2:
+        return {}
+    flattened = [items[0]]
+    prev = (0, 0)
+    for pos, row in sorted(positions.items()):
+        if pos not in ((prev[0], prev[1] + 1), (prev[0] + 1, 1)):
+            return {}
+        flattened.append(dict(row, track=str(len(flattened))))
+        prev = pos
+    keys = {
+        t: dict(s, title=recognition.album_title(s.get("title", "")))
+        for t, s in songs.items()
+    }
+    hits = album_match.compare(keys, flattened)
+    if len(hits) != len(songs) or len({r["discNumber"] for r in hits.values()}) < 2:
+        return {}
+    return hits
+
+
+def _album_rows(songs, items, snapshots, notes):
+    # 旧包中的 summary 可能是文件序号。单曲快照优先，无快照的同专歌曲保持原样。
+    aligned, weak = dict(songs), set()
+    for tid, local in snapshots.items():
+        if tid not in songs:
+            continue
+        if local.get("track"):
+            aligned[tid] = dict(songs[tid], track=local["track"])
+        elif songs[tid].get("track") and "track" not in local.get("manual", []):
+            weak.add(tid)
+    # 以至少三首其他歌曲确定专辑后，才尝试解释 OT 副题和重复版本词。
+    strict = album_match.compare(aligned, items, diagnostics=notes)
+    alternate = _continuous_order(aligned, items)
+    if alternate:
+        notes["trackPolicy"] = "检测到跨碟连续编号，仅用于核对碟号"
+        notes["discLayout"] = {t: r["discNumber"] for t, r in alternate.items()}
+    if len(strict) >= 3 and len(strict) < len(aligned):
+        expanded = {
+            t: dict(s, title=recognition.album_title(s.get("title", "")))
+            if t not in strict
+            else s
+            for t, s in aligned.items()
+        }
+        if expanded != aligned:
+            detail = {}
+            mapped = album_match.compare(expanded, items, diagnostics=detail)
+            if mapped.keys() > strict.keys():
+                notes.update(detail)
+                for t in mapped.keys() - strict.keys():
+                    mapped[t]["albumTitleProof"] = True
+                return mapped
+    if weak:
+        shadow = {t: dict(s) for t, s in aligned.items()}
+        # 多个单曲快照同时缺少摘要轨号，才可把未抽样同专轨号作为弱证据重评。
+        uncertain = weak | (set(songs) - snapshots.keys() if len(weak) >= 2 else set())
+        for t in uncertain:
+            shadow[t].pop("track", None)
+        # 沿用整专覆盖、版本和时长门槛，重复映射和可信轨号冲突不能用弱轨号绕过。
+        trial = {}
+        hits = album_match.compare(shadow, items, diagnostics=trial)
+        anchors = {t: r for t, r in hits.items() if r.get("track")}
+        conflicts = {
+            t
+            for t in anchors
+            if t in uncertain
+            and songs[t].get("track")
+            and album_match.norm("track", songs[t]["track"])
+            != album_match.norm("track", anchors[t]["track"])
+        }
+        if conflicts:
+            notes["weakTracks"] = len(conflicts)
+        positions = {
+            (
+                album_match.norm("discNumber", r.get("discNumber", "1")),
+                album_match.norm("track", r["track"]),
+            )
+            for r in anchors.values()
+        }
+        if (
+            len(anchors) >= 3
+            and len(conflicts & weak) >= 2
+            and len(positions) == len(anchors) == len(songs)
+            and all(d and t and d != "0" and t != "0" for d, t in positions)
+            and len(conflicts) >= 0.8 * len(uncertain)
+        ):
+            notes.update(trial)
+            notes["trackPolicy"] = "整专独立对齐，摘要轨号仅供参考"
+            return hits
+    return strict
+
+
+def _initial_rows(local, base, album, legacy):
+    ordinary = [r for r in album if not r.get("albumTitleProof")]
+    rows = rescore.rank(local, base + ordinary, legacy=legacy)
+    proof = [r for r in album if r.get("albumTitleProof")]
+    if proof:
+        key = recognition.album_title(local.get("title", ""))
+        for r in rescore.rank(dict(local, title=key), proof):
+            r["normalized"] = ["整专曲名"]
+            rows.append(r)
+    return rows
+
+
+def album_evidence(songs, record, snapshots=None):
     """用相同的发行明细分别运行新旧专辑匹配。"""
     old, new = defaultdict(list), defaultdict(list)
     log = list(record.get("log", []))
     for items in record.get("items", []):
+        if not items:
+            continue
         notes = {"source": items[0]["source"], "release": items[0]["id"]}
-        for dest, legacy in ((old, True), (new, False)):
-            for t, r in album_match.compare(
-                songs, items, legacy=legacy, diagnostics=None if legacy else notes
-            ).items():
-                dest[t].append(r)
+        for t, r in album_match.compare(songs, items, legacy=True).items():
+            old[t].append(r)
+        for t, r in _album_rows(songs, items, snapshots or {}, notes).items():
+            new[t].append(r)
         log.append(notes)
     return old, new, log
 
@@ -220,23 +346,67 @@ def evaluate(sample, result, album):
     base = sample["old"]
     if result.get("status") == "未选中":
         old, new, log = defaultdict(list), defaultdict(list), []
-    ids = result.get("byId", [])
-    fp = result.get("byPrint", [])
+    anchors = recognition.unique_ids(result if "ids" in result else sample)
+    ids = recognition.classify(local, result.get("byId", []), anchors)
+    fp = recognition.classify(local, result.get("byPrint", []), anchors)
+    metrics = dict(result.get("metrics", {}))
+    status = result.get("status", "未查询")
+    diagnostic = recognition.diagnosis(local, fp or ids, sample["targets"])
+    # 退避、授权失败及读取超时不能被解释成曲库无命中。
+    if not result.get("pending"):
+        if fp:
+            status = diagnostic["status"]
+        elif "byPrint" in result:
+            status = (
+                "指纹命中但缺少元数据"
+                if metrics.get("hits") or status == "缺少元数据"
+                else "指纹未命中"
+            )
+        elif ids and not metrics.get("queries"):
+            status = diagnostic["status"]
+    if metrics.get("queries"):
+        metrics["recording"] = int(
+            len({r["id"] for r in fp if r.get("recordingMatched")}) == 1
+        )
+        metrics["release"] = int(any(not r.get("rejected") for r in fp))
     stages = []
     previous = {}
-    for index, extra in enumerate(
-        (old[tid], new[tid], new[tid] + ids, new[tid] + ids + fp)
-    ):
-        rows = rescore.rank(local, base + extra, legacy=index == 0)
+    for index, extra in enumerate(([], [], ids, ids + fp)):
+        if index < 2:
+            initial = _initial_rows(
+                local, base, (old if index == 0 else new)[tid], index == 0
+            )
+        # 标识和指纹已按比较键打分。保留原文展示，避免再次按原文评分。
+        rows = sorted(initial + extra, key=lambda r: r["score"], reverse=True)
         eligible = [r for r in rows if not r.get("rejected")]
         reuse = sample["reuse"]
         chosen, reasons = rescore.decide(
             local, eligible, [k for k in sample["targets"] if k not in reuse], "smart"
         )
         chosen.update(reuse)
+        if index and "discNumber" in chosen and "discNumber" not in reuse:
+            positions = {
+                rules.number("discNumber", a["discLayout"][tid])
+                for a in log
+                if tid in a.get("discLayout", {})
+            }
+            if positions and positions != {
+                rules.number("discNumber", chosen["discNumber"]["discNumber"])
+            }:
+                del chosen["discNumber"]
+                reasons["discNumber"] = "分碟与连续编号冲突"
         values = {k: _value(k, r[k]) for k, r in chosen.items()}
         changed = [k for k in previous if k in values and previous[k] != values[k]]
         conflicts = [k for k, v in reasons.items() if "不一致" in v or "冲突" in v]
+        if (
+            index == 3
+            and (fp or ids or "byPrint" in result)
+            and not result.get("pending")
+            and status != "发行确定"
+        ):
+            for k, cause in reasons.items():
+                if cause in ("版本冲突或录音证据不足", "无候选"):
+                    reasons[k] = status
         stages.append(
             dict(
                 values=values,
@@ -248,6 +418,11 @@ def evaluate(sample, result, album):
             )
         )
         previous = values
+    diagnostic["hints"] = {
+        k: v for k, v in diagnostic["hints"].items() if k not in previous
+    }
+    if stages[-1]["reasons"].get("discNumber") == "分碟与连续编号冲突":
+        diagnostic["hints"].pop("discNumber", None)
     ranking = []
     for rank, r in enumerate(rows, 1):
         brief = _brief(r, local, rank)
@@ -278,14 +453,20 @@ def evaluate(sample, result, album):
         stages=stages,
         ranking=ranking,
         gained=gained,
-        metrics=result.get("metrics", {}),
-        status=result.get("status", "未查询"),
+        metrics=metrics,
+        diagnostic=diagnostic,
+        status=status,
     )
 
 
 def replay(samples, albums, checks=None):
     """从本地证据包重算全部指标；分母为零保持未验证。"""
-    groups = {k: album_evidence(**v) for k, v in albums.items()}
+    snapshots = defaultdict(dict)
+    for entry in samples:
+        s = entry["sample"]
+        if entry["result"].get("status") != "未选中":
+            snapshots[s["album"]][str(s["track"])] = s["local"]
+    groups = {k: album_evidence(**v, snapshots=snapshots[k]) for k, v in albums.items()}
     data = []
     stats = Counter()
     steps = [Counter() for _ in range(4)]
@@ -297,12 +478,24 @@ def replay(samples, albums, checks=None):
             groups.get(sample["album"], (defaultdict(list), defaultdict(list), [])),
         )
         verdict = (checks or {}).get(sample["track"], "未核对")
+        summary = (
+            albums.get(sample["album"], {})
+            .get("songs", {})
+            .get(str(sample["track"]), {})
+        )
+        if summary.get("track") and summary["track"] != sample["local"].get("track"):
+            item["diagnostic"]["summaryTrack"] = summary["track"]
+            item["diagnostic"]["trackSource"] = sample.get(
+                "trackSource", "旧包来源未知"
+            )
         item["verdict"] = verdict
         data.append(item)
         stats.update(item["metrics"])
         stats.update(
             missing=len(item["targets"]),
             gained=len(item["gained"]),
+            hints=len(item["diagnostic"]["hints"]),
+            trackDifferences=int("summaryTrack" in item["diagnostic"]),
             review=len(item["stages"][-1]["reasons"]),
             checked=int(verdict != "未核对"),
             correct=int(verdict == "正确"),
@@ -316,6 +509,7 @@ def replay(samples, albums, checks=None):
         ("指纹生成", "generated", "attempts"),
         ("查询命中", "hits", "queries"),
         ("有效录音", "metadata", "queries"),
+        ("录音确认", "recording", "queries"),
         ("发行确定", "release", "queries"),
         ("新增可靠候选", "gained", "missing"),
         ("人工准确率", "correct", "checked"),
@@ -334,6 +528,11 @@ def replay(samples, albums, checks=None):
     stats["identifierAdded"] = steps[2]["added"]
     stats["albumAdded"] = steps[1]["added"]
     report = dict(
+        algorithm="0.4.14",
+        fieldReasons=Counter(
+            reason for x in data for reason in x["stages"][-1]["reasons"].values()
+        ),
+        outcomes=Counter(x["status"] for x in data),
         count=len(data),
         writes=0,
         stats=stats,

@@ -8,7 +8,9 @@ import time
 
 import httpx
 
-from . import acoustid, album_match, fingerprint, health, rescore, validation
+from . import acoustid, album_match, fingerprint, health, validation
+from .recognition import classify
+from .recognition import unique_ids as _ids
 from .settings import Failure
 from .storage import digest
 
@@ -101,61 +103,6 @@ def _sources(db):
     }
 
 
-def _ids(result):
-    values = {}
-    for src in result["ids"].values():
-        for k, v in src.items():
-            values.setdefault(k, set()).add(v)
-    return {k: next(iter(v)) for k, v in values.items() if len(v) == 1}
-
-
-def classify(local, rows, ids):
-    """录音命中独立于发行确定；仅在存在独立发行依据时允许发行字段。"""
-    from .identifiers import extract
-
-    ranked = rescore.rank(local, rows)
-    matches = [
-        r
-        for r in ranked
-        if extract({"recording": r["id"]})
-        and rescore.aligned(local, r)
-        and r["points"]["时长"]
-        and r.get("similarity", 1) >= 0.9
-        and (not ids.get("recording") or ids["recording"] == r["id"])
-    ]
-    recordings = {r["id"] for r in matches}
-    releases = {
-        r["release"]
-        for r in matches
-        if extract({"releaseId": r.get("release")})
-        and (not ids.get("releaseId") or ids["releaseId"] == r["release"])
-    }
-    for row in ranked:
-        if row not in matches:
-            row["rejected"] = "录音证据不足或冲突"
-        elif len(recordings) != 1:
-            row["rejected"] = "录音歧义"
-        elif (
-            not row.get("release")
-            or row["release"] not in releases
-            or len(releases) != 1
-            or not (
-                ids.get("releaseId")
-                or (
-                    row["points"]["专辑"]
-                    and (
-                        local.get("year")
-                        and row.get("year")
-                        or local.get("track")
-                        and row.get("track")
-                    )
-                )
-            )
-        ):
-            row["rejected"] = "发行版本歧义或缺少独立佐证"
-    return ranked
-
-
 class Trials:
     """复用资料库互斥锁、SQLite 事务、来源开关和限流。"""
 
@@ -178,6 +125,7 @@ class Trials:
             "disable",
             "disconnect",
             "save",
+            "save_check",
         ):
             state = await self.client.configure(cmd)
             if (
@@ -417,7 +365,9 @@ class Trials:
             metrics["identifiers"] = 1
             result["status"] = "标识命中" if ranked else "标识无结果"
             return any(
-                not r.get("rejected") or r["rejected"].startswith("发行")
+                not r.get("rejected")
+                or r.get("releaseMatched")
+                and r.get("rejected") != "录音歧义"
                 for r in ranked
             )
 

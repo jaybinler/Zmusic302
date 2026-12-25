@@ -2,8 +2,10 @@
 
 import asyncio
 import json
+import math
 import re
 import time
+from datetime import datetime, timezone
 
 import httpx
 
@@ -14,6 +16,26 @@ from .settings import Failure
 
 ORIGIN = "https://api.acoustid.org/v2/"
 META = "recordings releasegroups releases tracks isrcs"
+
+
+def _auth_error(method, status, code):
+    """仅使用官方错误码分类，不把服务端响应正文和密钥转交浏览器。"""
+    if str(code) in ("4", "17"):
+        return Failure(403, "acoustid_app_invalid")
+    if str(code) in ("6", "21") and method != "user/request_link":
+        return Failure(
+            403,
+            "acoustid_user_invalid" if str(code) == "6" else "acoustid_user_required",
+        )
+    if str(code) == "14":
+        return Failure(429, "source_rate")
+    if str(code) in ("5", "13"):
+        return Failure(502, "source_unavailable")
+    if method == "user/request_link":
+        return Failure(403, "acoustid_link_denied")
+    if status in (401, 403) or str(code) == "12":
+        return Failure(403, "acoustid_auth_denied")
+    return Failure(502, "acoustid_response")
 
 
 def _names(items):
@@ -101,6 +123,23 @@ class Client:
             enabled = data["enabled"]
         return dict(status, enabled=enabled, tool=bool(shutil.which("fpcalc")))
 
+    async def _approval(self, app, user):
+        reply = await self.request("user/link_status", app, user, {})
+        key = reply.get("key")
+        status = key.get("state") if isinstance(key, dict) else None
+        if status == "denied":
+            status = "declined"
+        if status not in (
+            "approved",
+            "pending",
+            "expired",
+            "unknown",
+            "declined",
+            "revoked",
+        ):
+            raise Failure(502, "acoustid_response")
+        return status
+
     async def configure(self, cmd):
         """保存、撤销、关联或检查密钥，浏览器仅接收短码。"""
         state = self.status()
@@ -111,11 +150,11 @@ class Client:
         extra = {}
         if cmd.action == "disconnect":
             pair = None
-        elif cmd.action in ("link", "save"):
+        elif cmd.action in ("link", "save", "save_check"):
             app = cmd.app_key.strip()
             user = cmd.user_key.strip()
             if not app:
-                raise Failure(400, "invalid_input")
+                raise Failure(400, "acoustid_app_invalid")
             if cmd.action == "link":
                 result = await self.request(
                     "user/request_link", app, "", {"device": "ZMusic302 NAS"}
@@ -125,26 +164,32 @@ class Client:
                     info = result["user"]["link"]
                     if not re.fullmatch("[A-Za-z0-9-]{4,32}", info["code"]):
                         raise ValueError
-                    extra = dict(code=info["code"], expires=info["expires"])
+                    expires = datetime.fromisoformat(info["expires"])
+                    if expires.tzinfo is None:
+                        expires = expires.replace(tzinfo=timezone.utc)
+                    if expires <= datetime.now(timezone.utc):
+                        raise Failure(409, "acoustid_expired")
+                    extra = dict(
+                        code=info["code"],
+                        expires=expires.isoformat(),
+                        approval="pending",
+                    )
                 except (TypeError, ValueError, KeyError):
-                    raise Failure(502, "upstream_error") from None
-            if not re.fullmatch(r"[!-~]{1,256}", user):
-                raise Failure(400, "invalid_input")
+                    raise Failure(502, "acoustid_response") from None
+            if not isinstance(user, str) or not re.fullmatch(r"[!-~]{1,256}", user):
+                raise Failure(400, "acoustid_user_invalid")
+            if cmd.action == "save_check":
+                if app == user:
+                    raise Failure(400, "acoustid_same_keys")
+                status = await self._approval(app, user)
+                if status != "approved":
+                    raise Failure(403, "acoustid_" + status)
+                extra["approval"] = status
             pair = (app, dict(user=user, enabled=False))
         else:
             app, data = self.vault.read(ORIGIN, cmd.version)
             if cmd.action in ("check", "enable"):
-                reply = await self.request("user/link_status", app, data["user"], {})
-                status = reply.get("key", {}).get("state")
-                if status not in (
-                    "approved",
-                    "pending",
-                    "expired",
-                    "unknown",
-                    "denied",
-                    "revoked",
-                ):
-                    raise Failure(502, "upstream_error")
+                status = await self._approval(app, data["user"])
                 if cmd.version != self.status()["version"]:
                     raise Failure(409, "account_changed")
                 extra["approval"] = status
@@ -180,8 +225,13 @@ class Client:
         if method not in ("lookup", "user/link_status", "user/request_link"):
             raise Failure(400, "invalid_input")
         async with self.lock:
-            if await self.db(health.read, "acoustid"):
-                raise Failure(429, "source_cooling")
+            remaining = await self.db(health.read, "acoustid")
+            if remaining:
+                failure = Failure(
+                    429, "source_cooling" if method == "lookup" else "acoustid_cooling"
+                )
+                failure.retry_after = math.ceil(remaining)
+                raise failure
             await asyncio.sleep(max(0, self.last + 1.05 - time.monotonic()))
             if version and version != self.status()["version"]:
                 raise Failure(409, "source_disabled")
@@ -198,17 +248,39 @@ class Client:
                 AttributeError,
                 Failure,
             ) as err:
-                failure = (
-                    err
-                    if isinstance(err, Failure)
-                    else Failure(502, "source_unavailable")
-                )
-                if failure.code in ("source_rate", "source_unavailable"):
-                    await self.db(
-                        health.record,
-                        "acoustid",
-                        max(60, getattr(failure, "retry_after", 0)),
-                        failure.code,
+                if isinstance(err, Failure):
+                    failure = err
+                elif isinstance(err, (TimeoutError, httpx.TimeoutException)):
+                    failure = Failure(504, "acoustid_timeout")
+                elif isinstance(err, httpx.HTTPError):
+                    failure = Failure(502, "acoustid_network")
+                else:
+                    failure = Failure(502, "acoustid_response")
+                if failure.code in (
+                    "source_rate",
+                    "source_unavailable",
+                    "acoustid_timeout",
+                    "acoustid_network",
+                ):
+                    seconds = max(60, getattr(failure, "retry_after", 0))
+                    await self.db(health.record, "acoustid", seconds, failure.code)
+                    failure.retry_after = seconds + 1
+                # 既有指纹任务依赖通用分类来暂停队列；仅配置接口细分提示。
+                if method == "lookup":
+                    if failure.code in (
+                        "acoustid_app_invalid",
+                        "acoustid_user_invalid",
+                        "acoustid_user_required",
+                        "acoustid_auth_denied",
+                    ):
+                        raise Failure(403, "source_credentials") from None
+                    if failure.code.startswith("acoustid_"):
+                        raise Failure(502, "source_unavailable") from None
+                elif failure.code in ("source_rate", "source_unavailable"):
+                    failure.code = (
+                        "acoustid_rate"
+                        if failure.code == "source_rate"
+                        else "acoustid_unavailable"
                     )
                 raise failure from None
             finally:
@@ -236,8 +308,6 @@ class Client:
                         r.headers.get("retry-after", "")
                     )
                     raise error
-                if r.status_code in (401, 403):
-                    raise Failure(403, "source_credentials")
                 if r.status_code >= 500:
                     raise Failure(502, "source_unavailable")
                 body = bytearray()
@@ -245,12 +315,23 @@ class Client:
                     body.extend(block)
                     if len(body) > 4 * 1024**2:
                         raise Failure(502, "body_limit")
-                result = json.loads(body)
-                if result.get("status") != "ok" or r.status_code != 200:
-                    code = result.get("error", {}).get("code")
-                    raise (
-                        Failure(403, "source_credentials")
-                        if code in (4, 5, 21)
-                        else Failure(502, "source_unavailable")
+                try:
+                    result = json.loads(body)
+                except ValueError:
+                    result = None
+                if (
+                    isinstance(result, dict)
+                    and result.get("status") == "ok"
+                    and r.status_code == 200
+                ):
+                    return result
+                error = result.get("error") if isinstance(result, dict) else None
+                code = error.get("code") if isinstance(error, dict) else None
+                if code is None and r.status_code not in (401, 403):
+                    raise Failure(502, "acoustid_response")
+                failure = _auth_error(method, r.status_code, code)
+                if failure.code == "source_rate":
+                    failure.retry_after = health.retry_after(
+                        r.headers.get("retry-after", "")
                     )
-                return result
+                raise failure

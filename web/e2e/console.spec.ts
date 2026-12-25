@@ -292,6 +292,11 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await expect(button("离线回放")).toBeVisible();
     await button("离线回放").click();
     await expect(page.getByText(/实际写入 0 项/)).toBeVisible();
+    await expect(page.getByText(/跨发行碟号待复核/)).toBeVisible();
+    await page.getByText("未采纳原因 · 按字段统计").click();
+    await page.getByLabel("验证结果筛选").selectOption("碟号待复核");
+    await expect(page.locator(".trial-item")).toHaveCount(0);
+    await page.getByLabel("验证结果筛选").selectOption("全部");
     await page.locator(".trial-item summary").first().click();
     await page
       .locator(".trial")
@@ -333,10 +338,116 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await button("资料库设置").click();
     await button("在线来源").click();
     const ac = page.locator(".trial").filter({ hasText: "AcoustID" });
-    await ac.locator("summary").click();
+    await ac.locator(":scope > summary").click();
     await expect(ac.getByText(/AcoustID · 已停用/)).toBeVisible();
+    await expect(ac.getByText("尚未配置")).toBeVisible();
+    await expect(
+      ac.getByRole("link", { name: "获取应用密钥" }),
+    ).toHaveAttribute("href", "https://acoustid.org/new-application");
+    await expect(
+      ac.getByRole("link", { name: "获取用户密钥" }),
+    ).toHaveAttribute("href", "https://acoustid.org/api-key");
+    await expect(button("生成短码")).toHaveCount(0);
     await ac.screenshot({ path: info.outputPath("acoustid.png") });
-    await ac.locator("summary").click();
+    const appKey = ac.getByLabel("AcoustID 应用密钥", { exact: true });
+    const userKey = ac.getByLabel("AcoustID 用户密钥", { exact: true });
+    let links = 0;
+    let checks = 0,
+      manualAttempts = 0;
+    await page.route("**/api/validation", async (route) => {
+      const body = route.request().postDataJSON();
+      const ready = {
+        state: "ready",
+        enabled: false,
+        version: "test-1",
+        tool: true,
+      };
+      if (body.action === "save_check") {
+        expect(body.app_key).toBe("fixture-app");
+        expect(body.user_key).toBe("fixture-user");
+        if (!manualAttempts++)
+          return route.fulfill({
+            status: 403,
+            json: { error: "acoustid_app_invalid" },
+          });
+        return route.fulfill({ json: { ...ready, approval: "approved" } });
+      }
+      if (body.action === "enable")
+        return route.fulfill({
+          json: { ...ready, enabled: true, approval: "approved" },
+        });
+      if (body.action === "disconnect")
+        return route.fulfill({
+          json: { ...ready, state: "empty", version: "" },
+        });
+      if (body.action === "link") {
+        expect(body.user_key).toBeUndefined();
+        return route.fulfill({
+          json: {
+            ...ready,
+            approval: "pending",
+            code: "TEST-1234",
+            expires: new Date(
+              Date.now() + (++links === 1 ? 120000 : 1400),
+            ).toISOString(),
+          },
+        });
+      }
+      if (body.action === "check") {
+        checks++;
+        return route.fulfill({ json: { ...ready, approval: "approved" } });
+      }
+      return route.fallback();
+    });
+    await appKey.fill("fixture-app");
+    await userKey.fill("fixture-user");
+    await button("显示应用密钥").click();
+    await expect(appKey).toHaveAttribute("type", "text");
+    await button("隐藏应用密钥").click();
+    await button("保存并检测授权").click();
+    await expect(ac.getByRole("alert")).toContainText("应用密钥无效");
+    await ac.screenshot({ path: info.outputPath("acoustid-error.png") });
+    await button("保存并检测授权").click();
+    await expect(ac.getByRole("status")).toContainText("已授权，尚未启用");
+    await expect(appKey).toHaveValue("");
+    await expect(userKey).toHaveValue("");
+    await button("启用 AcoustID").click();
+    await expect(ac.getByRole("status")).toContainText("已授权并启用");
+    page.once("dialog", (d) => d.accept());
+    await button("断开关联").click();
+    await expect(ac.getByRole("status")).toContainText("尚未配置");
+    await button("短码授权").click();
+    await expect(userKey).toHaveCount(0);
+    await expect(button("保存并检测授权")).toHaveCount(0);
+    await appKey.fill("fixture-app");
+    await button("生成短码").click();
+    await expect(ac.getByText("TEST-1234")).toBeVisible();
+    await expect(ac.getByText(/剩余 .* 分 .* 秒/)).toBeVisible();
+    await ac.screenshot({ path: info.outputPath("acoustid-link.png") });
+    await button("手动填写（推荐）").click();
+    const originalSize = page.viewportSize()!;
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(userKey).toBeVisible();
+    await ac.screenshot({ path: info.outputPath("acoustid-mobile.png") });
+    expect(
+      await ac.evaluate((e) => e.scrollWidth - e.clientWidth),
+    ).toBeLessThanOrEqual(1);
+    await page.waitForTimeout(5200);
+    expect(checks).toBe(0);
+    await button("短码授权").click();
+    await expect(ac.getByRole("status")).toContainText("已授权，尚未启用", {
+      timeout: 9000,
+    });
+    expect(checks).toBe(1);
+    await appKey.fill("fixture-app");
+    page.once("dialog", (d) => d.accept());
+    await button("生成短码").click();
+    await expect(ac.getByRole("alert")).toContainText("短码已过期");
+    await expect(ac.getByText("TEST-1234")).toHaveCount(0);
+    expect(checks).toBe(1);
+    await page.setViewportSize(originalSize);
+    await page.unroute("**/api/validation");
+    await ac.locator(":scope > summary").click();
     await page
       .locator("details")
       .filter({ hasText: "在线平台设置" })
@@ -694,14 +805,18 @@ runpy.run_module("zmusic", run_name="__main__")`,
       fullPage: true,
     });
     await request.get(
-      "http://127.0.0.1:" + player + "/rest/getCoverArt.view?id=demo&p=private_pass",
+      "http://127.0.0.1:" +
+        player +
+        "/rest/getCoverArt.view?id=demo&p=private_pass",
     );
     await expect(page.locator("tbody")).toContainText("上游 HTTP 503");
     await expect(page.locator("tbody")).toContainText("鉴权方式 · 密码");
     await expect(page.locator("body")).not.toContainText("private_pass");
     await request.get("http://127.0.0.1:" + player + "/rest/stream?id=demo");
     await page.getByRole("combobox").selectOption("media");
-    await expect(page.locator("tbody")).toContainText("播放或下载请求缺少必要鉴权参数");
+    await expect(page.locator("tbody")).toContainText(
+      "播放或下载请求缺少必要鉴权参数",
+    );
     await page.getByRole("button", { name: "单曲诊断 ↗" }).first().click();
     await expect(page.getByText(/只有匿名标识/)).toBeVisible();
     await expect(page.getByText("按 ID 对照测速")).toBeVisible();

@@ -50,7 +50,11 @@ jobs:
       - name: Build and smoke test
         run: |
           set -eu
+          version="$(python3 -c 'import json; print(json.load(open("web/package.json"))["version"])')"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "VERSION_TAG=v$version" >> "$GITHUB_ENV"
           docker build --pull --platform linux/amd64 --provenance=false \
+            --label "org.opencontainers.image.version=$version" \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             -t "$IMAGE:sha-$GITHUB_SHA" -t "$IMAGE:latest" .
@@ -105,10 +109,16 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Publish and verify both tags
+      - name: Publish and verify commit, version and latest tags
         run: |
-          set -eu
-          docker push --platform linux/amd64 "$IMAGE:sha-$GITHUB_SHA"
-          docker push --platform linux/amd64 "$IMAGE:latest"
-          docker buildx imagetools inspect "$IMAGE:sha-$GITHUB_SHA"
-          docker buildx imagetools inspect "$IMAGE:latest"
+          set -euo pipefail
+          docker tag "$IMAGE:sha-$GITHUB_SHA" "$IMAGE:$VERSION_TAG"
+          expected=""
+          for tag in "sha-$GITHUB_SHA" "$VERSION_TAG" latest; do
+            docker push --platform linux/amd64 "$IMAGE:$tag"
+            digest="$(docker buildx imagetools inspect "$IMAGE:$tag" | awk '$1 == "Digest:" {print $2}')"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            echo "$IMAGE:$tag $digest"
+            if [[ -z "$expected" ]]; then expected="$digest"; fi
+            test "$digest" = "$expected"
+          done

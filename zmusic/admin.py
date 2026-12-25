@@ -180,6 +180,10 @@ def admin_app(runtime, static=None):
 
     @app.exception_handler(Failure)
     async def failure(request, exc):
+        if exc.code.startswith("acoustid_") and getattr(exc, "retry_after", 0):
+            return JSONResponse(
+                {"error": exc.code, "retryAfter": exc.retry_after}, exc.status
+            )
         return _err(exc.code, exc.status)
 
     @app.exception_handler(RequestValidationError)

@@ -1,0 +1,181 @@
+.ac {
+  container-type: inline-size;
+}
+.ac .ac-head,
+.ac-row,
+.ac-label,
+.ac h3,
+.ac-head strong,
+.ac a,
+.ac-warning {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ac .ac-head,
+.ac-row,
+.ac-label {
+  flex-wrap: wrap;
+}
+.ac .ac-head,
+.ac-label {
+  justify-content: space-between;
+}
+.ac .ac-head {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 14px;
+}
+.ac-head strong {
+  color: var(--sub);
+  font-weight: 500;
+}
+.ac-head i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.ac .ac-ok {
+  color: var(--accent);
+}
+.ac .ac-error,
+.ac .ac-warning {
+  color: var(--red);
+}
+.ac .ac-form {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: clamp(22px, 4cqw, 50px);
+}
+.ac .ac-form h3 {
+  margin: 0 0 12px;
+  font-size: 15px;
+}
+.ac h3 b {
+  border-radius: 50%;
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  background: var(--pale);
+  color: var(--accent);
+  font-size: 13px;
+}
+.ac .ac-form p {
+  margin: 10px 0 14px;
+}
+.ac .ac-field {
+  margin-bottom: 14px;
+}
+.ac .ac-label {
+  margin-bottom: 6px;
+}
+.ac .ac-label label {
+  color: var(--ink);
+}
+.ac a {
+  display: inline-flex;
+  gap: 4px;
+  color: var(--accent);
+  font-size: 13px;
+}
+.ac a:hover {
+  text-decoration: underline;
+}
+.ac a svg {
+  width: 14px;
+  height: 14px;
+}
+.ac-input {
+  position: relative;
+}
+.ac .ac-input input {
+  padding-right: 46px;
+}
+.ac-input button {
+  position: absolute;
+  right: 3px;
+  top: 3px;
+  bottom: 3px;
+  width: 38px;
+  display: grid;
+  place-items: center;
+  color: var(--sub);
+  background: none;
+  border: 0;
+}
+.ac .ac-help summary {
+  font-size: 13px;
+  font-weight: 500;
+}
+.ac-help dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 12px;
+  font-size: 13px;
+}
+.ac-help dt {
+  color: var(--sub);
+}
+.ac-help dd {
+  margin: 0;
+}
+.ac-modes {
+  display: flex;
+  gap: 3px;
+  border-radius: 9px;
+  padding: 3px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  margin-bottom: 14px;
+}
+.ac-modes button {
+  flex: 1;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--sub);
+  font-size: 13px;
+  padding: 6px 2px;
+}
+.ac-modes button[aria-pressed="true"] {
+  background: var(--paper);
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: 0 1px 4px #002d381a;
+}
+.ac-code strong {
+  font: bold 20px monospace;
+  letter-spacing: 2px;
+  user-select: all;
+}
+.ac .ac-warning {
+  border-left: 3px solid currentColor;
+  background: color-mix(in srgb, var(--red) 7%, transparent);
+  margin: 14px 0 0;
+  padding: 10px;
+  flex-wrap: wrap;
+}
+.ac-warning span {
+  flex: 1;
+  min-width: min(100%, 180px);
+}
+.ac .ac-foot {
+  font-size: 12px;
+  margin: 16px 0 0;
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+@container (max-width:660px) {
+  .ac .ac-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ac .ac-head {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+  .ac .ac-row:empty {
+    display: none;
+  }
+}
