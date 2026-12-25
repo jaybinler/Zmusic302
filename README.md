@@ -1,6 +1,12 @@
-# ZMusic-302 0.4.14 · 极音乐助手
+# ZMusic-302 0.4.15 · 极音乐助手
 
 保留极音乐媒体库和极空间原生挂载，音流通过播放端口访问 Subsonic。网关用当前用户的 getSong 鉴权，匹配 115 文件，仅返回短时 HTTPS 直链或错误。播放首跳 302 不代表完整播放。无需挂载音乐盘、Docker 套接字或运行额外数据库。
+
+## 0.4.15 离线回放反馈
+
+打开任务时自动回放。点击「离线回放」后，按钮下方显示运行状态、完成时间、歌曲数及相对上次显示的候选变化。失败时保留上次结果，可以重试。手动回放保留勾选和筛选。流量、指纹数和耗时属于原采集任务。
+
+本次只修复界面反馈，应用版本为 v0.4.15，匹配算法仍为 v0.4.14。无需重新固定样本或重新授权。
 
 ## 0.4.14 复核已有验证任务
 
@@ -17,7 +23,7 @@
 
 在「音乐资料库 → 资料库设置 → 在线来源」展开 AcoustID。已有配置可以直接检测授权，不必重新填写。升级保留原加密凭据和资料库结构 14。
 
-**第一步，填写应用密钥。** 在 [AcoustID 注册应用](https://acoustid.org/new-application)，名称可填 ZMusic302，版本填 0.4.14，网站填 `https://github.com/jaybinler/Zmusic302`。复制应用详情页的密钥。个人 API Key 仅用于第二步。
+**第一步，填写应用密钥。** 在 [AcoustID 注册应用](https://acoustid.org/new-application)，名称可填 ZMusic302，版本填 0.4.15，网站填 `https://github.com/jaybinler/Zmusic302`。复制应用详情页的密钥。个人 API Key 仅用于第二步。
 
 **第二步，任选一种授权方式。**
 
@@ -382,7 +388,7 @@ chmod 600 config/config.yaml
 
 ## 2. 拉取镜像或本地构建
 
-GitHub Actions 在 main 分支推送时先跑测试，再发布 Linux amd64 镜像。latest 对应最近成功发布，从 v0.4.14 起可直接指定版本标签（例如 `ghcr.io/jaybinler/zmusic302:v0.4.14`），固定构建可使用 sha- 加完整提交哈希。若 GHCR 包为私有，须先以有读取权限的账号登录 ghcr.io。未开放包权限时可使用下方本地构建方式。
+GitHub Actions 在 main 分支推送时先跑测试，再发布 Linux amd64 镜像。latest 对应最近成功发布，从 v0.4.14 起可直接指定版本标签（例如 `ghcr.io/jaybinler/zmusic302:v0.4.15`），固定构建可使用 sha- 加完整提交哈希。若 GHCR 包为私有，须先以有读取权限的账号登录 ghcr.io。未开放包权限时可使用下方本地构建方式。
 
 ```sh
 docker compose pull

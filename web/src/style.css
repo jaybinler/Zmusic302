@@ -1353,4 +1353,6 @@ html {
 .trial .trial-actions label {white-space:nowrap; width:auto}
 .trial .trial-actions input[type=password] {width:14rem}
 .trial h3 {font-weight:600;margin:12px 0}
+.trial-receipt {margin:12px 0;padding:10px 12px;border-left:3px solid var(--accent);background:var(--pale);border-radius:4px;line-height:1.6}
+.trial-receipt.error {border-color:var(--red);color:var(--red);background:color-mix(in srgb,var(--red) 6%,transparent)}
 .trial .trial-item summary {padding:0}

@@ -290,7 +290,35 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await page.getByText("音频指纹与专辑验证").click();
     await button("固定样本").click();
     await expect(button("离线回放")).toBeVisible();
+    await page.locator(".trial-item input").first().uncheck();
+    await page.getByLabel("验证结果筛选").selectOption("仍需复核");
+    const receipt = page.locator(".trial-receipt");
+    let releaseReplay!: () => void;
+    const delayedReplay = new Promise<void>((resolve) => {
+      releaseReplay = resolve;
+    });
+    await page.route(
+      "**/api/validation",
+      async (route) => {
+        await delayedReplay;
+        await route.fulfill({
+          status: 503,
+          json: { error: "source_unavailable" },
+        });
+      },
+      { times: 1 },
+    );
     await button("离线回放").click();
+    await expect(receipt).toContainText("正在离线回放");
+    releaseReplay();
+    await expect(receipt).toContainText("离线回放失败，仍显示上次结果");
+    await expect(page.getByText(/实际写入 0 项/)).toBeVisible();
+    await button("离线回放").click();
+    await expect(receipt).toContainText("离线回放完成");
+    await expect(receipt).toContainText("候选字段与上次显示一致");
+    await expect(page.getByLabel("验证结果筛选")).toHaveValue("仍需复核");
+    await expect(page.locator(".trial-item input").first()).not.toBeChecked();
+    await expect(page.getByText(/原任务采集统计/)).toBeVisible();
     await expect(page.getByText(/实际写入 0 项/)).toBeVisible();
     await expect(page.getByText(/跨发行碟号待复核/)).toBeVisible();
     await page.getByText("未采纳原因 · 按字段统计").click();

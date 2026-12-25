@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, when } from "./api";
 import { Button, notify } from "./ui";
 
@@ -65,6 +65,27 @@ type Summary = {
   steps: Record<string, number>[];
 };
 type Result = { state: string; trial: number; items: Item[]; report: Summary };
+type Receipt = { state: "busy" | "done" | "error"; text: string };
+
+function candidateChanges(before: Result, after: Result) {
+  const values = (result: Result) =>
+    new Map(
+      result.items.flatMap((item) =>
+        Object.entries(item.stages[3].values).map(
+          ([field, value]) => [item.track + "/" + field, value] as const,
+        ),
+      ),
+    );
+  const old = values(before);
+  const current = values(after);
+  const keys = new Set([...old.keys(), ...current.keys()]);
+  const count = [...keys].filter(
+    (key) => old.get(key) !== current.get(key),
+  ).length;
+  return count
+    ? "与上次显示相比，候选字段变化 " + count + " 项"
+    : "候选字段与上次显示一致";
+}
 const steps = ["A · 旧版", "B · 专辑", "C · 标识", "D · 指纹"];
 function download(data: unknown, name: string) {
   const link = document.createElement("a");
@@ -93,6 +114,7 @@ export function Validation({
     [count, C] = useState(50),
     [selected, S] = useState<number[]>([]),
     [progress, P] = useState(""),
+    [receipt, setReceipt] = useState<Receipt>(),
     [opt, O] = useState({
       albums: false,
       ids: false,
@@ -108,15 +130,55 @@ export function Validation({
       trial: view?.trial || 0,
       ...extra,
     });
+  const request = useRef(0);
+  const replaying = receipt?.state === "busy";
   async function load(trial: number) {
+    const id = ++request.current;
+    setReceipt(undefined);
     const result: Result = await call("view", { trial });
+    if (request.current !== id) return;
     V(result);
     S(result.items.map((i) => i.track));
     F("全部");
     P("");
   }
+  async function replay(current: Result) {
+    const id = ++request.current;
+    setReceipt({
+      state: "busy",
+      text: "正在离线回放验证 #" + current.trial + "，使用已保存的证据…",
+    });
+    try {
+      const result: Result = await call("view", { trial: current.trial });
+      if (id !== request.current) return;
+      const changes = candidateChanges(current, result);
+      V(result);
+      setReceipt({
+        state: "done",
+        text:
+          "离线回放完成 · 验证 #" +
+          result.trial +
+          " · " +
+          new Date().toLocaleTimeString("zh-CN", { hour12: false }) +
+          " · " +
+          result.items.length +
+          " 首 · " +
+          changes +
+          "。本次未联网，未写入歌曲。",
+      });
+    } catch (error) {
+      if (id !== request.current) return;
+      setReceipt({
+        state: "error",
+        text: "离线回放失败，仍显示上次结果。请重试。" + String(error),
+      });
+    }
+  }
   async function refresh() {
+    const id = ++request.current;
+    setReceipt(undefined);
     const rows = await call("list");
+    if (id !== request.current) return;
     L(rows);
     if (rows.length) await load(rows[0].id);
   }
@@ -164,12 +226,13 @@ export function Validation({
     <details
       className="trial"
       onToggle={(e) => {
-        if (e.currentTarget.open) refresh().catch((e) => notify(String(e)));
+        if (e.target === e.currentTarget && e.currentTarget.open)
+          refresh().catch((e) => notify(String(e)));
       }}
     >
       <summary>音频指纹与专辑验证</summary>
       <p>
-        按当前缺项和冲突原因抽样。冻结样本及离线回放均不联网，验证不会改写歌曲或补全记录。
+        打开验证任务时自动回放。点击「离线回放」可用当前算法重新计算，不会重新读取音频或改写歌曲。
       </p>
       <div className="trial-actions">
         <select
@@ -184,7 +247,7 @@ export function Validation({
           ))}
         </select>
         <Button
-          disabled={running}
+          disabled={running || replaying}
           job={async () => {
             await call("create", { count });
             await refresh();
@@ -195,6 +258,7 @@ export function Validation({
         {!!list.length && (
           <select
             aria-label="验证任务"
+            disabled={replaying}
             value={view?.trial || ""}
             onChange={(e) =>
               load(Number(e.target.value)).catch((e) => notify(String(e)))
@@ -208,15 +272,19 @@ export function Validation({
           </select>
         )}
         {view && (
-          <Button
-            variant="outline"
-            disabled={running}
-            job={() => load(view.trial)}
-          >
+          <Button variant="outline" disabled={running} job={() => replay(view)}>
             离线回放
           </Button>
         )}
       </div>
+      {receipt && (
+        <div
+          className={"trial-receipt " + receipt.state}
+          role={receipt.state === "error" ? "alert" : "status"}
+        >
+          {receipt.text}
+        </div>
+      )}
       {view && (
         <>
           <h3>
@@ -278,6 +346,7 @@ export function Validation({
                 </Button>
                 <Button
                   disabled={
+                    replaying ||
                     !selected.length ||
                     !(opt.ids || opt.albums || opt.fingerprint)
                   }
@@ -312,6 +381,7 @@ export function Validation({
           )}
           {["退避", "已取消", "中断", "授权失效"].includes(view.state) && (
             <Button
+              disabled={replaying}
               job={async () => {
                 if (confirm("按原样本和授权范围恢复联网验证？")) {
                   await call("resume");
@@ -323,8 +393,8 @@ export function Validation({
             </Button>
           )}
           <p>
-            <strong>新增可靠候选 {stats.gained || 0} 项</strong>　实际写入{" "}
-            {view.report.writes} 项　仍需复核 {stats.review || 0} 项
+            <strong>相对旧版新增可靠候选 {stats.gained || 0} 项</strong>
+            　实际写入 {view.report.writes} 项　仍需复核 {stats.review || 0} 项
           </p>
           <p>
             算法 v{view.report.algorithm} · 跨发行碟号待复核 {stats.hints || 0}{" "}
@@ -353,8 +423,9 @@ export function Validation({
             ))}
           </div>
           <p>
-            缓存 {stats.cache || 0} 首 · 已有标识查询 {stats.identifiers || 0}{" "}
-            首 · 新指纹 {stats.generated || 0} 首 ·{" "}
+            原任务采集统计（不含离线回放） · 缓存 {stats.cache || 0} 首 ·
+            已有标识查询 {stats.identifiers || 0} 首 · 生成指纹{" "}
+            {stats.generated || 0} 首 ·{" "}
             {((stats.bytes || 0) / 1048576).toFixed(2)} MiB ·{" "}
             {((stats.ms || 0) / 1000).toFixed(1)} 秒
           </p>
@@ -502,7 +573,7 @@ export function Validation({
                         <Button
                           key={verdict}
                           variant="outline"
-                          disabled={i.verdict === verdict}
+                          disabled={replaying || i.verdict === verdict}
                           job={async () =>
                             V(await call("judge", { track: i.track, verdict }))
                           }
