@@ -11,7 +11,7 @@ ADD --checksum=sha256:87f634249b5c7eeed4a556726e1783ce8526a079e1c1f50c0a788d5b09
 RUN python -c "import zipfile; z=zipfile.ZipFile('/tmp/music-native.zip'); [z.extract('lib/lib'+n+'.so', '/native') for n in ('engine','ncm_music_api','kugou_music_api')]"
 
 FROM python:3.11-slim-bookworm
-RUN apt-get update && apt-get install -y --no-install-recommends libcurl4 && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends libcurl4 libchromaprint-tools && rm -rf /var/lib/apt/lists/*
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 COPY requirements.txt .

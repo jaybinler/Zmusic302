@@ -236,8 +236,11 @@ class Book:
         return matches.get(tid, []), dict(errors)
 
 
-def compare(songs, items):
+def compare(songs, items, *, legacy=False, diagnostics=None):
     """以曲名唯一映射、艺人、时长、曲序及发行证据计算可审计的整专辑分数。"""
+    notes = diagnostics if diagnostics is not None else {}
+    notes["status"] = "专辑证据不足"
+    notes["exceptions"] = {}
     header = items[0]
     rows = items[1:]
     if len(rows) < 2 or len(songs) < 2:
@@ -252,9 +255,11 @@ def compare(songs, items):
         if not s.get("album") or norm("album", s["album"]) != norm(
             "album", header["title"]
         ):
+            notes["status"] = "专辑名称不一致"
             return {}
         if s.get("year") and header.get("year"):
             if norm("year", s["year"]) != norm("year", header["year"]):
+                notes["status"] = "发行年份不一致"
                 return {}
             year = True
         if (
@@ -263,13 +268,16 @@ def compare(songs, items):
             and norm("albumArtist", s["albumArtist"])
             != norm("albumArtist", header["albumArtist"])
         ):
+            notes["status"] = "专辑艺术家不一致"
             return {}
         name = title(s.get("title", ""), s.get("artist", ""))
         choices = index[norm("title", name)]
         if len(choices) != 1:
+            notes["exceptions"][str(tid)] = "曲名歧义" if choices else "曲名未命中"
             continue
         r = choices[0]
         if r["id"] in seen:
+            notes["status"] = "曲目重复映射"
             return {}
         row = {k: v for k, v in header.items() if k not in ("title", "id")}
         row.update(
@@ -279,19 +287,36 @@ def compare(songs, items):
             dict(s, title=name),
             dict(row, title=title(row["title"], row.get("artist", ""))),
         )
-        if any(c.endswith("不一致") for c in scored["conflicts"]):
-            return {}
+        conflicts = [c for c in scored["conflicts"] if c.endswith("不一致")]
+        if conflicts:
+            notes["exceptions"][str(tid)] = "、".join(conflicts)
+            if legacy:
+                return {}
+            continue
         if not all(scored["points"][k] for k in ("曲名", "歌手", "时长", "版本")):
+            notes["exceptions"][str(tid)] = "版本歧义或缺少元数据"
             continue
         if row.get("edition"):
+            notes["status"] = "发行版本歧义"
             return {}
         if s.get("track") and row.get("track"):
             order = True
+            if not legacy:
+                row["orderAligned"] = True
         seen.add(row["id"])
         hits[tid] = row
     score = round(35 * len(hits) / len(songs)) + 20 + 20 + 15 + 5 * year + 5 * order
-    if len(hits) < 2 or score < 90 or len(hits) / len(songs) < 0.8:
+    notes.update(score=score, matched=len(hits), status="覆盖或评分不足")
+    # 缺少年份及曲序时仅为单首时长异常保留高覆盖映射，其他组沿用原门槛。
+    isolated = (
+        not legacy
+        and len(hits) == len(songs) - 1
+        and len(hits) / len(songs) >= 0.9
+        and list(notes["exceptions"].values()) == ["时长不一致"]
+    )
+    if len(hits) < 2 or (score < 90 and not isolated) or len(hits) / len(songs) < 0.8:
         return {}
+    notes["status"] = "命中"
     for row in hits.values():
         row["albumScore"] = score
     return hits

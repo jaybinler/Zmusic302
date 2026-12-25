@@ -1335,3 +1335,22 @@ html {
     flex-wrap: wrap;
   }
 }
+
+.trial {margin: 12px 0; padding: 14px; border: 1px solid var(--line, #8885); border-radius: 10px; overflow-wrap:anywhere; min-width:0}
+.trial summary {cursor:pointer;font-weight:600}
+.trial-actions, .trial-item {display:flex; flex-wrap:wrap;gap:10px;align-items:center;margin:12px 0}
+.trial-actions > *, .trial-actions input {max-width:100%; min-width:0}
+.trial-actions input[type=number] {width:5rem}
+.trial-actions label {display:flex;align-items:center;gap:6px}
+.trial-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr));gap:8px}
+.trial-grid > div {padding:10px;background:color-mix(in srgb,var(--accent) 6%,transparent);border-radius:8px}
+.trial-item {align-items:baseline;border-top:1px solid var(--line,#8884);padding-top:10px}
+.trial-item details {flex:1;min-width:0}
+
+
+.trial .trial-actions select {width:auto}
+.trial input[type=checkbox] {width:16px;height:16px;flex:none;accent-color:var(--accent)}
+.trial .trial-actions label {white-space:nowrap; width:auto}
+.trial .trial-actions input[type=password] {width:14rem}
+.trial h3 {font-weight:600;margin:12px 0}
+.trial .trial-item summary {padding:0}

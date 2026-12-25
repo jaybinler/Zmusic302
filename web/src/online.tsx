@@ -1,3 +1,4 @@
+import { AcoustID } from "./validation";
 import { useState, useEffect } from "react";
 import { api, messages, when } from "./api";
 import { Button, Panel, notify } from "./ui";
@@ -242,6 +243,7 @@ export function Online({
             />
           ))}
         </details>
+        <AcoustID />
         {stats.songs && (
           <>
             <p>

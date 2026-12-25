@@ -27,6 +27,8 @@ from .online import Online
 from .online import Request as OnlineRequest
 from .scheduler import SERVICES, check, schedule
 from .settings import Failure, Model, Settings
+from .trials import Trials
+from .validation import Request as TrialRequest
 
 NETWORKS = tuple(
     ipaddress.ip_network(n)
@@ -112,7 +114,14 @@ def admin_app(runtime, static=None):
         try:
             yield
         finally:
-            for task in (dispatcher, worker, consumer, library.job, batches.job):
+            for task in (
+                dispatcher,
+                worker,
+                consumer,
+                library.job,
+                batches.job,
+                trials.job,
+            ):
                 if task:
                     task.cancel()
                     with suppress(asyncio.CancelledError):
@@ -196,6 +205,12 @@ def admin_app(runtime, static=None):
 
     online = Online(library)
     batches = Batches(online)
+    trials = Trials(online)
+
+    @app.post("/api/validation")
+    async def validation_command(data: TrialRequest):
+        """验证证据和授权仅对当前管理员开放。"""
+        return await trials.execute(data)
 
     @app.post("/api/batch")
     async def batch_command(data: BatchRequest):

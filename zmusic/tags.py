@@ -39,6 +39,7 @@ class Ranges(io.RawIOBase):
             meter,
             deadline,
         )
+        self.limit = LIMIT
         self.pos = 0
         self.blocks = {}
         self.name = "sample"
@@ -59,7 +60,7 @@ class Ranges(io.RawIOBase):
         if start in self.blocks:
             return self.blocks[start]
         count = min(BLOCK, self.length - start)
-        if self.meter[0] + count >= self.length or self.meter[0] + count > LIMIT:
+        if self.meter[0] + count >= self.length or self.meter[0] + count > self.limit:
             raise Failure(422, "range_limit")
         end = start + count - 1
         left = self.deadline - time.monotonic()
@@ -373,6 +374,9 @@ def _parse(stream, ext, inspect_id3, header, notes):
                 f"[{ms // 60000:02d}:{ms // 1000 % 60:02d}.{ms % 1000:03d}]{text}"
                 for text, ms in synchronized.text
             )[:32000]
+        from .identifiers import extract as read_ids
+
+        ids = read_ids(tags)
         tags = {
             k.split(":")[0]: [str(v)]
             for k, v in tags.items()
@@ -400,7 +404,9 @@ def _parse(stream, ext, inspect_id3, header, notes):
         images = tags.get("covr") or []
     else:
         raise Failure(422, "unsupported_format")
-    result = {}
+    from .identifiers import extract as read_ids
+
+    result = ids if ext == "mp3" else read_ids(tags)
     for key, name in zip(keys, names):
         values = tags.get(name)
         if values:

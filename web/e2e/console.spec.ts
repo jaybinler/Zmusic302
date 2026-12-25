@@ -282,6 +282,17 @@ runpy.run_module("zmusic", run_name="__main__")`,
       fullPage: true,
     });
     await button("查看补全任务 #1").click();
+    await page.getByText("音频指纹与专辑验证").click();
+    await button("固定样本").click();
+    await expect(button("离线回放")).toBeVisible();
+    await button("离线回放").click();
+    await expect(page.getByText(/实际写入 0 项/)).toBeVisible();
+    await page.locator(".trial-item summary").first().click();
+    await page
+      .locator(".trial")
+      .filter({ hasText: "固定样本" })
+      .screenshot({ path: info.outputPath("validation.png") });
+    await page.getByText("音频指纹与专辑验证").click();
     await page.getByText(/查看本批次写入统计/).click();
     const summary = await page
       .getByText("导出脱敏统计 JSON")
@@ -316,6 +327,11 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await expect(button("已复核 1")).toBeVisible();
     await button("资料库设置").click();
     await button("在线来源").click();
+    const ac = page.locator(".trial").filter({ hasText: "AcoustID" });
+    await ac.locator("summary").click();
+    await expect(ac.getByText(/AcoustID · 已停用/)).toBeVisible();
+    await ac.screenshot({ path: info.outputPath("acoustid.png") });
+    await ac.locator("summary").click();
     await page
       .locator("details")
       .filter({ hasText: "在线平台设置" })
@@ -445,7 +461,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await page.getByRole("button", { name: "资料库维护" }).click();
     await page.getByRole("button", { name: "立即备份" }).click();
     await expect(page.getByText(/library-.*bak/)).toBeVisible();
-    await expect(page.getByText(/数据库版本 13/)).toBeVisible();
+    await expect(page.getByText(/数据库版本 14/)).toBeVisible();
     await button("检查完整性").click();
     await page.screenshot({
       path: info.outputPath("maintenance.png"),

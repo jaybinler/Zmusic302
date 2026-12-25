@@ -113,6 +113,8 @@ export const messages: Record<string, string> = {
   source_cooling: "来源暂时退避，稍后可重试",
   source_rate: "来源请求限流，请稍后重试",
   source_unavailable: "来源服务暂时不可用，请稍后重试",
+  no_samples: "当前批次没有仍需补全且未受保护的样本",
+  fpcalc_missing: "当前环境缺少 fpcalc，请检查镜像或工具路径",
   source_disabled: "请先启用至少一个检索来源",
   invalid_keyword: "请使用曲名和歌手检索，移除路径或敏感参数",
   invalid_audio_tags: "标签解析异常",

@@ -55,6 +55,15 @@ jobs:
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             -t "$IMAGE:sha-$GITHUB_SHA" -t "$IMAGE:latest" .
           probe_dir="$(mktemp -d)"
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          python3 tests/fingerprint_smoke.py encode "$probe_dir/fixtures"
+          docker run --rm --read-only --network none --cap-drop ALL \
+            -v "$probe_dir/fixtures:/fixtures:ro" \
+            -v "$PWD/tests/fingerprint_smoke.py:/app/fingerprint_smoke.py:ro" \
+            "$IMAGE:sha-$GITHUB_SHA" python -m fingerprint_smoke verify /fixtures
           mkdir "$probe_dir/config" "$probe_dir/data"
           touch "$probe_dir/data/keep"
           original="$(stat -c %u:%g "$probe_dir/data/keep")"

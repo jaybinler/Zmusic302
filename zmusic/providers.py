@@ -25,7 +25,7 @@ SOURCES = {
     "tencent": ("腾讯云音速达", "授权曲库检索、歌手、专辑、时长"),
 }
 KEY_FILE = Path("/run/secrets/yinsuda.json")
-UA = "ZMusic302/0.4.10 ( https://github.com/jaybinler/Zmusic302 )"
+UA = "ZMusic302/0.4.11 ( https://github.com/jaybinler/Zmusic302 )"
 UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
 LIMIT = 2 * 1024**2
 
@@ -176,7 +176,11 @@ async def fetch(src, query, timeout):
             url, options = await asyncio.to_thread(_tencent, query)
         elif src == "mb":
             url = "https://musicbrainz.org/ws/2/recording"
-            if isinstance(query, tuple):
+            if isinstance(query, dict):
+                from .identifiers import expression as id_query
+
+                expression = id_query(query)
+            elif isinstance(query, tuple):
                 title, artist = query
                 expression = f'recording:"{title}" AND artist:"{artist}"'
             else:

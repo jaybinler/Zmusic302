@@ -1,3 +1,4 @@
+import { Validation } from "./validation";
 import { useState, useEffect, useRef } from "react";
 import { Replay, Mode } from "./replay";
 import { api, messages, requestId, when } from "./api";
@@ -612,6 +613,14 @@ export function Batch({
                 {job.state} · 已处理 {done} / {total} 首　
                 {messages[job.reason] || job.reason}
               </strong>
+              {closed && (
+                <Validation
+                  key={scope + job.id}
+                  scope={scope}
+                  batch={job.id}
+                  fields={fields}
+                />
+              )}
               {closed && (
                 <Replay
                   key={job.id}

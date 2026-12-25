@@ -71,6 +71,9 @@ def clean(song):
             and "://" not in str(value)
         ):
             data[key] = str(value).strip()[: 32000 if key == "lyrics" else 512]
+    from .identifiers import extract
+
+    data.update(extract(song))
     return data
 
 
@@ -213,7 +216,7 @@ def _put(db, scope, sid, source, value, identity=None, seen=None):
 def _check(db):
     if (
         db.execute("PRAGMA user_version").fetchone()[0]
-        not in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13)
+        not in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14)
         or db.execute("PRAGMA integrity_check").fetchone()[0] != "ok"
         or db.execute("PRAGMA foreign_key_check").fetchone()
     ):
@@ -229,6 +232,12 @@ def _check(db):
         "failures",
     ):
         db.execute(f"SELECT 1 FROM {name} LIMIT 1")
+    if db.execute("PRAGMA user_version").fetchone()[0] >= 14:
+        db.execute("SELECT state FROM trials LIMIT 1")
+        db.execute("SELECT sample,result FROM trial_items LIMIT 1")
+        db.execute("SELECT songs,result FROM trial_albums LIMIT 1")
+        db.execute("SELECT verdict FROM trial_checks LIMIT 1")
+        db.execute("SELECT expires FROM recognition_cache LIMIT 1")
     if db.execute("PRAGMA user_version").fetchone()[0] >= 13:
         db.execute("SELECT source,until,code FROM source_health LIMIT 1")
         db.execute("SELECT scope,enabled FROM album_preferences LIMIT 1")
@@ -295,7 +304,7 @@ class Catalog:
                 db.row_factory = sqlite3.Row
                 db.execute("PRAGMA foreign_keys=ON")
                 version = db.execute("PRAGMA user_version").fetchone()[0]
-                if version in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12):
+                if version in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13):
                     self.maintain(db, "backup", "")
                 if version == 0:
                     db.executescript(SCHEMA)
@@ -357,9 +366,15 @@ class Catalog:
                     from .series import MIGRATION as upgrade_series
 
                     db.executescript(upgrade_series)
-                elif version != 13:
+                    version = 13
+                if version == 13:
+                    from .validation import MIGRATION
+
+                    db.executescript(MIGRATION)
+                elif version != 14:
                     raise Failure(409, "invalid_library")
                 if not self.started:
+                    db.execute("UPDATE trials SET state='中断' WHERE state='运行中'")
                     db.execute("UPDATE batches SET state='中断' WHERE state='运行中'")
                     db.execute(
                         "UPDATE tasks SET status='中断' WHERE status IN ('运行中','暂停')"
@@ -507,7 +522,7 @@ class Catalog:
             ],
             "tasks": tasks,
             "bytes": self.path.stat().st_size,
-            "version": 13,
+            "version": 14,
             "backups": sorted(
                 [
                     p.name

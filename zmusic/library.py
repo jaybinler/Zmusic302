@@ -375,6 +375,7 @@ class Library:
         self.queue = asyncio.Queue(32)
         self.job = None
         self.batch_job = None
+        self.trial_job = None
         self.gate = asyncio.Event()
         self.control = asyncio.Lock()
         self.restoring = False
@@ -574,7 +575,9 @@ class Library:
             if busy:
                 raise Failure(409, "busy")
             if a in ("backup", "restore", "check"):
-                if a == "restore" and self.batch_job and not self.batch_job.done():
+                if a == "restore" and any(
+                    j and not j.done() for j in (self.batch_job, self.trial_job)
+                ):
                     raise Failure(409, "busy")
                 self.restoring = a == "restore"
                 try:

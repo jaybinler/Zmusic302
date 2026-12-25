@@ -1,0 +1,598 @@
+import { useEffect, useState } from "react";
+import { api, when } from "./api";
+import { Button, notify } from "./ui";
+
+type Auth = {
+  version: string;
+  state: string;
+  enabled: boolean;
+  tool: boolean;
+  code?: string;
+  expires?: string;
+  approval?: string;
+};
+const authLabels: Record<string, string> = {
+  approved: "已授权",
+  pending: "等待确认",
+  expired: "已过期",
+  unknown: "密钥无效",
+  denied: "已拒绝",
+  revoked: "已撤销",
+};
+/** 密钥仅在主动保存时发送，服务端永不回显。 */
+export function AcoustID() {
+  const [state, set] = useState<Auth>(),
+    [app, A] = useState(""),
+    [user, U] = useState("");
+  async function change(action: string) {
+    const next = await api<Auth>("validation", {
+      action,
+      version: state?.version,
+      ...(["save", "link"].includes(action)
+        ? { app_key: app.trim(), user_key: user.trim() }
+        : {}),
+    });
+    set(next);
+    A("");
+    U("");
+    if (next.approval) notify(authLabels[next.approval] || next.approval);
+  }
+  useEffect(() => {
+    change("status").catch((e) => notify(String(e)));
+  }, []);
+  useEffect(() => {
+    if (!state?.code || !state.expires) return;
+    const timer = window.setInterval(async () => {
+      if (Date.now() >= Date.parse(state.expires!)) {
+        clearInterval(timer);
+        set({ ...state, code: undefined, approval: "expired" });
+        return;
+      }
+      try {
+        const next = await api<Auth>("validation", {
+          action: "check",
+          version: state.version,
+        });
+        if (next.approval !== "pending") {
+          clearInterval(timer);
+          set(next);
+        }
+      } catch (e) {
+        clearInterval(timer);
+        notify(String(e));
+      }
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [state]);
+  return (
+    <details className="trial">
+      <summary>
+        AcoustID · {state?.enabled ? "已启用" : "已停用"} · 仅限验证
+      </summary>
+      <p>
+        只向 AcoustID 发送标识或指纹和完整时长。请先保存并检测授权，再启用。
+        {state && !state.tool && "当前环境缺少 fpcalc，无法计算新指纹。"}
+      </p>
+      <div className="trial-actions">
+        <input
+          aria-label="AcoustID 应用密钥"
+          type="password"
+          autoComplete="new-password"
+          placeholder="应用密钥"
+          value={app}
+          onChange={(e) => A(e.target.value)}
+        />
+        <input
+          aria-label="AcoustID 用户密钥"
+          type="password"
+          autoComplete="new-password"
+          placeholder="用户密钥或使用短码"
+          value={user}
+          onChange={(e) => U(e.target.value)}
+        />
+        <Button disabled={!app || !user} job={() => change("save")}>
+          保存密钥
+        </Button>
+        <Button variant="outline" disabled={!app} job={() => change("link")}>
+          生成短码
+        </Button>
+        {state?.state === "ready" && (
+          <>
+            <Button variant="outline" job={() => change("check")}>
+              检测授权
+            </Button>
+            <Button job={() => change(state.enabled ? "disable" : "enable")}>
+              {state.enabled ? "停用" : "启用 AcoustID"}
+            </Button>
+          </>
+        )}
+        {state && state.state !== "empty" && (
+          <Button
+            variant="outline"
+            job={async () => {
+              if (confirm("清除此设备的 AcoustID 密钥并停止识别？"))
+                await change("disconnect");
+            }}
+          >
+            断开关联
+          </Button>
+        )}
+      </div>
+      {state?.code && (
+        <p>
+          在{" "}
+          <a href="https://acoustid.org/link" rel="noreferrer" target="_blank">
+            AcoustID 关联页
+          </a>{" "}
+          输入 <strong>{state.code}</strong>，有效至{" "}
+          {new Date(state.expires!).toLocaleString()}。
+        </p>
+      )}
+      {state?.approval && <p>{authLabels[state.approval]}</p>}
+      {state?.state === "broken" && <p>密钥无法读取，请断开后重新配置。</p>}
+    </details>
+  );
+}
+type Values = Record<string, string>;
+type Stage = {
+  values: Values;
+  reasons: Values;
+  sources: Values;
+  added: string[];
+  lost: string[];
+  conflicts: string[];
+};
+type Item = {
+  track: number;
+  local: Values;
+  targets: string[];
+  status: string;
+  reason: string;
+  gained: string[];
+  stages: Stage[];
+  verdict: string;
+  ids: Record<string, Values>;
+  albums: {
+    source?: string;
+    status: string;
+    exceptions?: Values;
+    error?: string;
+    score?: number;
+  }[];
+  ranking: {
+    origin: string;
+    rank: number;
+    source: string;
+    score: number;
+    albumScore?: number;
+    aligned: boolean;
+    similarity?: number;
+    values: Values;
+    conflicts: string[];
+    blocked: Values;
+    id: string;
+    release?: string;
+    group?: string;
+    isrcs?: string[];
+  }[];
+};
+type Summary = {
+  count: number;
+  writes: number;
+  stats: Record<string, number>;
+  rates: Record<string, [number, number, number | null]>;
+  steps: Record<string, number>[];
+};
+type Result = { state: string; trial: number; items: Item[]; report: Summary };
+const steps = ["A · 旧版", "B · 专辑", "C · 标识", "D · 指纹"];
+function download(data: unknown, name: string) {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(
+    new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }),
+  );
+  link.download = name + ".json";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+/** 将固定样本、授权采集和纯离线回放分开操作。 */
+export function Validation({
+  scope,
+  batch,
+  fields,
+}: {
+  scope: string;
+  batch: number;
+  fields: Values;
+}) {
+  const [list, L] = useState<{ id: number; state: string; stamp: number }[]>(
+      [],
+    ),
+    [view, V] = useState<Result>(),
+    [filter, F] = useState("全部"),
+    [count, C] = useState(50),
+    [selected, S] = useState<number[]>([]),
+    [progress, P] = useState(""),
+    [opt, O] = useState({
+      albums: false,
+      ids: false,
+      fingerprint: false,
+      seconds: 120,
+      mib: 32,
+    });
+  const call = (action: string, extra = {}) =>
+    api("validation", {
+      scope,
+      batch,
+      action,
+      trial: view?.trial || 0,
+      ...extra,
+    });
+  async function load(trial: number) {
+    const result: Result = await call("view", { trial });
+    V(result);
+    S(result.items.map((i) => i.track));
+    F("全部");
+    P("");
+  }
+  async function refresh() {
+    const rows = await call("list");
+    L(rows);
+    if (rows.length) await load(rows[0].id);
+  }
+  const running = view?.state === "运行中";
+  useEffect(() => {
+    if (!running) return;
+    let closed = false;
+    const timer = setInterval(async () => {
+      try {
+        const r = await call("progress");
+        if (closed) return;
+        P(r.done + " / " + r.total + " 首");
+        if (r.state !== "运行中") await load(view!.trial);
+      } catch (e) {
+        clearInterval(timer);
+        notify(String(e));
+      }
+    }, 1800);
+    return () => {
+      closed = true;
+      clearInterval(timer);
+    };
+  }, [running, view?.trial]);
+  const label = (k: string) =>
+    fields[k] || ({ duration: "时长", title: "曲名" } as Values)[k] || k;
+  const show = (values: Values) =>
+    Object.entries(values)
+      .map(([k, v]) => label(k) + " " + v)
+      .join(" · ");
+  const stats = view?.report.stats || {};
+  const filtered = view?.items.filter(
+    (i) =>
+      filter === "全部" ||
+      (filter === "新增可靠候选"
+        ? i.gained.length
+        : filter === "仍需复核"
+          ? Object.keys(i.stages[3].reasons).length
+          : filter === "错配"
+            ? i.verdict === "错误"
+            : i.status === filter),
+  );
+  return (
+    <details
+      className="trial"
+      onToggle={(e) => {
+        if (e.currentTarget.open) refresh().catch((e) => notify(String(e)));
+      }}
+    >
+      <summary>音频指纹与专辑验证</summary>
+      <p>
+        按当前缺项和冲突原因抽样。冻结样本及离线回放均不联网，验证不会改写歌曲或补全记录。
+      </p>
+      <div className="trial-actions">
+        <select
+          aria-label="样本数量"
+          value={count}
+          onChange={(e) => C(Number(e.target.value))}
+        >
+          {[50, 75, 100].map((n) => (
+            <option key={n} value={n}>
+              {n} 首
+            </option>
+          ))}
+        </select>
+        <Button
+          disabled={running}
+          job={async () => {
+            await call("create", { count });
+            await refresh();
+          }}
+        >
+          固定样本
+        </Button>
+        {!!list.length && (
+          <select
+            aria-label="验证任务"
+            value={view?.trial || ""}
+            onChange={(e) =>
+              load(Number(e.target.value)).catch((e) => notify(String(e)))
+            }
+          >
+            {list.map((r) => (
+              <option key={r.id} value={r.id}>
+                验证 #{r.id} · {when(r.stamp)}
+              </option>
+            ))}
+          </select>
+        )}
+        {view && (
+          <Button
+            variant="outline"
+            disabled={running}
+            job={() => load(view.trial)}
+          >
+            离线回放
+          </Button>
+        )}
+      </div>
+      {view && (
+        <>
+          <h3>
+            验证 #{view.trial} · {view.state} {progress}
+          </h3>
+          {view.state === "已固定" && (
+            <>
+              <p>
+                已选 {selected.length} / {view.items.length}{" "}
+                首。指纹识别需要已保存的极音乐账号和启用的
+                AcoustID。按需读取选中歌曲，优先检查标签。
+              </p>
+              <div className="trial-actions">
+                {(["albums", "ids", "fingerprint"] as const).map((key, i) => (
+                  <label key={key}>
+                    <input
+                      type="checkbox"
+                      checked={opt[key]}
+                      onChange={(e) => O({ ...opt, [key]: e.target.checked })}
+                    />
+                    {["检索专辑", "查询已有标识", "计算并查询指纹"][i]}
+                  </label>
+                ))}
+                {opt.fingerprint && (
+                  <>
+                    <label>
+                      秒{" "}
+                      <input
+                        type="number"
+                        min={15}
+                        max={120}
+                        value={opt.seconds}
+                        onChange={(e) =>
+                          O({ ...opt, seconds: Number(e.target.value) })
+                        }
+                      />
+                    </label>
+                    <label>
+                      MiB{" "}
+                      <input
+                        type="number"
+                        min={1}
+                        max={32}
+                        value={opt.mib}
+                        onChange={(e) =>
+                          O({ ...opt, mib: Number(e.target.value) })
+                        }
+                      />
+                    </label>
+                  </>
+                )}
+                <Button
+                  variant="outline"
+                  onClick={() =>
+                    S(selected.length ? [] : view.items.map((i) => i.track))
+                  }
+                >
+                  {selected.length ? "清空选择" : "全选"}
+                </Button>
+                <Button
+                  disabled={
+                    !selected.length ||
+                    !(opt.ids || opt.albums || opt.fingerprint)
+                  }
+                  job={async () => {
+                    if (
+                      confirm(
+                        "授权验证选中的 " +
+                          selected.length +
+                          " 首？将按勾选项向已启用来源发送专辑名、标识或指纹。指纹验证只分段读取 115 文件。",
+                      )
+                    ) {
+                      await call("start", { ...opt, selected, consent: true });
+                      await load(view.trial);
+                    }
+                  }}
+                >
+                  授权并开始验证
+                </Button>
+              </div>
+            </>
+          )}
+          {running && (
+            <Button
+              variant="outline"
+              job={async () => {
+                await call("cancel");
+                await load(view.trial);
+              }}
+            >
+              取消验证
+            </Button>
+          )}
+          {["退避", "已取消", "中断", "授权失效"].includes(view.state) && (
+            <Button
+              job={async () => {
+                if (confirm("按原样本和授权范围恢复联网验证？")) {
+                  await call("resume");
+                  await load(view.trial);
+                }
+              }}
+            >
+              继续验证
+            </Button>
+          )}
+          <p>
+            <strong>新增可靠候选 {stats.gained || 0} 项</strong>　实际写入{" "}
+            {view.report.writes} 项　仍需复核 {stats.review || 0} 项
+          </p>
+          <div className="trial-grid">
+            {view.report.steps.map((s, i) => (
+              <div key={i}>
+                <strong>{steps[i]}</strong>
+                <br />
+                {s.values} 项 · 新增 {s.added} · 失去 {s.lost} · 冲突{" "}
+                {s.conflicts}
+              </div>
+            ))}
+          </div>
+          <p>
+            缓存 {stats.cache || 0} 首 · 已有标识查询 {stats.identifiers || 0}{" "}
+            首 · 新指纹 {stats.generated || 0} 首 ·{" "}
+            {((stats.bytes || 0) / 1048576).toFixed(2)} MiB ·{" "}
+            {((stats.ms || 0) / 1000).toFixed(1)} 秒
+          </p>
+          <div className="trial-grid">
+            {Object.entries(view.report.rates).map(([name, [a, b, p]]) => (
+              <div key={name}>
+                {name} {a} / {b} · {p === null ? "未验证" : p + "%"}
+              </div>
+            ))}
+          </div>
+          <div className="trial-actions">
+            <Button
+              variant="outline"
+              job={async () =>
+                download(await call("report"), "validation-" + view.trial)
+              }
+            >
+              导出脱敏汇总
+            </Button>
+            <Button
+              variant="outline"
+              job={async () => {
+                if (
+                  confirm(
+                    "仅限本地使用。回放包含曲名、原始候选和标签，请勿公开。确认导出？",
+                  )
+                )
+                  download(
+                    await call("package", { consent: true }),
+                    "local-replay-" + view.trial,
+                  );
+              }}
+            >
+              授权导出回放包
+            </Button>
+            <select
+              aria-label="验证结果筛选"
+              value={filter}
+              onChange={(e) => F(e.target.value)}
+            >
+              {[
+                ...new Set([
+                  "全部",
+                  "新增可靠候选",
+                  "仍需复核",
+                  "错配",
+                  ...view.items.map((i) => i.status),
+                ]),
+              ].map((f) => (
+                <option key={f}>{f}</option>
+              ))}
+            </select>
+          </div>
+          {filtered?.map((i) => (
+            <div className="trial-item" key={i.track}>
+              {view.state === "已固定" && (
+                <input
+                  type="checkbox"
+                  aria-label={"选择 " + i.local.title}
+                  checked={selected.includes(i.track)}
+                  onChange={(e) =>
+                    S(
+                      e.target.checked
+                        ? [...selected, i.track]
+                        : selected.filter((t) => t !== i.track),
+                    )
+                  }
+                />
+              )}
+              <details>
+                <summary>
+                  {i.local.title || "未知曲名"} · {i.reason} · {i.status} · 新增{" "}
+                  {i.gained.length} 项 {i.verdict}
+                </summary>
+                <p>本地 · {show(i.local)}</p>
+                {Object.entries(i.ids).map(([s, v]) => (
+                  <p key={s}>
+                    {s} · {show(v)}
+                  </p>
+                ))}
+                {i.albums.map((a, n) => (
+                  <p key={n}>
+                    专辑 · {a.source} {a.status} {a.score} {a.error}{" "}
+                    {a.exceptions?.[i.track]}
+                  </p>
+                ))}
+                {i.stages.map((s, n) => (
+                  <p key={n}>
+                    <strong>{steps[n]}</strong>　
+                    {i.targets
+                      .map(
+                        (k) =>
+                          label(k) +
+                          " " +
+                          (s.values[k]
+                            ? s.values[k] + " (" + s.sources[k] + ")"
+                            : s.reasons[k]),
+                      )
+                      .join(" · ")}
+                  </p>
+                ))}
+                {i.ranking.map((r) => (
+                  <p key={r.rank}>
+                    #{r.rank} {r.origin} · {r.source} · {r.score} 分{" "}
+                    {r.albumScore && "· 专辑 " + r.albumScore}{" "}
+                    {r.aligned && "曲序一致"}{" "}
+                    {r.similarity && "指纹 " + r.similarity}　{show(r.values)}　
+                    {r.conflicts.join("、")} {show(r.blocked)}
+                    <br />
+                    录音 {r.id} {r.release && "发行 " + r.release}{" "}
+                    {r.group && "发行组 " + r.group} {r.isrcs?.join("、")}
+                  </p>
+                ))}
+                {view.state === "完成" &&
+                  i.status !== "未选中" &&
+                  i.ranking.length > 0 && (
+                    <div className="trial-actions">
+                      人工核对{" "}
+                      {["正确", "错误", "未核对"].map((verdict) => (
+                        <Button
+                          key={verdict}
+                          variant="outline"
+                          disabled={i.verdict === verdict}
+                          job={async () =>
+                            V(await call("judge", { track: i.track, verdict }))
+                          }
+                        >
+                          {verdict}
+                        </Button>
+                      ))}
+                    </div>
+                  )}
+              </details>
+            </div>
+          ))}
+        </>
+      )}
+    </details>
+  );
+}

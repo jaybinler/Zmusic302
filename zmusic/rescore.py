@@ -35,7 +35,7 @@ def title(text):
     )
 
 
-def rank(local, rows):
+def rank(local, rows, *, legacy=False):
     """移除历史评分，以本地实际可用证据为分母。相同平台、录音和发行下的重复条目只计一次。"""
     base = dict(
         local,
@@ -86,10 +86,20 @@ def rank(local, rows):
                 "coverArt",
             )
         )
+        if not legacy and scored.get("albumScore", 0) > unique.get(ident, {}).get(
+            "albumScore", 0
+        ):
+            unique[ident] = scored
         unique.setdefault(ident, scored)
     return sorted(
         unique.values(),
-        key=lambda r: (r["score"], bool(r.get("release")), bool(r.get("loaded"))),
+        key=lambda r: (
+            r["score"],
+            0 if legacy else r.get("albumScore", 0),
+            False if legacy else bool(r.get("orderAligned")),
+            bool(r.get("release")),
+            bool(r.get("loaded")),
+        ),
         reverse=True,
     )
 
