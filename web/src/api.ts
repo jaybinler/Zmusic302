@@ -38,6 +38,8 @@ export type Entry = {
     end: number;
     client: string;
     method: string;
+    authMode?: "password" | "encoded" | "token" | "missing" | "invalid";
+    upstreamStatus?: number;
     ranged: boolean;
     joined?: boolean;
     track?: {
@@ -162,7 +164,10 @@ export const messages: Record<string, string> = {
   https_required: "不能降级 HTTPS",
   token_unavailable: "检查令牌文件和权限",
   cookie_field: "检查 Cookie 字段路径",
-  song_denied: "极音乐鉴权失败或无权限",
+  song_denied: "极音乐拒绝访问该歌曲",
+  invalid_auth: "鉴权参数格式异常或方式不受支持",
+  unauthorized: "极音乐拒绝鉴权或访问",
+  cover_missing: "极音乐未找到封面资源",
   busy: "请求繁忙",
   upstream_error: "请检查网络和上游响应",
   missing_auth: "请填写媒体库账号、密码和查询内容",
@@ -173,7 +178,7 @@ export const messages: Record<string, string> = {
   invalid_cdn_rule:
     "请输入完整域名或 *.example.org 形式的规则，不支持公共后缀、IP、协议或路径",
   invalid_cover: "封面格式异常",
-  metadata_status: "极音乐接口响应异常",
+  metadata_status: "极音乐上游响应异常",
   ambiguous: "存在多个同名文件",
   authorization_unavailable: "授权服务不可用",
   token_rejected: "TgtoDrive 拒绝令牌，请核对或更新后复检",

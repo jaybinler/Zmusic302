@@ -229,6 +229,46 @@ def test_cache_and_expiry(rt, monkeypatch):
     assert rt.store.files("", 0)["total"] == 0
 
 
+@pytest.mark.parametrize("password,mode", [
+    ("private_password+&中文", "password"), ("enc:616263646566", "encoded"),
+])
+def test_password_denied_and_redacted(rt, caplog, password, mode):
+    query = {"id": "demo", "u": "private_user", "v": "1.16.1", "c": "LMPlayer", "p": password}
+    seen = []
+
+    def upstream(req):
+        seen.append(dict(req.url.params))
+        return httpx.Response(200, json={"subsonic-response": {
+            "status": "failed", "error": {"code": 40, "message": password}
+        }})
+
+    caplog.set_level("INFO", logger="zmusic")
+    player = LocalClient(gateway.create_app(rt.cfg, httpx.MockTransport(upstream), runtime=rt))
+    response = player.get("/rest/stream", params=query | {"format": "mp3"})
+    assert response.status_code == 401 and response.json()["error"] == "song_denied"
+    assert seen == [query | {"f": "json"}]
+    logs = rt.store.logs()
+    assert logs[0]["trace"]["authMode"] == mode
+    assert logs[0]["trace"]["upstreamStatus"] == 200
+    output = json.dumps(logs, ensure_ascii=False) + caplog.text + response.text
+    assert all(s not in output for s in (password, "private_password", "private_user", "616263646566"))
+
+
+@pytest.mark.parametrize("status,expected,code", [
+    (401, 401, "unauthorized"), (403, 401, "unauthorized"),
+    (404, 404, "cover_missing"), (503, 502, "metadata_status"),
+])
+def test_cover_status_redaction(rt, status, expected, code):
+    transport = httpx.MockTransport(lambda req: httpx.Response(status, text="private_body"))
+    player = LocalClient(gateway.create_app(rt.cfg, transport, runtime=rt))
+    response = player.get("/rest/getCoverArt.view", params={"p": "private_pass"})
+    assert response.status_code == expected and response.json()["error"] == code
+    logs = rt.store.logs()
+    assert logs[0]["trace"]["upstreamStatus"] == status
+    assert logs[0]["trace"]["authMode"] == "password"
+    assert "private_" not in json.dumps(logs) + response.text
+
+
 def test_gateway_discovery_and_privacy(rt, monkeypatch):
     def upstream(req):
         return httpx.Response(

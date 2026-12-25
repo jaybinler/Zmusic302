@@ -69,6 +69,13 @@ const phases: Record<string, string> = {
   cdn: "CDN 校验",
   join: "合并等待",
 };
+const authModes = {
+  password: "密码",
+  encoded: "编码密码",
+  token: "令牌",
+  missing: "凭据缺失或不完整",
+  invalid: "格式异常或不支持",
+};
 const coverReasons = {
   blocked: "响应类型或响应头不允许",
   limit: "超过 8 MB",
@@ -225,7 +232,15 @@ function Table({
                 <b className={e.status >= 400 ? "bad" : "good"}>{e.status}</b>
               </td>
               <td title={e.code}>
-                {messages[e.code] || e.code}
+                {e.media && e.code === "missing_auth"
+                  ? "播放或下载请求缺少必要鉴权参数"
+                  : messages[e.code] || e.code}
+                {e.trace?.authMode && (
+                  <small>鉴权方式 · {authModes[e.trace.authMode]}</small>
+                )}
+                {e.trace?.upstreamStatus != null && e.status >= 400 && (
+                  <small>上游 HTTP {e.trace.upstreamStatus}</small>
+                )}
                 {e.code === "song_missing" && (
                   <small className="wrap">
                     刷新媒体库后重新搜索，并替换旧队列里的失效曲目。

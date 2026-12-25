@@ -38,6 +38,7 @@ META = {
     "getAlbumList2",
     "getMusicDirectory",
     "getGenres",
+    "getVideos",
     "getSongsByGenre",
     "getSong",
     "getRandomSongs",
@@ -68,11 +69,33 @@ META = {
     "deleteBookmark",
     "setRating",
 }
-AUTH = ("u", "t", "s", "v", "c")
+COMMON = ("u", "v", "c")
+AUTH = (*COMMON, "t", "s", "p")
 LOG = logging.getLogger("zmusic")
 
 
 _IMAGES = {"image/jpeg", "image/png", "image/webp", "image/gif", "image/jpg"}
+
+
+def _auth_mode(params):
+    """仅返回固定分类，编码密码保持原样交给极音乐校验。"""
+    if "apiKey" in params:
+        return "invalid"
+    if "p" in params:
+        if "t" in params or "s" in params:
+            return "invalid"
+        password = params["p"]
+        if not password:
+            return "missing"
+        if password.startswith("enc:"):
+            raw = password[4:]
+            if not raw or len(raw) % 2 or any(
+                ch not in "0123456789abcdefABCDEF" for ch in raw
+            ):
+                return "invalid"
+            return "encoded"
+        return "password"
+    return "token" if params.get("t") and params.get("s") else "missing"
 
 
 def _image_type(data):
@@ -92,8 +115,12 @@ async def _metadata(client, cfg, route, params, trace=None):
     async with client.stream(
         "GET", url, params=params, headers={"Accept-Encoding": "identity"}
     ) as r:
+        if trace is not None:
+            trace["upstreamStatus"] = r.status_code
         if r.status_code in (401, 403):
             raise Failure(401, "unauthorized")
+        if r.status_code == 404 and route.removesuffix(".view") == "getCoverArt":
+            raise Failure(404, "cover_missing")
         if r.status_code != 200:
             raise Failure(502, "metadata_status")
         mime = r.headers.get("content-type", "").split(";")[0].strip().lower()
@@ -145,11 +172,18 @@ async def lookup(client, cfg, params, details=None, library=None):
     """以请求者身份读取歌曲，拒绝业务错误、错曲和不完整记录。"""
     if not params.get("id"):
         raise Failure(400, "missing_id")
-    if not all(params.get(k) for k in AUTH):
+    mode = _auth_mode(params)
+    trace = details.get("trace") if details else None
+    if trace is not None:
+        trace["authMode"] = mode
+    if mode == "invalid":
+        raise Failure(400, "invalid_auth")
+    if mode == "missing" or not all(params.get(k) for k in COMMON):
         raise Failure(401, "missing_auth")
-    query = {k: params[k] for k in (*AUTH, "id")}
+    credentials = ("t", "s") if mode == "token" else ("p",)
+    query = {k: params[k] for k in (*COMMON, *credentials, "id")}
     query["f"] = "json"
-    response = await _metadata(client, cfg, "getSong.view", query)
+    response = await _metadata(client, cfg, "getSong.view", query, trace)
     result = json.loads(response.body)["subsonic-response"]
     if result.get("status") != "ok":
         if str(result.get("error", {}).get("code")) == "70":
@@ -188,6 +222,8 @@ async def _dispatch(
     params = request.query_params
     if len(request.scope["query_string"]) > 16384:
         raise Failure(400, "query_limit")
+    if name == "getCoverArt":
+        details["trace"]["authMode"] = _auth_mode(params)
     async with httpx.AsyncClient(
         timeout=cfg.server.timeout_seconds,
         trust_env=False,
@@ -384,13 +420,15 @@ def create_app(cfg, transport=None, resolver=cloud.resolve, runtime=None):
                 ms,
             )
         LOG.info(
-            "id=%s status=%d result=%s elapsed_ms=%d method=%s route=%s",
+            "id=%s status=%d result=%s elapsed_ms=%d method=%s route=%s auth=%s upstream=%s",
             rid,
             response.status_code,
             code,
             ms,
             request.method,
             label,
+            details["trace"].get("authMode", "-"),
+            details["trace"].get("upstreamStatus", "-"),
         )
         return response
 

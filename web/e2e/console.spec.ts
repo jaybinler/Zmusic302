@@ -35,6 +35,11 @@ test("初始化、双端口隔离、配置、移动端与会话", async ({
       path: "/unmapped/song.mp3",
     };
     const requestUrl = new URL(req.url || "/", "http://localhost");
+    if (requestUrl.pathname === "/rest/getCoverArt.view") {
+      res.writeHead(503);
+      res.end("private_upstream");
+      return;
+    }
     const result = requestUrl.pathname.includes("search3")
       ? {
           searchResult3: {
@@ -688,8 +693,15 @@ runpy.run_module("zmusic", run_name="__main__")`,
       path: info.outputPath("trace.png"),
       fullPage: true,
     });
+    await request.get(
+      "http://127.0.0.1:" + player + "/rest/getCoverArt.view?id=demo&p=private_pass",
+    );
+    await expect(page.locator("tbody")).toContainText("上游 HTTP 503");
+    await expect(page.locator("tbody")).toContainText("鉴权方式 · 密码");
+    await expect(page.locator("body")).not.toContainText("private_pass");
     await request.get("http://127.0.0.1:" + player + "/rest/stream?id=demo");
     await page.getByRole("combobox").selectOption("media");
+    await expect(page.locator("tbody")).toContainText("播放或下载请求缺少必要鉴权参数");
     await page.getByRole("button", { name: "单曲诊断 ↗" }).first().click();
     await expect(page.getByText(/只有匿名标识/)).toBeVisible();
     await expect(page.getByText("按 ID 对照测速")).toBeVisible();

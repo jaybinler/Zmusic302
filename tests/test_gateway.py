@@ -79,6 +79,40 @@ def test_early_reject(env, change, status):
     assert not calls
 
 
+@pytest.mark.parametrize("password", ["测试+&%=? #", "enc:70617373"])
+@pytest.mark.parametrize("route", ["stream", "stream.view", "download", "download.view"])
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+def test_password_media(env, route, method, password):
+    client, calls, _ = env
+    query = {"id": "song", "u": "user", "v": "1.16.1", "c": "LMPlayer", "p": password}
+    response = client.request(
+        method, "/rest/" + route, params=query, headers={"Range": "bytes=1-"}
+    )
+    assert response.status_code == 302 and response.headers["location"] == URL
+    assert calls[0] == "/rest/getSong.view" and len(calls) == 2
+
+
+@pytest.mark.parametrize("fields,status", [
+    ({"p": ""}, 401), ({"p": "enc:"}, 400), ({"p": "enc:123"}, 400),
+    ({"p": "enc:XX"}, 400), ({"p": "a", "t": "b", "s": "c"}, 400),
+    ({"p": "a", "apiKey": "key"}, 400), ({"p": ["a", "b"]}, 400),
+    ({"p": "a", "u": ""}, 401), ({"p": "a", "c": ""}, 401),
+    ({"p": "a", "v": ""}, 401),
+])
+def test_bad_media_credentials(env, fields, status):
+    client, calls, _ = env
+    params = {"id": "song", "u": "user", "c": "android", "v": "1.16.1"} | fields
+    assert client.get("/rest/stream", params=params).status_code == status
+    assert not calls
+
+
+@pytest.mark.parametrize("route", ["getVideos", "getVideos.view"])
+def test_video_list_only(env, route):
+    client, calls, _ = env
+    assert client.get("/rest/" + route, params=QUERY).status_code == 200
+    assert calls == ["/rest/" + route]
+
+
 def test_business_error(env):
     client, calls, result = env
     result.update(status="failed", error={"code": 40})
