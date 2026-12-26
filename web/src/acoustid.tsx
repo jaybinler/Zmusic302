@@ -315,7 +315,7 @@ export function AcoustID() {
       }}
     >
       <summary>
-        AcoustID · {auth?.enabled ? "已启用" : "已停用"} · 仅限验证
+        AcoustID　{auth?.enabled ? "已启用" : "已停用"}　仅限验证
       </summary>
       <div className="ac-head">
         <strong

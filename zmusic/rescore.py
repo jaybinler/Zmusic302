@@ -54,7 +54,12 @@ def rank(local, rows, *, legacy=False):
         if row.get("discNumber") and row["source"] in domestic.SOURCES:
             row["discNumber"] = domestic.disc_position(row["discNumber"])
         if row.get("lyrics"):
-            row["synced"] = bool(matching.STAMP.search(row["lyrics"]))
+            text = row["lyrics"]
+            row["synced"] = (
+                text.metadata["synced"]
+                if isinstance(text, support.ResourceDigest)
+                else bool(matching.STAMP.search(text))
+            )
         scored = album_match.comparable(
             base,
             dict(

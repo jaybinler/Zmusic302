@@ -1,4 +1,3 @@
-import { Validation } from "./validation";
 import { useState, useEffect, useRef } from "react";
 import { Replay, Mode } from "./replay";
 import { api, messages, requestId, when } from "./api";
@@ -204,8 +203,8 @@ export function Batch({
   const folders = new Map<string, string>(),
     albums = new Map<string, string>();
   const subset = tracks.filter((t) => {
-    if (t.folder) folders.set(t.folder, t.label + " · " + t.folder.slice(0, 6));
-    if (t.albumKey) albums.set(t.albumKey, t.album + " · " + t.artist);
+    if (t.folder) folders.set(t.folder, t.label + "　" + t.folder.slice(0, 6));
+    if (t.albumKey) albums.set(t.albumKey, t.album + "　" + t.artist);
     return (
       (!params.folder || params.folder === t.folder) &&
       (!params.album || params.album === t.albumKey) &&
@@ -314,7 +313,7 @@ export function Batch({
             </p>
           )}
           <p>
-            已启用 ·{" "}
+            已启用{"　"}
             {sources
               .filter((s) => s.enabled)
               .map((s) => s.name)
@@ -358,7 +357,7 @@ export function Batch({
           </div>
           <details>
             <summary>
-              指定曲目 ·{" "}
+              指定曲目{"　"}
               {params.ids.length
                 ? "已选 " + params.ids.length + " 首"
                 : params.selected
@@ -390,7 +389,7 @@ export function Batch({
                         change({ ids: checked(params.ids, t.sid) })
                       }
                     />{" "}
-                    {t.title} · {t.artist} · {t.album} · {t.sid}
+                    {t.title}　{t.artist}　{t.album}　{t.sid}
                   </label>
                 </div>
               ))}
@@ -456,21 +455,21 @@ export function Batch({
           {preview && (
             <div className="lib-task">
               <strong>
-                范围 {preview.total} 首 · 待查询 {preview.pending} 首 · 跳过{" "}
+                范围 {preview.total} 首　待查询 {preview.pending} 首　跳过{" "}
                 {preview.total - preview.pending} 首
               </strong>
               <p>
                 {Object.entries(preview.counts)
                   .map(([k, v]) => fields[k] + " " + v)
-                  .join(" · ")}
+                  .join("　")}
               </p>
               <p>
                 {Object.entries(preview.skipped)
                   .map(([k, n]) => k + " " + n + " 首")
-                  .join(" · ")}
+                  .join("　")}
               </p>
               <p>
-                {preview.sources.map(name).join("、")} ·{" "}
+                {preview.sources.map(name).join("、")}{"　"}
                 {params.auto
                   ? "仅自动写入高置信度缺失字段"
                   : "只生成候选，复核后再保存"}
@@ -514,7 +513,7 @@ export function Batch({
             <>
               <div className="lib-bar">
                 <span>
-                  {when(job.stamp)} {job.ended && "至 " + when(job.ended)} ·{" "}
+                  {when(job.stamp)} {job.ended && "至 " + when(job.ended)}{"　"}
                   {view.options.retryOf
                     ? "失败重试"
                     : view.options.parent
@@ -535,6 +534,11 @@ export function Batch({
                 <Button variant="outline" onClick={() => open("inbox", job.id)}>
                   去复核 {counts["待复核"] || 0} 首
                 </Button>
+                {closed && (
+                  <Button variant="ghost" onClick={() => open("validation", job.id)}>
+                    查看验证
+                  </Button>
+                )}
                 <span>当时未决 {view.atReview} 首</span>
                 {view.options.scan && !view.scans.length && (
                   <span>扫描快照已清理</span>
@@ -586,20 +590,20 @@ export function Batch({
                       : "重评自 #") +
                     view.options.parent +
                     (view.options.search?.length
-                      ? " · 联网补查"
+                      ? "　联网补查"
                       : view.options.details?.length
-                        ? " · 按需补取"
-                        : " · 全程离线")
+                        ? "　按需补取"
+                        : "　全程离线")
                   : view.options.auto
                     ? "高置信度自动补缺"
                     : "仅生成候选"}{" "}
-                ·{" "}
+               {"　"}
                 {view.options.mode === "smart"
                   ? "智能"
                   : view.options.mode === "relaxed"
                     ? "宽松"
                     : "严格"}{" "}
-                ·{" "}
+               {"　"}
                 {(view.options.automaticRetry
                   ? view.options.search || []
                   : view.options.sources
@@ -607,20 +611,12 @@ export function Batch({
                   .map(name)
                   .join("、")}
                 {view.options.delay > 0 &&
-                  " · 每曲间隔 " + view.options.delay + " 秒"}
+                  "　每曲间隔 " + view.options.delay + " 秒"}
               </p>
               <strong>
-                {job.state} · 已处理 {done} / {total} 首　
+                {job.state}　已处理 {done} / {total} 首{"　"}
                 {messages[job.reason] || job.reason}
               </strong>
-              {closed && (
-                <Validation
-                  key={scope + job.id}
-                  scope={scope}
-                  batch={job.id}
-                  fields={fields}
-                />
-              )}
               {closed && (
                 <Replay
                   key={job.id}

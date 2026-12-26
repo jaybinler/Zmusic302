@@ -68,7 +68,7 @@ function Choice({
   return (
     <details>
       <summary>
-        {g.album} · {name(g.source)} · 发行编号 {g.release} · {g.tracks.length}{" "}
+        {g.album}　{name(g.source)}　发行编号 {g.release}　{g.tracks.length}{" "}
         首
       </summary>
       <div className="lib-bar">
@@ -101,7 +101,7 @@ function Choice({
               checked={ids.includes(t.sid)}
               onChange={() => pick(toggle(ids, t.sid))}
             />{" "}
-            {t.title} · 当前专辑 {t.current || "缺失"}
+            {t.title}　当前专辑 {t.current || "缺失"}
           </label>
           <br />
           {Object.entries(t.values).map(([k, v]) => (
@@ -111,7 +111,7 @@ function Choice({
                 opacity: ids.includes(t.sid) && selected.includes(k) ? 1 : 0.65,
               }}
             >
-              {fields[k]} 缺失 → {v}　
+              {fields[k]} 缺失 → {v}{"　"}
             </span>
           ))}
         </p>
@@ -170,7 +170,7 @@ export function Series(props: Props & { data: Totals }) {
     <>
       <details>
         <summary>
-          累计自动补全 · {ratio(c)} · 起始批次 #{d.root}
+          累计自动补全　{ratio(c)}　起始批次 #{d.root}
         </summary>
         <p>
           <label>
@@ -206,35 +206,35 @@ export function Series(props: Props & { data: Totals }) {
             </select>
           </label>
           {error && <span role="alert">{error}</span>}　关联批次{" "}
-          {d.batches.map((b) => "#" + b).join("、")} · 原始有效目标{" "}
-          {c.songs || 0} 首 · 全部自动补全 {c.complete || 0} 首 · 至少补一项{" "}
+          {d.batches.map((b) => "#" + b).join("、")}　原始有效目标{" "}
+          {c.songs || 0} 首　全部自动补全 {c.complete || 0} 首　至少补一项{" "}
           {c.touched || 0} 首
         </p>
         <p>
-          仅统计当前生效的写入。在线 {c.online || 0} 项 · 本库复用{" "}
-          {c.local || 0} 项 · 人工 {c.manual || 0} 项 · 其他已有{" "}
-          {c.external || 0} 项 · 缺失 {c.missing || 0} 项 · 无法核实{" "}
+          仅统计当前生效的写入。在线 {c.online || 0} 项　本库复用{" "}
+          {c.local || 0} 项　人工 {c.manual || 0} 项　其他已有{" "}
+          {c.external || 0} 项　缺失 {c.missing || 0} 项　无法核实{" "}
           {c.unknown || 0} 项
         </p>
         {Object.entries(d.fields).map(([k, v]) => (
           <p key={k}>
-            {fields[k] || k}　{ratio(v)} · 缺失 {v.missing || 0}
+            {fields[k] || k}　{ratio(v)}　缺失 {v.missing || 0}
           </p>
         ))}
         <p>
-          全部关联批次当前待办　
+          全部关联批次当前待办{"　"}
           {Object.entries(d.routes)
             .map(([k, v]) => k + " " + v + " 首")
-            .join(" · ")}
+            .join("　")}
         </p>
         <p>
-          生效写入来源　
+          生效写入来源{"　"}
           {Object.entries(d.sources)
             .map(
               ([k, v]) =>
                 (k === "library" ? "本库" : name(k)) + " " + v + " 项",
             )
-            .join(" · ")}
+            .join("　")}
         </p>
         <a
           download={"fill-series-" + d.root + ".json"}
@@ -254,7 +254,7 @@ export function Series(props: Props & { data: Totals }) {
       {result && (
         <div>
           <p>
-            关联批次可集中确认 {result.total} 组 · 涉及 {result.songs}{" "}
+            关联批次可集中确认 {result.total} 组　涉及 {result.songs}{" "}
             首。只采纳勾选曲目的勾选字段，其余保持原样。
           </p>
           {result.groups.map((g) => (

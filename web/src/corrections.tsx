@@ -1,3 +1,4 @@
+import { displayNote } from "./api";
 import { useEffect, useState } from "react";
 import { api } from "./api";
 import { Panel, Button, notify } from "./ui";
@@ -165,10 +166,9 @@ export function Corrections({
     s === undefined || s === null ? "未验证" : s || "缺失";
   return (
     <>
-      <Panel title={"离线重解析 · " + (t.样本 || 0) + " 首"}>
+      <Panel title={"离线重解析　" + (t.样本 || 0) + " 首"}>
         <p>
-          仅读取本地资料库，不请求上游或读取原曲。规则 {data.version} ·
-          原曲已验证 {t.原曲已验证 || 0} 首 · 修正候选 {c.修正候选.fields}{" "}
+          原曲已验证 {t.原曲已验证 || 0} 首　修正候选 {c.修正候选.fields}{" "}
           项，涉及 {t.涉及曲目 || 0} 首。
         </p>
         <p>
@@ -177,7 +177,7 @@ export function Corrections({
             : data.active
               ? "当前使用批次 #" + data.run + " 的派生值。"
               : "当前为预览。"}{" "}
-          仅高可信度或人工确认的修正生成派生值。撤销保留人工决定和历史记录。
+          撤销保留人工决定和历史记录。
         </p>
         <div className="lib-bar">
           <Button
@@ -210,106 +210,76 @@ export function Corrections({
           <Button variant="ghost" onClick={() => R(tick + 1)}>
             重新预览
           </Button>
-          <Download query={{ scope, name: "quality" }} />
+          <details className="investigation-export">
+            <summary>导出完整质量报告</summary>
+            <Download query={{ scope, name: "quality" }} />
+          </details>
         </div>
-        <small>
-          导出范围为当前分区完整质量报告，不受下方明细筛选影响。
-          {busy ? "扫描期间只可查看，结束后可执行修正。" : ""}
-        </small>
-      </Panel>
-      <Panel
-        title={
-          "原始冲突 " +
-          (t.原始冲突 || 0) +
-          " 项 · " +
-          (data.songs.原始冲突 || 0) +
-          " 首"
-        }
-      >
-        <div className="lib-bar">
-          {["编码还原", "格式一致", "时长容差", "待复核"].map((k) => (
-            <Button
-              key={k}
-              variant={stage === k ? "primary" : "outline"}
-              onClick={() => select(k)}
-            >
-              {k} {t[k] || 0} 项 · {data.songs[k] || 0} 首
-            </Button>
-          ))}
-        </div>
-        <p>
-          沿用 v0.3.3
-          有效值口径。不同类别可能涉及同一首歌。时长差为原曲减详情，单位为秒。
-        </p>
-        <p>
-          {["相同", "原曲长 1 秒内", "原曲短 1 秒内", "超过 1 秒"]
-            .map((k) => k + " " + (t[k] || 0) + " 首")
-            .join(" · ")}
-        </p>
+        {busy && <small>扫描期间仅可查看。</small>}
         <details>
-          <summary>全部字段分类 · {c.全部字段?.fields || 0} 项</summary>
+          <summary>
+            原始冲突　{t.原始冲突 || 0} 项　{data.songs.原始冲突 || 0} 首
+          </summary>
           <p>
-            原值完全一致 / 双方有效　{t.有效一致 || 0} / {t.双方有效 || 0} ·{" "}
-            {t.双方有效
-              ? (((t.有效一致 || 0) / t.双方有效) * 100).toFixed(2) + "%"
-              : "—"}
+            {["编码还原", "格式一致", "时长容差", "待复核"]
+              .map(
+                (k) =>
+                  k +
+                  " " +
+                  (t[k] || 0) +
+                  " 项 / " +
+                  (data.songs[k] || 0) +
+                  " 首",
+              )
+              .join("　")}
+          </p>
+          <p>不同类别可能涉及同一首歌。时长差为原曲减详情，单位为秒。</p>
+          <p>
+            {["相同", "原曲长 1 秒内", "原曲短 1 秒内", "超过 1 秒"]
+              .map((k) => k + " " + (t[k] || 0) + " 首")
+              .join("　")}
+          </p>
+          <details>
+            <summary>全部字段分类　{c.全部字段?.fields || 0} 项</summary>
+            <p>
+              原值完全一致 / 双方有效　{t.有效一致 || 0} / {t.双方有效 || 0}
+              {"　"}
+              {t.双方有效
+                ? (((t.有效一致 || 0) / t.双方有效) * 100).toFixed(2) + "%"
+                : "—"}
+            </p>
+            <p>
+              {Object.entries(data.stats)
+                .map(([k, n]) => displayNote(k) + " " + n)
+                .join("　")}
+            </p>
+          </details>
+        </details>
+        <details>
+          <summary>规则对比与批量复核</summary>
+          <p>
+            {data.baseline} → {data.version}
+            {"　"}
+            {Object.entries(data.changes)
+              .map(([k, n]) => displayNote(k) + " " + n)
+              .join("　")}{" "}
+            {"　"}待核实 {c.需取样?.fields || 0} 项
           </p>
           <p>
-            {Object.entries(data.stats)
-              .map(([k, n]) => k + " " + n)
-              .join(" · ")}
+            仅纳入原曲有效且详情缺失的字段。异常、已拒绝（{t.已拒绝补全 || 0}{" "}
+            项）、未验证及已有详情的字段不参与批量确认。
+            {!data.active && "请先执行离线重解析。"}
           </p>
         </details>
-      </Panel>
-      <Panel title="规则对比与批量复核">
-        <p>
-          {data.baseline} → {data.version}　
-          {Object.entries(data.changes)
-            .map(([k, n]) => k + " " + n)
-            .join(" · ")}{" "}
-          · 待核实 {c.需取样?.fields || 0} 项
-        </p>
-        <div className="lib-bar">
-          {["规则对比", "可批量确认", "已确认候选", "时长未验证"].map((k) => (
-            <Button
-              key={k}
-              variant={stage === k ? "primary" : "outline"}
-              onClick={() => select(k)}
-            >
-              {k} {c[k]?.fields || 0} 项 · {c[k]?.tracks || 0} 首
-            </Button>
-          ))}
-        </div>
-        <p>
-          仅纳入原曲有效且详情缺失的字段。异常、已拒绝（{t.已拒绝补全 || 0}{" "}
-          项）、未验证及已有详情的字段不参与批量确认。
-          {!data.active && "请先执行离线重解析。"}
-        </p>
-      </Panel>
-      <Panel title="补全需求">
-        <div className="lib-bar">
-          {[
-            "原始缺失",
-            "内部可靠候选",
-            "待核实",
-            "仍需在线补全",
-            "未完全验证",
-          ].map((k) => (
-            <Button
-              key={k}
-              variant={stage === k ? "primary" : "outline"}
-              onClick={() => select(k)}
-            >
-              {k} {c[k]?.fields || 0} 项 · {c[k]?.tracks || 0} 首
-            </Button>
-          ))}
-        </div>
-        <p>
-          按详情字段、直连封面与去重歌词统计。未完全验证单列。原始调查报告保留源值口径，本页另计人工确认的{" "}
-          {t.已确认补全 || 0} 个补全候选。当前生效派生值 {t.生效派生值 || 0}{" "}
-          个。已拒绝 {t.已拒绝补全 || 0} 项，待确认 {c.可批量确认?.fields || 0}{" "}
-          项。
-        </p>
+        <details>
+          <summary>补全需求</summary>
+          <p>
+            按详情字段、直连封面与去重歌词统计。未完全验证单列。原始调查报告保留源值口径，本页另计人工确认的{" "}
+            {t.已确认补全 || 0} 个补全候选。当前生效派生值 {t.生效派生值 || 0}{" "}
+            个。已拒绝 {t.已拒绝补全 || 0} 项，待确认{" "}
+            {c.可批量确认?.fields || 0} 项。
+          </p>
+        </details>
       </Panel>
       <Panel title="待处理明细">
         <div className="lib-bar">
@@ -320,7 +290,7 @@ export function Corrections({
           >
             {sections.map((k) => (
               <option key={k} value={k}>
-                {k} · {c[k]?.fields || 0} 项 / {c[k]?.tracks || 0} 首
+                {k}　{c[k]?.fields || 0} 项 / {c[k]?.tracks || 0} 首
               </option>
             ))}
           </select>
@@ -344,7 +314,7 @@ export function Corrections({
                   stage === "时长未验证" ? data.durations : data.changes,
                 ).map(([k, n]) => (
                   <option value={k} key={k}>
-                    {k} · {n}
+                    {displayNote(k)}　{n}
                   </option>
                 ))
               : Object.entries(fields).map(([k, v]) => (
@@ -356,12 +326,13 @@ export function Corrections({
         </div>
         <p>
           可复用封面 {t.可复用封面} 首 / {t.候选专辑}{" "}
-          张专辑。需取样的曲目可在「扫描任务」按 ID 调查，并勾选 ID3 来源核查。
+          张专辑。需取样的曲目可在「发起调查」中按 ID 调查，并勾选 ID3
+          来源核查。
         </p>
         {stage === "时长未验证" && (
           <p>
             {Object.entries(data.durations)
-              .map(([k, n]) => k + " " + n + " 首")
+              .map(([k, n]) => displayNote(k) + " " + n + " 首")
               .join("　")}
           </p>
         )}
@@ -392,7 +363,7 @@ export function Corrections({
                     await change("review_batch", "", operation);
                 }}
               >
-                {operation}所选 {selected.length} 项 · {chosen.length} 首
+                {operation}所选 {selected.length} 项　{chosen.length} 首
               </Button>
             ) : (
               <Button
@@ -402,13 +373,13 @@ export function Corrections({
                     confirm(
                       "用所选 " +
                         chosen.length +
-                        " 首替换扫描选曲？进入扫描任务后再手动开始。",
+                        " 首替换扫描选曲？进入调查页面后再手动开始。",
                     )
                   )
                     sample(chosen);
                 }}
               >
-                选取 {chosen.length} 首到扫描任务
+                调查所选 {chosen.length} 首
               </Button>
             )}
           </div>
@@ -464,7 +435,7 @@ export function Corrections({
                         <small>
                           {[r.artist || "未知歌手", r.album]
                             .filter(Boolean)
-                            .join(" · ")}
+                            .join("　")}
                         </small>
                         <small>{r.sid}</small>
                         {[
@@ -484,31 +455,34 @@ export function Corrections({
                       <td>{fields[r.field || ""] || "—"}</td>
                       <td>{"left" in r ? display(r.left) : "—"}</td>
                       <td>
-                        {r.detail || ("right" in r ? display(r.right) : "—")}
+                        {displayNote(r.detail) ||
+                          ("right" in r ? display(r.right) : "—")}
                       </td>
                       <td>
                         {r.candidate && (
                           <strong>
-                            {r.candidate} · {r.confidence}
+                            {r.candidate}　{r.confidence}
                           </strong>
                         )}
-                        <div>{r.reason || r.rule || "—"}</div>
+                        <div>{displayNote(r.reason || r.rule) || "—"}</div>
                         {r.delta !== undefined && (
                           <small>相差 {r.delta} 秒</small>
                         )}
                         {r.evidence && (
                           <small>
-                            {r.format} · {r.evidence}
+                            {r.format}　{displayNote(r.evidence)}
                           </small>
                         )}
                         {r.fmt && (
                           <small>
-                            {[r.fmt, r.probe].filter(Boolean).join(" · ")}
+                            {[r.fmt, displayNote(r.probe)]
+                              .filter(Boolean)
+                              .join("　")}
                           </small>
                         )}
                         {stage === "规则对比" && (
                           <div>
-                            {r.change} · 原候选 {r.previous || "—"} · 新候选{" "}
+                            {r.change}　原候选 {r.previous || "—"}　新候选{" "}
                             {r.candidate || "—"}
                             {r.previousRule && (
                               <small>原依据 {r.previousRule}</small>
@@ -570,7 +544,7 @@ export function Corrections({
               >
                 上一页
               </Button>
-              第 {page + 1} 页 · 共 {data.total} 项
+              第 {page + 1} 页　共 {data.total} 项
               <Button
                 variant="outline"
                 disabled={(page + 1) * 40 >= data.total}

@@ -1,3 +1,4 @@
+import { displayNote } from "./api";
 import { useEffect, useState, useRef } from "react";
 import { api } from "./api";
 import { Button } from "./ui";
@@ -41,9 +42,9 @@ export function Mode({
     <label>
       补全策略{" "}
       <select value={value} onChange={(e) => set(e.target.value)}>
-        <option value="strict">严格 · 跨平台核对碟轨</option>
-        <option value="smart">智能 · 按字段判断</option>
-        <option value="relaxed">宽松 · 可缺时长证据</option>
+        <option value="strict">严格　跨平台核对碟轨</option>
+        <option value="smart">智能　按字段判断</option>
+        <option value="relaxed">宽松　可缺时长证据</option>
       </select>
     </label>
   );
@@ -85,8 +86,8 @@ function Diagnosis({
   const detail = (values: Counts) =>
     Object.entries(values)
       .sort((a, b) => b[1] - a[1])
-      .map(([k, n]) => (errors[k] || k) + " " + n + " 首")
-      .join(" · ");
+      .map(([k, n]) => (errors[k] || displayNote(k)) + " " + n + " 首")
+      .join("　");
   const stats = {
     batch,
     diagnostics: d,
@@ -99,7 +100,7 @@ function Diagnosis({
   };
   return (
     <>
-      <h4>有效目标 · 排除跳过项</h4>
+      <h4>有效目标　排除跳过项</h4>
       <p>
         至少写入一项{" "}
         {rate(
@@ -107,7 +108,7 @@ function Diagnosis({
             (effective.outcomes["部分补全"] || 0),
           Object.values(effective.outcomes).reduce((a, b) => a + b, 0),
         )}{" "}
-        · 字段写入率{" "}
+       {"　"}字段写入率{" "}
         {rate(
           entries.reduce((n, v) => n + (v["采纳"] || 0), 0),
           entries.reduce((n, v) => n + v["目标"], 0),
@@ -116,25 +117,25 @@ function Diagnosis({
       <p>
         {Object.entries(activity)
           .map(([k, n]) => k + " " + n + (k === "请求次数" ? " 次" : " 首"))
-          .join(" · ")}
+          .join("　")}
       </p>
       <p>
-        当前状态 ·{" "}
+        当前状态{"　"}
         {Object.entries(routes)
           .map(([k, n]) => k + " " + n)
-          .join(" · ")}
+          .join("　")}
       </p>
       <p>
-        有候选的歌曲 ·{" "}
+        有候选的歌曲{"　"}
         {Object.entries(sources)
           .map(([k, n]) => name(k) + " " + n)
-          .join(" · ") || "无"}
+          .join("　") || "无"}
       </p>
       <p>
-        存有候选值的歌曲（不含未缓存正文） ·{" "}
+        存有候选值的歌曲（不含未缓存正文）{"　"}
         {Object.entries(evidence)
           .map(([k, n]) => labels[k] + " " + n)
-          .join(" · ") || "无"}
+          .join("　") || "无"}
       </p>
       {!!d.scheduled && (
         <p>
@@ -152,7 +153,7 @@ function Diagnosis({
         )}
         {Object.entries(d.fieldReasons).map(([k, v]) => (
           <p key={k}>
-            <strong>{labels[k]}</strong> · {detail(v)}
+            <strong>{labels[k]}</strong>　{detail(v)}
           </p>
         ))}
         {Array.from(
@@ -162,7 +163,7 @@ function Diagnosis({
           ]),
         ).map((k) => (
           <p key={k}>
-            <strong>{name(k)}</strong> · {d.sourceCalls[k] ?? 0} 次已记录调用 ·{" "}
+            <strong>{name(k)}</strong>　{d.sourceCalls[k] ?? 0} 次已记录调用{"　"}
             {detail(d.sourceErrors[k] || {}) || "无已记录异常"}
           </p>
         ))}
@@ -183,10 +184,10 @@ function Diagnosis({
       </a>
       {!!data.samples.length && (
         <details>
-          <summary>抽查已写入记录 · 前 30 首</summary>
+          <summary>抽查已写入记录　前 30 首</summary>
           {data.samples.map((s, i) => (
             <p key={i}>
-              {s.title} ·{" "}
+              {s.title}{"　"}
               {s.values
                 .map(
                   (v) =>
@@ -281,12 +282,12 @@ function Numbers({
       </div>
       {Object.keys(data.reasons).length > 0 && (
         <details>
-          <summary>原因分布 · 每首可能有多个原因</summary>
+          <summary>原因分布　每首可能有多个原因</summary>
           {Object.entries(data.reasons)
             .sort((a, b) => b[1] - a[1])
             .map(([reason, n]) => (
               <p key={reason}>
-                {reason} · {n} 首
+                {displayNote(reason)}　{n} 首
               </p>
             ))}
         </details>
@@ -413,8 +414,8 @@ export function Replay({
       {report && (
         <details>
           <summary>
-            查看本批次写入统计 · 全部补全 {report.outcomes["全部补全"] || 0} ·
-            部分补全 {report.outcomes["部分补全"] || 0} · 未补全{" "}
+            查看本批次写入统计　全部补全 {report.outcomes["全部补全"] || 0}{"　"}
+            部分补全 {report.outcomes["部分补全"] || 0}　未补全{" "}
             {report.outcomes["未补全"] || 0}
           </summary>
           <p>
@@ -443,7 +444,7 @@ export function Replay({
             </label>
           )}
           <p>
-            来源批次 #{batch} ·{" "}
+            来源批次 #{batch}{"　"}
             {ids.length
               ? "已勾选 " + ids.length
               : "全部未决 " + (linked ? total : count)}{" "}
@@ -533,13 +534,13 @@ export function Replay({
           {preview && (
             <div>
               <strong>
-                可处理 {preview.pending} 首 ·{" "}
+                可处理 {preview.pending} 首{"　"}
                 {search ? "预计联网补查" : "预计按标识补取"} {preview.lookups}{" "}
                 首
               </strong>
               {Object.entries(preview.skipped).map(([k, n]) => (
                 <p key={k}>
-                  跳过 {n} 首 · {k}
+                  跳过 {n} 首　{k}
                 </p>
               ))}
               <p>
@@ -549,23 +550,23 @@ export function Replay({
                   : "按标识补取仅在执行时进行，每首最多选一个已启用的国内来源，不重新搜索。"}
               </p>
               <p>
-                预计离线结果 ·{" "}
+                预计离线结果{"　"}
                 {Object.entries(preview.forecast)
                   .map(([k, n]) => k + " " + n + " 首")
-                  .join(" · ")}
+                  .join("　")}
               </p>
               <Numbers data={preview} labels={fields} forecast />
               {!!preview.samples.length && (
                 <details>
-                  <summary>核对拟写入值与来源 · 最多展示前 30 首</summary>
+                  <summary>核对拟写入值与来源　最多展示前 30 首</summary>
                   {preview.samples.map((s) => (
                     <div key={s.sid} className="lib-task">
                       <strong>
-                        {s.title} · {s.sid}
+                        {s.title}　{s.sid}
                       </strong>
                       {s.values.map((v) => (
                         <p key={v.field}>
-                          {fields[v.field]} · {v.value} · {name(v.source)}
+                          {fields[v.field]}　{v.value}　{name(v.source)}
                         </p>
                       ))}
                     </div>

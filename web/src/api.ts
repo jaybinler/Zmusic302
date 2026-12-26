@@ -138,6 +138,7 @@ export const messages: Record<string, string> = {
   source_cooling: "来源暂时退避，稍后可重试",
   source_rate: "来源请求限流，请稍后重试",
   source_unavailable: "来源服务暂时不可用，请稍后重试",
+  validation_export_mismatch: "移除敏感信息后验证结果发生变化，无法生成可复现的分析包。请导出脱敏汇总。",
   no_samples: "当前批次没有仍需补全且未受保护的样本",
   fpcalc_missing: "当前环境缺少 fpcalc，请检查镜像或工具路径",
   source_disabled: "请先启用至少一个检索来源",
@@ -242,7 +243,7 @@ export async function api<T = any>(
     throw Error(
       [messages[d.error] || d.error, d.field, d.reason]
         .filter(Boolean)
-        .join(" · "),
+        .join("　"),
     );
   }
   return d;
@@ -263,4 +264,9 @@ export function requestId() {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (v) =>
     v.toString(16).padStart(2, "0"),
   ).join("");
+}
+
+/** 仅格式化服务端生成的说明，保留请求参数和统计键的原值。 */
+export function displayNote(text?: string) {
+  return text?.replaceAll(" \u00b7 ", "　");
 }

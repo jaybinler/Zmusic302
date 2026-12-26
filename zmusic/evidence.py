@@ -8,6 +8,18 @@ from collections import defaultdict
 from . import quality
 
 
+class ResourceDigest(str):
+    """只在离线验证中使用。按内容摘要去重，携带导出时的资源校验结果。"""
+
+    def __new__(cls, metadata):
+        obj = super().__new__(cls, metadata["digest"])
+        obj.metadata = metadata
+        return obj
+
+    def __getnewargs__(self):
+        return (self.metadata,)
+
+
 def _key(row):
     return (
         row.get("source"),
@@ -99,6 +111,17 @@ def _same_timeline(values):
 
 def equivalent(field, values):
     """合并相同正文和时间轴，或经校验且视觉近似的同版封面。"""
+    if values and all(isinstance(v, ResourceDigest) for v in values):
+        # 封面以首张为基准，歌词需全部签名一致或任意两条时间轴均兼容。
+        first = next(iter(values))
+        if field == "coverArt":
+            return all(v == first or v in first.metadata["similar"] for v in values)
+        if field == "lyrics":
+            return all(
+                v.metadata["signature"] == first.metadata["signature"] for v in values
+            ) or all(
+                a == b or b in a.metadata["similar"] for a in values for b in values
+            )
     if field == "lyrics":
         return len(
             {tuple(quality.lyric_signature(v)) for v in values}

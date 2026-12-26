@@ -23,7 +23,7 @@
 }
 .ac .ac-head {
   padding: 12px 0;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 0.5px solid var(--line);
   margin-bottom: 14px;
 }
 .ac-head strong {
@@ -50,7 +50,7 @@
 }
 .ac .ac-form h3 {
   margin: 0 0 12px;
-  font-size: 15px;
+  font-size: 16px;
 }
 .ac h3 b {
   border-radius: 50%;
@@ -60,7 +60,7 @@
   place-items: center;
   background: var(--pale);
   color: var(--accent);
-  font-size: 13px;
+  font-size: 14px;
 }
 .ac .ac-form p {
   margin: 10px 0 14px;
@@ -78,7 +78,7 @@
   display: inline-flex;
   gap: 4px;
   color: var(--accent);
-  font-size: 13px;
+  font-size: 14px;
 }
 .ac a:hover {
   text-decoration: underline;
@@ -106,14 +106,14 @@
   border: 0;
 }
 .ac .ac-help summary {
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 500;
 }
 .ac-help dl {
   display: grid;
   grid-template-columns: auto 1fr;
   gap: 4px 12px;
-  font-size: 13px;
+  font-size: 14px;
 }
 .ac-help dt {
   color: var(--sub);
@@ -127,7 +127,7 @@
   border-radius: 9px;
   padding: 3px;
   background: var(--bg);
-  border: 1px solid var(--line);
+  border: 0.5px solid var(--line);
   margin-bottom: 14px;
 }
 .ac-modes button {
@@ -136,23 +136,22 @@
   border-radius: 6px;
   background: none;
   color: var(--sub);
-  font-size: 13px;
+  font-size: 14px;
   padding: 6px 2px;
 }
 .ac-modes button[aria-pressed="true"] {
   background: var(--paper);
   color: var(--accent);
   font-weight: 600;
-  box-shadow: 0 1px 4px #002d381a;
 }
 .ac-code strong {
-  font: bold 20px monospace;
+  font: bold 22px monospace;
   letter-spacing: 2px;
   user-select: all;
 }
 .ac .ac-warning {
-  border-left: 3px solid currentColor;
-  background: color-mix(in srgb, var(--red) 7%, transparent);
+
+  background: var(--red-3);
   margin: 14px 0 0;
   padding: 10px;
   flex-wrap: wrap;
@@ -164,7 +163,7 @@
 .ac .ac-foot {
   font-size: 12px;
   margin: 16px 0 0;
-  border-top: 1px solid var(--line);
+  border-top: 0.5px solid var(--line);
   padding-top: 10px;
 }
 @container (max-width:660px) {

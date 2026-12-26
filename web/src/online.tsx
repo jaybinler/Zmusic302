@@ -1,5 +1,5 @@
+import { displayNote } from "./api";
 import { AcoustID } from "./acoustid";
-import { Forecast } from "./forecast";
 import { useState, useEffect } from "react";
 import { api, messages, when } from "./api";
 import { Button, Panel, notify } from "./ui";
@@ -104,9 +104,9 @@ function Provider({
   const [timeout, T] = useState(source.timeout);
   return (
     <div className="lib-task">
-      <strong>{source.name}</strong> · {source.description}
+      <strong>{source.name}</strong>　{displayNote(source.description)}
       <div className="lib-bar">
-        <span>{source.enabled ? "已启用" : "已停用"} · 每秒最多 1 次</span>
+        <span>{source.enabled ? "已启用" : "已停用"}　每秒最多 1 次</span>
         <label>
           超时（秒）{" "}
           <input
@@ -151,7 +151,7 @@ function Provider({
             });
             notify(
               r.count
-                ? "连接成功 · 返回 " + r.count + " 项"
+                ? "连接成功　返回 " + r.count + " 项"
                 : "服务可达，测试样本无结果",
             );
           }}
@@ -209,7 +209,7 @@ export function Online({
           onToggle={(e) => setSettingsOpen(e.currentTarget.open)}
         >
           <summary>
-            在线平台设置 · 已启用 {sources.filter((s) => s.enabled).length} /{" "}
+            在线平台设置　已启用 {sources.filter((s) => s.enabled).length} /{" "}
             {sources.length}
           </summary>
           <p>
@@ -248,22 +248,9 @@ export function Online({
         {stats.songs && (
           <>
             <p>
-              优先补全 {stats.priority} 首 · 全部待在线补全 {stats.songs.length}{" "}
-              首 · 当前分区 {stats.total} 首
+              优先补全 {stats.priority} 首　全部待在线补全 {stats.songs.length}{" "}
+              首　当前分区 {stats.total} 首
             </p>
-            <details>
-              <summary>缺失统计与覆盖率</summary>
-              <p>
-                对照原始缺失与补全后的缺失。未完全验证的字段单列，不计入已验证覆盖率。
-              </p>
-              {keys.map((k) => (
-                <div key={k}>
-                  {fields[k]}　{stats.before[k] || 0} → {stats.after[k] || 0} 首
-                  · {coverage(stats, k)} · 未完全验证 {stats.unknown[k] || 0} 首
-                </div>
-              ))}
-            </details>
-            <Forecast key={scope} scope={scope} fields={fields} />
             <div className="lib-bar">
               <input
                 placeholder="筛选曲名、歌手或 ID"
@@ -278,11 +265,11 @@ export function Online({
               >
                 <option value="">选择单曲</option>
                 {sid && !songs.some((s) => s.sid === sid) && (
-                  <option value={sid}>当前曲目 · {sid}</option>
+                  <option value={sid}>当前曲目　{sid}</option>
                 )}
                 {songs.map((s) => (
                   <option value={s.sid} key={s.sid}>
-                    {s.title} · {s.artist} · {s.sid}　
+                    {s.title}　{s.artist}　{s.sid}{"　"}
                     {s.missing.map((k) => fields[k]).join(" / ")}
                   </option>
                 ))}
@@ -307,16 +294,6 @@ export function Online({
       )}
     </>
   );
-}
-
-function coverage(s: Summary, k: string) {
-  const n = s.total - (s.unknown[k] || 0);
-  return n
-    ? "覆盖率 " +
-        [s.before, s.after]
-          .map((x) => (((n - (x[k] || 0)) * 100) / n).toFixed(1) + "%")
-          .join(" → ")
-    : "暂无可核实样本";
 }
 
 type ReviewState = {
@@ -446,7 +423,7 @@ export function Song({
     const title = (
       { edit: "保存修改", lock: "锁定当前值", unlock: "解除锁定" } as Values
     )[action];
-    if (!confirm(title + " · " + fields[k] + "？")) return;
+    if (!confirm(title + "　" + fields[k] + "？")) return;
     await perform(async () => {
       D(
         await request(action, {
@@ -465,13 +442,13 @@ export function Song({
       !confirm(
         (action === "save" && row?.conflicts.length
           ? "存在差异（" +
-            row.conflicts.join("、") +
+            row.conflicts.map(displayNote).join("、") +
             "）。已核对录音与专辑版本？\n"
           : "") +
           ({ undo: "撤销", reject: "拒绝", save: "确认保存" } as Values)[
             action
           ] +
-          " · " +
+          "　" +
           list.map((k) => fields[k]).join("、") +
           "？仅更新本曲的独立补全记录。",
       )
@@ -504,12 +481,12 @@ export function Song({
             sid,
           ]
             .filter(Boolean)
-            .join(" · ")}
+            .join("　")}
         </p>
         {review && (
           <div className="review-actions">
             <strong>
-              补全 #{batch} · {review.state}
+              补全 #{batch}　{review.state}
             </strong>
             {review.stale && review.state === "待复核" && (
               <p role="status">
@@ -519,7 +496,7 @@ export function Song({
             {review.state === "待复核" ? (
               <>
                 <p>
-                  剩余字段 ·{" "}
+                  剩余字段{"　"}
                   {review.remaining.map((k) => fields[k]).join("、") || "无"}
                   。忽略仅对当前资料版本生效，缺失统计保留。
                 </p>
@@ -561,10 +538,10 @@ export function Song({
             )}
             {!!review.history.length && (
               <details>
-                <summary>复核记录 · {review.history.length}</summary>
+                <summary>复核记录　{review.history.length}</summary>
                 {review.history.map((r, i) => (
                   <p key={i}>
-                    {when(r.stamp)} · {fields[r.field]} · {r.decision}
+                    {when(r.stamp)}　{fields[r.field]}　{r.decision}
                   </p>
                 ))}
               </details>
@@ -576,7 +553,7 @@ export function Song({
         )}
         <div className="lib-bar">
           <span>
-            待补字段 ·{" "}
+            待补字段{"　"}
             {local.missing.map((k) => fields[k]).join("、") || "无明确缺失"}
           </span>
           <input
@@ -617,7 +594,7 @@ export function Song({
           <>
             {Object.entries(result.errors).map(([k, v]) => (
               <p key={k} role="alert">
-                {name(k)} · {messages[v] || v}
+                {name(k)}　{messages[v] || v}
               </p>
             ))}
             {!!result.adopted.length && (
@@ -642,7 +619,7 @@ export function Song({
                   >
                     {result.rows.map((r, i) => (
                       <option key={i} value={i}>
-                        {r.score} 分 · {name(r.source)} ·{" "}
+                        {r.score} 分　{name(r.source)}{"　"}
                         {[
                           r.title,
                           r.artist,
@@ -661,22 +638,22 @@ export function Song({
                 </div>
                 <p>
                   <strong>
-                    {row.title} · {row.artist}
+                    {row.title}　{row.artist}
                   </strong>
-                  　{row.album} · {row.duration || "—"} 秒 · {row.date}{" "}
+                  {"　"}{row.album}　{row.duration || "—"} 秒　{row.date}{" "}
                   {row.edition} {row.country}
                 </p>
                 <p>
-                  {name(row.source)} · {row.id}{" "}
+                  {name(row.source)}　{row.id}{" "}
                   {row.release && " / " + row.release}
                 </p>
                 <p>
                   {Object.entries(row.points)
                     .map(([k, n]) => k + " " + n)
-                    .join(" · ")}
-                  　
+                    .join("　")}
+                  {"　"}
                   {row.conflicts.length
-                    ? "待复核 · " + row.conflicts.join("、")
+                    ? "待复核　" + row.conflicts.map(displayNote).join("、")
                     : "请核实所选录音与发行版本"}
                 </p>
                 {row.loaded !== undefined && (
@@ -702,7 +679,7 @@ export function Song({
                     </Button>
                     {row.loaded && !row.coverArt && (
                       <p>
-                        封面 ·{" "}
+                        封面{"　"}
                         {row.coverError
                           ? messages[row.coverError] || row.coverError
                           : "未取得，可重新读取"}
@@ -710,7 +687,7 @@ export function Song({
                     )}
                     {row.loaded && !row.lyrics && (
                       <p>
-                        歌词 ·{" "}
+                        歌词{"　"}
                         {row.lyricError
                           ? messages[row.lyricError] || row.lyricError
                           : "未取得"}
@@ -761,7 +738,7 @@ export function Song({
                 <summary>
                   {value("coverArt", r.coverArt)}
                   <br />
-                  {name(r.coverSource || r.source)} · {r.album} · {r.release}
+                  {name(r.coverSource || r.source)}　{r.album}　{r.release}
                 </summary>
                 <img
                   src={r.coverArt}
@@ -875,7 +852,7 @@ export function Song({
                     </td>
                     <td data-label="当前展示">
                       {value(k, local[k])}
-                      <small>{origins[k]}</small>
+                      <small>{displayNote(origins[k])}</small>
                       {editing === k && (
                         <div>
                           <textarea
@@ -905,16 +882,16 @@ export function Song({
                       {value(k, row?.[k])}
                       <small>
                         {k === "lyrics"
-                          ? row?.lyricType
+                          ? displayNote(row?.lyricType)
                           : k === "coverArt" && row?.image
                             ? name(row.coverSource || row.source) +
-                              " · " +
-                              row.image
+                              "　" +
+                              displayNote(row.image)
                             : ""}
                       </small>
                       {row?.[k] && (
                         <small>
-                          {name(row.source)} ·{" "}
+                          {name(row.source)}{"　"}
                           {row[k] === local[k]
                             ? "相同"
                             : local[k]
@@ -965,10 +942,10 @@ export function Song({
           </Button>
         )}
         <details>
-          <summary>最近变更 · {events.length} 项</summary>
+          <summary>最近变更　{events.length} 项</summary>
           {events.map((e) => (
             <div className="lib-task" key={e.id}>
-              {when(e.stamp)} · {fields[e.field]} · {e.decision}　{e.value}{" "}
+              {when(e.stamp)}　{fields[e.field]}　{e.decision}　{e.value}{" "}
               {name(e.evidence.source)} {e.evidence.title} {e.evidence.date}{" "}
               {e.evidence.edition} {e.evidence.id} {e.evidence.release}
             </div>

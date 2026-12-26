@@ -54,6 +54,7 @@ jobs:
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           echo "VERSION_TAG=v$version" >> "$GITHUB_ENV"
           docker build --pull --platform linux/amd64 --provenance=false \
+            --build-arg "ZMUSIC_BUILD_COMMIT=$GITHUB_SHA" \
             --label "org.opencontainers.image.version=$version" \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \

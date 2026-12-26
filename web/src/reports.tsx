@@ -1,5 +1,6 @@
+import { displayNote } from "./api";
 import { Download } from "./audit";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { api, when, size, messages } from "./api";
 import { Panel, Button, notify } from "./ui";
 
@@ -37,10 +38,10 @@ const labels = (o: Counts) =>
   Object.entries(o)
     .filter(([, v]) => v)
     .map(([k, v]) => k + " " + v)
-    .join(" · ") || "—";
+    .join("　") || "—";
 const ratio = (n: number, d: number) =>
   d ? (((n || 0) * 100) / d).toFixed(2) + "%" : "未验证";
-const explain = (x: string) => messages[x] || x;
+const explain = (x: string) => messages[x] || displayNote(x);
 /** 按固定范围计算统计，按字段展开配对证据。 */
 export function Reports({
   initial = 0,
@@ -63,11 +64,20 @@ export function Reports({
     [field, F] = useState(""),
     [page, P] = useState(0);
   const [filter, setFilter] = useState("");
+  const request = useRef(0);
+  function clearReport() {
+    request.current++;
+    D(undefined);
+    setFilter("");
+    F("");
+    P(0);
+  }
   async function generate(
     name = "",
     offset = 0,
     source = name === field ? filter : "",
   ) {
+    const id = ++request.current;
     const result = await api<Data>("library", {
       action: "report",
       scope,
@@ -79,6 +89,7 @@ export function Reports({
       name,
       page: offset,
     });
+    if (id !== request.current) return;
     setFilter(source);
     D(result);
     F(name);
@@ -99,23 +110,26 @@ export function Reports({
       >
         <div className="lib-bar">
           {data && (
-            <Download
-              query={{
-                scope,
-                name: "report",
-                ids: mode === "selected" ? ids : [],
-                tid: Number(mode) || 0,
-                latest: mode === "latest",
-                sources: common,
-              }}
-            />
+            <details className="investigation-export">
+              <summary>导出报告</summary>
+              <Download
+                query={{
+                  scope,
+                  name: "report",
+                  ids: mode === "selected" ? ids : [],
+                  tid: Number(mode) || 0,
+                  latest: mode === "latest",
+                  sources: common,
+                }}
+              />
+            </details>
           )}
           <select
             aria-label="报告范围"
             value={mode}
             onChange={(e) => {
               M(e.target.value);
-              D(undefined);
+              clearReport();
             }}
           >
             <option value="all">当前分区全库</option>
@@ -123,7 +137,8 @@ export function Reports({
             <option value="selected">当前选中 {ids.length} 首</option>
             {history.map((t) => (
               <option key={t.id} value={t.id}>
-                #{t.id} · {when(t.started)} ·{" "}
+                #{t.id}　{when(t.started)}
+                {"　"}
                 {
                   (
                     {
@@ -136,51 +151,63 @@ export function Reports({
                     } as Info
                   )[t.kind]
                 }{" "}
-                · {t.status}
+                {"　"}
+                {t.status}
               </option>
             ))}
           </select>
         </div>
-        <p className="muted">
-          勾选来源后，字段统计只比较这些来源均已验证的曲目。已确认缺失计入分母。资源按整个所选范围统计。
-        </p>
-        <div className="lib-bar">
-          {sources.map((s) => (
-            <label key={s}>
-              <input
-                type="checkbox"
-                checked={common.includes(s)}
-                onChange={() => {
-                  D(undefined);
-                  C(
-                    common.includes(s)
-                      ? common.filter((x) => x !== s)
-                      : [...common, s],
-                  );
-                }}
-              />{" "}
-              {s}
-            </label>
-          ))}
-        </div>
+        <details>
+          <summary>
+            限定共同来源{common.length ? "　" + common.join("、") : ""}
+          </summary>
+          <p className="muted">
+            仅比较所选来源均已验证的字段。封面与歌词仍按整个范围统计。
+          </p>
+          <div className="lib-bar">
+            {sources.map((s) => (
+              <label key={s}>
+                <input
+                  type="checkbox"
+                  checked={common.includes(s)}
+                  onChange={() => {
+                    clearReport();
+                    C(
+                      common.includes(s)
+                        ? common.filter((x) => x !== s)
+                        : [...common, s],
+                    );
+                  }}
+                />{" "}
+                {s}
+              </label>
+            ))}
+          </div>
+        </details>
       </Panel>
       {data && (
         <>
           <Panel title={"入选 " + data.total + " 首"}>
             <p>
-              原曲可补全 <strong>{data.tracks}</strong> 首 · {data.candidates}{" "}
+              原曲可补全 <strong>{data.tracks}</strong> 首　{data.candidates}{" "}
               个字段　原始冲突 {data.conflicts} 个字段　已找到歌词 {data.lyrics}{" "}
               首
             </p>
-            <small>
-              原始冲突按 v0.3.3 口径 · {labels(data.layers) || "无"}。排除原因　
-              {labels(data.excluded)}　可补全仅统计 getSong
-              已确认缺失且原曲有效的字段，未核实的乱码候选单独隔离。
-            </small>
+            <details>
+              <summary>统计范围与排除原因</summary>
+              <p>
+                原始冲突　{labels(data.layers)}　排除原因　
+                {labels(data.excluded)}
+              </p>
+              <p>
+                可补全仅统计 getSong
+                已确认缺失且原曲有效的字段，未核实的乱码候选单独隔离。
+              </p>
+            </details>
           </Panel>
           {field && (
             <Panel
-              title={fields[field] + " · 逐曲证据"}
+              title={fields[field] + "　逐曲证据"}
               action={
                 <Button variant="outline" onClick={() => F("")}>
                   收起
@@ -188,17 +215,23 @@ export function Reports({
               }
             >
               <div className="lib-bar">
-                {["", "可补全", "冲突", "接口差异", "未验证", "异常"].map(
-                  (f) => (
-                    <Button
-                      key={f}
-                      variant={filter === f ? "primary" : "outline"}
-                      job={() => generate(field, 0, f)}
-                    >
-                      {f || "全部"}
-                    </Button>
-                  ),
-                )}
+                <select
+                  aria-label="证据筛选"
+                  value={filter}
+                  onChange={(e) =>
+                    generate(field, 0, e.target.value).catch((e) =>
+                      notify(String(e)),
+                    )
+                  }
+                >
+                  {["", "可补全", "冲突", "接口差异", "未验证", "异常"].map(
+                    (f) => (
+                      <option key={f} value={f}>
+                        {f || "全部"}
+                      </option>
+                    ),
+                  )}
+                </select>
                 共 {data.count} 首
               </div>
               <div className="lib-scroll">
@@ -220,15 +253,15 @@ export function Reports({
                           {r.title || r.sid}
                           <small>
                             {" "}
-                            {r.sid} · {r.state}
+                            {r.sid}　{r.state}
                           </small>
                         </td>
                         <td>
                           {r.pair}{" "}
                           {r.candidate
-                            ? " · 可补全"
+                            ? "　可补全"
                             : r.conflict
-                              ? " · 原曲冲突"
+                              ? "　原曲冲突"
                               : ""}
                         </td>
                         {sources.map((s) => (
@@ -250,7 +283,7 @@ export function Reports({
                           {Object.entries({ ...r.resources, ...r.errors }).map(
                             ([k, v]) => (
                               <small key={k}>
-                                {k} · {explain(v)}
+                                {k}　{explain(v)}
                               </small>
                             ),
                           )}
@@ -339,39 +372,43 @@ export function Reports({
               </table>
             </div>
           </Panel>
-          <Panel title="搜索与详情配对">
-            {Object.entries(fields).map(([key, label]) => (
-              <div key={key} className="lib-task">
-                {label} · 纳入 {data.eligible[key] || 0} 首　排除{" "}
-                {data.total - (data.eligible[key] || 0)}{" "}
-                首（未验证、不适用或不在共同样本内）　
-                {labels(data.pairs[key] || {})}
-              </div>
-            ))}
-          </Panel>
-          <Panel title="封面与歌词">
-            <small>
-              歌词覆盖率按已确认有歌词和已查来源确认无歌词的曲目计算。未完全验证的曲目单列。
-            </small>
-            {Object.entries(data.assets).map(([k, v]) => {
-              const matched =
-                (v.纯文本 || 0) + (v.同步歌词 || 0) + (v.有歌词 || 0);
-              const denominator =
-                matched + (v.无资源 || 0) + (v.已查来源无歌词 || 0);
-              const lyric =
-                k.includes("Lyrics") ||
-                ["内嵌歌词", "LRC", "歌词去重"].includes(k);
-              return (
-                <p key={k}>
-                  {k}　{labels(v)}{" "}
-                  {lyric && (
-                    <strong> · 覆盖率 {ratio(matched, denominator)}</strong>
-                  )}
-                </p>
-              );
-            })}
-            {!Object.keys(data.assets).length && "暂无资源核验记录"}
-          </Panel>
+          <section>
+            <details>
+              <summary>搜索与详情配对</summary>
+              {Object.entries(fields).map(([key, label]) => (
+                <div key={key} className="lib-task">
+                  {label}　纳入 {data.eligible[key] || 0} 首　排除{" "}
+                  {data.total - (data.eligible[key] || 0)}{" "}
+                  首（未验证、不适用或不在共同样本内）{"　"}
+                  {labels(data.pairs[key] || {})}
+                </div>
+              ))}
+            </details>
+            <details>
+              <summary>封面与歌词</summary>
+              <small>
+                歌词覆盖率按已确认有歌词和已查来源确认无歌词的曲目计算。未完全验证的曲目单列。
+              </small>
+              {Object.entries(data.assets).map(([k, v]) => {
+                const matched =
+                  (v.纯文本 || 0) + (v.同步歌词 || 0) + (v.有歌词 || 0);
+                const denominator =
+                  matched + (v.无资源 || 0) + (v.已查来源无歌词 || 0);
+                const lyric =
+                  k.includes("Lyrics") ||
+                  ["内嵌歌词", "LRC", "歌词去重"].includes(k);
+                return (
+                  <p key={k}>
+                    {k}　{labels(v)}{" "}
+                    {lyric && (
+                      <strong>　覆盖率 {ratio(matched, denominator)}</strong>
+                    )}
+                  </p>
+                );
+              })}
+              {!Object.keys(data.assets).length && "暂无资源核验记录"}
+            </details>
+          </section>
         </>
       )}
     </>
@@ -394,7 +431,7 @@ const describe = (v: Info) =>
     v.title,
   ]
     .filter(Boolean)
-    .join(" · ");
+    .join("　");
 /** 只对显式确认的单曲改变资料库内的专辑归属。 */
 export function Albums({
   scope,
@@ -430,11 +467,11 @@ export function Albums({
           {result.items.map((t) => (
             <div className="lib-task" key={t.id}>
               <strong>
-                {t.sid} · {describe(t.summary)}
+                {t.sid}　{describe(t.summary)}
               </strong>
               {Object.entries(t.choices).map(([key, v]) => (
                 <div className="lib-bar" key={key}>
-                  候选 {v.sid} · {describe(v)}
+                  候选 {v.sid}　{describe(v)}
                   <small>
                     {["albumArtist", "artist", "year", "discNumber"]
                       .filter(
@@ -451,7 +488,7 @@ export function Albums({
                             }) as Info
                           )[k] + "不同",
                       )
-                      .join(" · ")}
+                      .join("　")}
                   </small>
                   <Button job={() => decide(t.id, key, true)}>确认归属</Button>
                   <Button
@@ -495,7 +532,7 @@ export function Progress({
   if (!rows.length) return null;
   return (
     <details>
-      <summary>任务明细 · {rows.reduce((a, b) => a + b.n, 0)} 首</summary>
+      <summary>任务明细　{rows.reduce((a, b) => a + b.n, 0)} 首</summary>
       {Array.from(new Set(["全部", ...rows.map((r) => r.fmt)])).map((f) => {
         const group = rows.filter((r) => f === "全部" || r.fmt === f);
         const n = (s: string) =>
@@ -503,10 +540,11 @@ export function Progress({
         const tried = n("成功") + n("无标签") + n("仅时长成功") + n("失败");
         return (
           <p key={f}>
-            {f} · 尝试 {tried} · 成功 {n("成功")}（{ratio(n("成功"), tried)}）·
-            无标签 {n("无标签")} · 仅时长成功 {n("仅时长成功")} · 失败{" "}
-            {n("失败")} · 跳过 {n("跳过")} · 待处理 {n("待处理")} · 原曲{" "}
-            {size(group.reduce((v, r) => v + r.audio, 0))} · 伴随{" "}
+            {f}　尝试 {tried}　成功 {n("成功")}（{ratio(n("成功"), tried)}）
+            {"　"}
+            无标签 {n("无标签")}　仅时长成功 {n("仅时长成功")}　失败 {n("失败")}
+            　跳过 {n("跳过")}　待处理 {n("待处理")}　原曲{" "}
+            {size(group.reduce((v, r) => v + r.audio, 0))}　伴随{" "}
             {size(group.reduce((v, r) => v + r.extra, 0))}
           </p>
         );

@@ -91,8 +91,8 @@ function Trace({ entry: e }: { entry: Entry }) {
   return (
     <details className="trace">
       <summary>
-        {t.client} · {t.ranged ? "Range" : "普通"}
-        {t.joined && " · 并发合并"}
+        {t.client}　{t.ranged ? "Range" : "普通"}
+        {t.joined && "　并发合并"}
       </summary>
       <small>到达 {clock(t.start)}</small>
       <small>完成 {clock(t.end)}</small>
@@ -116,7 +116,7 @@ function Trace({ entry: e }: { entry: Entry }) {
       )}
       {Object.entries(t.stages).map(([k, v]) => (
         <small key={k}>
-          {phases[k] || k} · {v} ms
+          {phases[k] || k}　{v} ms
         </small>
       ))}
     </details>
@@ -156,14 +156,14 @@ function Track({ entry: e, overview }: { entry: Entry; overview: boolean }) {
         <small>
           {[track.artist, track.album, size(track.size)]
             .filter(Boolean)
-            .join(" · ")}
+            .join("　")}
         </small>
       )}
       {e.related ? (
         <small>
-          同曲{e.media ? "上报" : "取链"} · {when(e.related.ts)}
+          同曲{e.media ? "上报" : "取链"}　{when(e.related.ts)}
           {!e.media && e.related.title && (
-            <small>关联取链曲名 · {e.related.title}</small>
+            <small>关联取链曲名　{e.related.title}</small>
           )}
         </small>
       ) : (
@@ -236,7 +236,7 @@ function Table({
                   ? "播放或下载请求缺少必要鉴权参数"
                   : messages[e.code] || e.code}
                 {e.trace?.authMode && (
-                  <small>鉴权方式 · {authModes[e.trace.authMode]}</small>
+                  <small>鉴权方式　{authModes[e.trace.authMode]}</small>
                 )}
                 {e.trace?.upstreamStatus != null && e.status >= 400 && (
                   <small>上游 HTTP {e.trace.upstreamStatus}</small>
@@ -320,14 +320,14 @@ export function Logs({
             const item = stats.comparison.find((x) => x.hit === hit);
             return (
               <div key={hit}>
-                {hit ? "文件缓存命中" : "文件缓存未命中"} · {item?.samples ?? 0}{" "}
+                {hit ? "文件缓存命中" : "文件缓存未命中"}　{item?.samples ?? 0}{" "}
                 次 302<strong>{item ? item.average + " ms" : "—"}</strong>
               </div>
             );
           })}
         </div>
         <details className="routes">
-          <summary>未知接口统计 · 最多显示前 10 项</summary>
+          <summary>未知接口统计　最多显示前 10 项</summary>
           {!stats.unknown.length && <p>没有未知接口请求</p>}
           {stats.unknown.map((item) => (
             <div className="check" key={item.route}>
@@ -345,7 +345,7 @@ export function Logs({
                   T("");
                 }}
               >
-                {item.requests} 次 · 查看
+                {item.requests} 次　查看
               </Button>
             </div>
           ))}
@@ -368,7 +368,7 @@ export function Logs({
                 "": "全部请求",
                 switch: "锁屏切歌排查",
                 unknown: "未知接口",
-                reports: "播放上报 · scrobble",
+                reports: "播放上报　scrobble",
                 media: "播放与下载",
                 redirect: "302 跳转",
                 error: "所有异常",
@@ -405,8 +405,7 @@ export function Logs({
         </div>
         {kind === "switch" && (
           <p>
-            按完成时间倒序显示播放、上报、曲目、队列及异常请求。展开客户端列查看到达时间。预加载也会请求直链，302
-            无法确认实际出声。
+            按完成时间倒序排列。展开客户端列可查看到达时间。预加载也会请求直链，无法据此确认播放。
           </p>
         )}
         <Table rows={rows} diagnostic openDiagnostic={openDiagnostic} />
@@ -477,13 +476,13 @@ function Trend({ stats }: { stats: Stats }) {
     buckets.find((b) => b.hour === selected) ||
     [...buckets].reverse().find((b) => b.total);
   const describe = (b: (typeof buckets)[number]) =>
-    b.label + " 起 · 成功 " + b.ok + " · 异常 " + (b.total - b.ok);
+    b.label + " 起　成功 " + b.ok + "　异常 " + (b.total - b.ok);
   return (
     <Panel
       title="播放请求趋势"
       action={
         <span className="muted">
-          每 {width} 小时 · 近 {stats.hours} 小时
+          每 {width} 小时　近 {stats.hours} 小时
         </span>
       }
     >
@@ -588,9 +587,9 @@ export function Checks({
                     ? (c.code === "ok"
                         ? "检测通过"
                         : messages[c.code] || c.code) +
-                      " · " +
+                      "　" +
                       c.ms +
-                      " ms · " +
+                      " ms　" +
                       when(c.ts)
                     : "尚未检测"}
               </small>
@@ -631,7 +630,7 @@ export function Alerts({ stats }: { stats: Stats }) {
             )
             .map(([, v]) => v)
             .join("、")}{" "}
-          · {messages[code] || code}。{guidance[code] || "检查服务配置后复检"}{" "}
+         {"　"}{messages[code] || code}。{guidance[code] || "检查服务配置后复检"}{" "}
           <a href="#connections">服务连接 ↗</a>
         </div>
       ))}
@@ -712,8 +711,7 @@ export function Dashboard({
       </div>
       <Panel title="最近直链请求" action={<a href="#logs">全部记录 ↗</a>}>
         <p>
-          按同曲标识关联最近 50 条记录中相距 15
-          分钟以内的上报。取链和上报均不能确认实际出声。
+          仅关联最近 50 条记录中相隔不超过 15 分钟的同曲上报。请求和上报均无法确认实际播放。
         </p>
         <Table rows={rows} />
       </Panel>

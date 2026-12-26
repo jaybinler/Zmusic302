@@ -80,11 +80,7 @@ function Access({ setup, done }: { setup: boolean; done: () => void }) {
         >
           <Logo />
           <h1>{setup ? "创建管理员账号" : "登录管理后台"}</h1>
-          <p>
-            {setup
-              ? "在 NAS 的 data/bootstrap.txt 中查看一次性初始化码。"
-              : "使用独立管理员账号登录极音乐助手。"}
-          </p>
+          {setup && <p>一次性初始化码位于 NAS 的 data/bootstrap.txt。</p>}
           {setup && (
             <Field type="password" label="初始化码" value={code} set={C} />
           )}
@@ -174,7 +170,7 @@ function Console({ logout }: { logout: () => void }) {
   }, [tick, range]);
   useEffect(() => {
     localStorage.theme = theme;
-    document.documentElement.dataset.theme = theme;
+    applyTheme(theme);
   }, [theme]);
   const Theme = theme === "dark" ? Moon : theme === "light" ? Sun : Monitor;
   if (!snap || !stats)
@@ -225,7 +221,7 @@ function Console({ logout }: { logout: () => void }) {
           </button>
           <span className="online">网关在线</span>
           <span className="elapsed">
-            运行 {uptime(stats.now - snap.started)} · :{snap.ports[0]}
+            运行 {uptime(stats.now - snap.started)}　端口 {snap.ports[0]}
           </span>
           <div className="tools">
             <button
@@ -349,5 +345,15 @@ function App() {
     </>
   );
 }
-document.documentElement.dataset.theme = localStorage.theme || "system";
+const systemDark = window.matchMedia("(prefers-color-scheme: dark)");
+function applyTheme(theme: string) {
+  const dark = theme === "dark" || (theme === "system" && systemDark.matches);
+  document.documentElement.classList.toggle("dark", dark);
+  document.documentElement.dataset.theme = theme;
+}
+function syncTheme() {
+  applyTheme(localStorage.theme || "system");
+}
+systemDark.addEventListener("change", syncTheme);
+syncTheme();
 createRoot(document.getElementById("root")!).render(<App />);

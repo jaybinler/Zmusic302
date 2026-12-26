@@ -133,7 +133,7 @@ type Props = {
 function totals(counts: Record<string, number>) {
   return Object.entries(counts)
     .map(([key, n]) => key + " " + n + " 首")
-    .join(" · ");
+    .join("　");
 }
 
 function FillStatus({
@@ -152,7 +152,7 @@ function FillStatus({
   const eligible = ["full", "incremental"].includes(task.kind) && !page.parent;
   if (!eligible && !page.fillProgress.length) return null;
   const note = page.missingSources.length
-    ? "等待恢复来源 · " +
+    ? "等待恢复来源　" +
       page.missingSources.map((k) => sourceNames[k] || k).join("、")
     : page.position
       ? "排队中，当前队列为" + page.position
@@ -166,10 +166,10 @@ function FillStatus({
     <section className="fill-status" aria-label="补全进度">
       {eligible && (
         <div>
-          <strong>自动补全 · {note}</strong>
+          <strong>自动补全　{note}</strong>
           {task.auto && (
             <small>
-              {page.targetFields.map((k) => fields[k] || k).join("、")} ·{" "}
+              {page.targetFields.map((k) => fields[k] || k).join("、")}{"　"}
               {task.sources.map((k) => sourceNames[k] || k).join("、")}
             </small>
           )}
@@ -187,7 +187,7 @@ function FillStatus({
         <div key={b.id}>
           <div className="lib-bar">
             <strong>
-              {b.automatic ? "自动批次" : "关联批次"} #{b.id} · {b.state}
+              {b.automatic ? "自动批次" : "关联批次"} #{b.id}　{b.state}
             </strong>
             <span>
               整批已处理 {b.done} / {b.total} 首
@@ -643,8 +643,8 @@ function List({
           {page.task && (
             <>
               <p>
-                {when(page.task.started)} · {kinds[page.task.kind]} ·{" "}
-                {page.task.status} · 已处理 {page.task.done} 首
+                {when(page.task.started)}　{kinds[page.task.kind]}{"　"}
+                {page.task.status}　已处理 {page.task.done} 首
               </p>
               <div className="lib-bar">
                 {["运行中", "暂停"].includes(page.task.status) && (
@@ -760,7 +760,7 @@ function List({
                 </div>
               ) : page.task.status === "运行中" ? (
                 <p>
-                  正在枚举并核对歌曲 · 已发现{" "}
+                  正在枚举并核对歌曲　已发现{" "}
                   {Object.values(page.counts).reduce((a, b) => a + b, 0)} 首
                 </p>
               ) : null}
@@ -781,14 +781,14 @@ function List({
               <details className="task-more">
                 <summary>扫描参数、读取量与导出</summary>
                 <p>
-                  {page.task.scopeName || "范围未记录"} ·{" "}
+                  {page.task.scopeName || "范围未记录"}{"　"}
                   {page.task.auto
-                    ? "自动补全 · " +
+                    ? "自动补全　" +
                       page.task.sources
                         .map((k) => sourceNames[k] || k)
                         .join("、")
                     : "未开启自动补全"}{" "}
-                  · 读取 {size(page.task.bytes)} ·{" "}
+                 {"　"}读取 {size(page.task.bytes)}{"　"}
                   {elapsed(page.task.started, page.task.ended)}
                 </p>
                 <Progress rows={page.task.progress} />
@@ -895,7 +895,7 @@ function List({
                                 (r.state === "待处理"
                                   ? r.state
                                   : "历史未记录")}{" "}
-                              {r.change && " · " + r.change}
+                              {r.change && "　" + r.change}
                               <small>
                                 {r.gaps?.length ? "缺" + labels(r.gaps) : ""}
                               </small>
@@ -920,7 +920,7 @@ function List({
                                   fields={fields}
                                 />
                                 {r.dispatchNote && (
-                                  <p>自动补全 · {r.dispatchNote}</p>
+                                  <p>自动补全　{r.dispatchNote}</p>
                                 )}
                                 {r.destinations.map((b) => (
                                   <Button
@@ -931,7 +931,7 @@ function List({
                                       open("batch", b.id);
                                     }}
                                   >
-                                    补全 #{b.id} · {b.state} {b.reason}
+                                    补全 #{b.id}　{b.state} {b.reason}
                                   </Button>
                                 ))}
                                 {r.current && (
@@ -973,13 +973,13 @@ function List({
                         {kinds[r.kind] || r.kind} #{r.id}
                       </strong>
                       <span>
-                        {when(r.started)} · {r.origin} ·{" "}
-                        {elapsed(r.started, r.ended)} · 已处理 {r.done}
+                        {when(r.started)}　{r.origin}{"　"}
+                        {elapsed(r.started, r.ended)}　已处理 {r.done}
                         {r.planned ? " / " + r.planned : ""} 首
                         <small>
                           {Object.entries(r.counts)
                             .map(([k, v]) => k + " " + v)
-                            .join(" · ")}{" "}
+                            .join("　")}{" "}
                           {messages[r.reason] || r.reason}
                         </small>
                         {!!r.planned &&
@@ -1007,7 +1007,7 @@ function List({
                         <small>
                           {filters.completed
                             ? "已处理"
-                            : "剩余 · " + labels(r.remaining)}
+                            : "剩余　" + labels(r.remaining)}
                         </small>
                       </span>
                       <b>补全 #{r.batch}</b>
@@ -1032,7 +1032,7 @@ function List({
                         {r.artist}　{r.year}
                       </span>
                       <b>
-                        {r.songs} 首 · 缺失 {r.gaps}
+                        {r.songs} 首　缺失 {r.gaps}
                       </b>
                     </>
                   )}
@@ -1046,7 +1046,7 @@ function List({
               >
                 上一页
               </Button>
-              第 {filters.page + 1} 页 · 共 {page.total} 条
+              第 {filters.page + 1} 页　共 {page.total} 条
               <Button
                 disabled={(filters.page + 1) * 50 >= page.total}
                 onClick={() => change({ page: filters.page + 1 })}
@@ -1130,10 +1130,10 @@ export function Preferences({
             ))}
           </div>
           <p>
-            当前来源 ·{" "}
+            当前来源{"　"}
             {prefs.sources.map((k) => prefs.sourceNames[k] || k).join("、") ||
               "未启用"}
-            　
+            {"　"}
             {!prefs.sources.some((s) => s !== "caa") &&
               "请先启用检索来源，否则只能扫描。"}
           </p>
@@ -1161,9 +1161,6 @@ export function Preferences({
       <div className="lib-bar">
         <Button variant="outline" onClick={() => open("在线补全")}>
           在线来源
-        </Button>
-        <Button variant="outline" onClick={() => open("扫描任务")}>
-          高级扫描
         </Button>
         <Button variant="outline" onClick={() => open("资料库维护")}>
           资料库维护
@@ -1226,11 +1223,11 @@ function Comparison({
   }, [scope, tid, row.sid, tick]);
   return (
     <section>
-      <strong>扫描时与当前资料 · {row.sid}</strong>
+      <strong>扫描时与当前资料　{row.sid}</strong>
       {Object.entries(JSON.parse(row.errors || "{}") as Labels).map(
         ([k, v]) => (
           <p key={k}>
-            {k} · {messages[v] || v}
+            {k}　{messages[v] || v}
           </p>
         ),
       )}
@@ -1255,7 +1252,7 @@ function Comparison({
                 <span>{v.before}</span>
                 <span className={v.before !== v.now ? "changed" : ""}>
                   {v.now}
-                  {v.locked && " · 锁定"}
+                  {v.locked && "　锁定"}
                 </span>
                 <span>{v.source || "—"}</span>
               </Fragment>

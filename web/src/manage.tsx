@@ -77,8 +77,8 @@ export function Diagnostic({
         <Panel title="来自运行日志" action={<a href="#logs">返回原筛选</a>}>
           <p>
             {seed
-              ? "已带入曲名，请搜索并确认对应曲目。"
-              : "只有匿名标识，无法还原歌曲 ID。请手动搜索并选择曲目。"}
+              ? "已填入曲名，请搜索并确认曲目。"
+              : "日志仅含匿名标识，请搜索并选择曲目。"}
           </p>
         </Panel>
       )}
@@ -106,7 +106,7 @@ export function Diagnostic({
             <div>
               {s.title}
               <small>
-                {s.artist} · {size(s.size)}
+                {s.artist}　{size(s.size)}
               </small>
             </div>
             <div className="actions">
@@ -127,7 +127,7 @@ export function Diagnostic({
       {result && (
         <Panel title={result.title || "诊断结果"}>
           <p>
-            {result.path} · {size(result.size)}
+            {result.path}　{size(result.size)}
           </p>
           {result.samples && (
             <>
@@ -186,7 +186,7 @@ export function Diagnostic({
               </div>
             ))}
           <p>
-            CDN · {result.host} ·{" "}
+            CDN　{result.host}{"　"}
             {result.approved
               ? "已批准，可进行播放验证"
               : "待审核，请前往 CDN 域名页"}
@@ -239,7 +239,7 @@ function Cache({ stats, refresh }: Pick<Props, "stats" | "refresh">) {
   }
   return (
     <Panel
-      title={"定位缓存 · " + stats.count + " 条"}
+      title={"定位缓存　" + stats.count + " 条"}
       action={<span>数据库 {size(stats.bytes)}</span>}
     >
       <Field
@@ -263,7 +263,7 @@ function Cache({ stats, refresh }: Pick<Props, "stats" | "refresh">) {
           <div>
             {r.path}
             <small>
-              {r.kind === "file" ? size(r.size) : "目录"} · 到期{" "}
+              {r.kind === "file" ? size(r.size) : "目录"}　到期{" "}
               {when(r.expires)}
             </small>
           </div>
@@ -328,8 +328,7 @@ function Hosts({
     <>
       <Panel title="可信 CDN" action={<ShieldCheck />}>
         <p>
-          可授权完整主机名，或用 *.example.org
-          授权该域名下所有层级的子域名。通配符不含根域，不能用于公共后缀。新增和移除都需保存配置才能生效。
+          输入完整主机名或 *.example.org。通配符匹配所有层级的子域名，不含根域，也不能用于公共后缀。保存后生效。
         </p>
         <p>
           保存后，暂停中的扫描请先到「扫描任务」点「继续」。若提示配置已变更，请使用同一账号点击「重新授权续扫」。
@@ -372,13 +371,13 @@ function Hosts({
         </div>
       </Panel>
       <Panel title="待审核">
-        {pending.length === 0 && <p>当前没有新发现的域名</p>}
+        {pending.length === 0 && <p>暂无新域名</p>}
         {pending.map((h) => (
           <div className="check" key={h.host}>
             <div>
               {h.host}
               <small>
-                {when(h.seen)} · {h.sources || "来源未知"}
+                {when(h.seen)}　{h.sources || "来源未知"}
               </small>
             </div>
             <div className="actions">
@@ -446,7 +445,7 @@ export function Manage({ page, snap, stats, update, refresh }: Props) {
     <>
       {snap.permissions.error && (
         <p role="alert">
-          {messages[snap.permissions.error]} · UID {snap.permissions.uid} / GID{" "}
+          {messages[snap.permissions.error]}　UID {snap.permissions.uid} / GID{" "}
           {snap.permissions.gid}。修复后可直接重试保存。
         </p>
       )}
@@ -565,7 +564,7 @@ export function Manage({ page, snap, stats, update, refresh }: Props) {
               c.check_minutes,
               (v, n) => (v.check_minutes = n),
             )}
-            <p>保存后开始计时，后台关闭页面后仍会检测。检测不会下载音频。</p>
+            <p>保存后定时检测，关闭页面后仍会运行。检测不下载音频。</p>
           </Panel>
           <Panel title="连接设置">
             <p>
@@ -590,7 +589,7 @@ export function Manage({ page, snap, stats, update, refresh }: Props) {
               />
               <Field
                 label={
-                  snap.token_present ? "令牌文件 · 已挂载" : "令牌文件 · 未找到"
+                  snap.token_present ? "令牌文件　已挂载" : "令牌文件　未找到"
                 }
                 value={c.tgtodrive.token_file}
                 readOnly
@@ -654,7 +653,7 @@ export function Manage({ page, snap, stats, update, refresh }: Props) {
                       ? hit +
                         " 次命中 / " +
                         n +
-                        " 次查询 · " +
+                        " 次查询　" +
                         ((hit * 100) / n).toFixed(1) +
                         "%"
                       : "暂无样本"}
@@ -712,8 +711,8 @@ export function Manage({ page, snap, stats, update, refresh }: Props) {
           <Password />
           <Panel title="关于极音乐助手">
             <p>
-              运行身份 UID {snap.permissions.uid} / GID {snap.permissions.gid} ·
-              ZMusic-302 v{snap.version} · 播放端口 {snap.ports[0]} · 管理端口{" "}
+              运行身份 UID {snap.permissions.uid} / GID {snap.permissions.gid}{"　"}
+              ZMusic-302 v{snap.version}　播放端口 {snap.ports[0]}　管理端口{" "}
               {snap.ports[1]}
             </p>
             <a

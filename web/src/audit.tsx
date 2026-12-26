@@ -34,7 +34,7 @@ function TaskSelect({
       {empty && <option value={0}>{empty}</option>}
       {history.map((t) => (
         <option value={t.id} key={t.id}>
-          #{t.id} · {kinds[t.kind]} · {when(t.started)} · {t.status}
+          #{t.id}　{kinds[t.kind]}　{when(t.started)}　{t.status}
         </option>
       ))}
     </select>
@@ -99,7 +99,7 @@ function Pages({
       >
         上一页
       </Button>
-      第 {page + 1} 页 · 共 {total} 条
+      第 {page + 1} 页　共 {total} 条
       <Button
         variant="outline"
         disabled={(page + 1) * limit >= total}
@@ -227,7 +227,7 @@ export function Audit({
               <summary>阶段汇总</summary>
               {data.summary?.map(([s, v, n]) => (
                 <p key={s + v}>
-                  {s} · {v} · {n} 次
+                  {s}　{v}　{n} 次
                 </p>
               ))}
             </details>
@@ -240,13 +240,13 @@ export function Audit({
                   : data.options.local
                     ? "NAS"
                     : "115"}{" "}
-                · 伴随文件{" "}
+               {"　"}伴随文件{" "}
                 {data.options.sidecars === undefined
                   ? "未知"
                   : data.options.sidecars
                     ? "开启"
                     : "关闭"}{" "}
-                · 范围 {String(data.options.range || "未知")} · 上级任务{" "}
+               {"　"}范围 {String(data.options.range || "未知")}　上级任务{" "}
                 {String(data.options.parent || "无记录")}
               </p>
               <details>
@@ -255,8 +255,8 @@ export function Audit({
               </details>
               {data.hosts.map((h) => (
                 <div className="lib-task" key={h.host}>
-                  <strong>{h.host}</strong> · {h.tracks} 首 · {h.failures} 次 ·{" "}
-                  {when(h.last)}　
+                  <strong>{h.host}</strong>　{h.tracks} 首　{h.failures} 次{"　"}
+                  {when(h.last)}{"　"}
                   {h.approved ? (
                     "已批准"
                   ) : (
@@ -284,7 +284,7 @@ export function Audit({
                     <option value="">全部{v}</option>
                     {Object.entries(data.stats[k]).map(([val, n]) => (
                       <option key={val} value={val}>
-                        {label(val)} · {n}
+                        {label(val)}　{n}
                       </option>
                     ))}
                   </select>
@@ -301,7 +301,7 @@ export function Audit({
               </div>
               <div className="lib-bar">
                 <strong>
-                  {data.total} 次失败 · {data.count} 首
+                  {data.total} 次失败　{data.count} 首
                 </strong>
                 {!data.count && (
                   <span role="status">
@@ -346,8 +346,8 @@ export function Audit({
               </div>
               {data.recovery.map((t) => (
                 <p key={t.id}>
-                  重试 #{t.id} · {t.status} · 恢复 {t.recovered} / 已处理{" "}
-                  {t.done} · {size(t.bytes)}
+                  重试 #{t.id}　{t.status}　恢复 {t.recovered} / 已处理{" "}
+                  {t.done}　{size(t.bytes)}
                 </p>
               ))}
             </>
@@ -494,7 +494,7 @@ export function Differences({
             "未验证",
           ].map((k) => (
             <option key={k} value={k}>
-              {k} · {data?.stats[k] || 0}
+              {k}　{data?.stats[k] || 0}
             </option>
           ))}
         </select>
@@ -622,16 +622,16 @@ export function Cleanup({
       {info && (
         <>
           <p>
-            任务 {info.ids.map((n) => "#" + n).join("、") || "无"} · 重复快照{" "}
-            {info.duplicates} 条 · 预计可移除数据 {size(info.bytes)}
+            任务 {info.ids.map((n) => "#" + n).join("、") || "无"}　重复快照{" "}
+            {info.duplicates} 条　预计可移除数据 {size(info.bytes)}
             ，实际文件大小以压缩后为准。
           </p>
           {!!info.protected.length && (
             <details>
-              <summary>受保护任务 · {info.protected.length}</summary>
+              <summary>受保护任务　{info.protected.length}</summary>
               {info.protected.map((r) => (
                 <p key={r.id}>
-                  #{r.id} · {r.reason}
+                  #{r.id}　{r.reason}
                 </p>
               ))}
             </details>

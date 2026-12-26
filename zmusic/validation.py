@@ -1,7 +1,6 @@
 """固定验证样本、采集证据和人工判断分别保存。离线回放不依赖服务端状态。"""
 
 import json
-import re
 from collections import Counter, defaultdict
 from copy import deepcopy
 from typing import Literal
@@ -21,6 +20,7 @@ from . import (
     rules,
     trial_consensus,
     trial_peers,
+    validation_export,
 )
 from . import validation_evidence as proof
 from .settings import Failure, Model
@@ -51,6 +51,7 @@ class Request(Model):
         "check",
         "link",
         "list",
+        "history",
         "create",
         "start",
         "resume",
@@ -58,6 +59,7 @@ class Request(Model):
         "view",
         "report",
         "package",
+        "analysis",
         "judge",
         "progress",
         "resources",
@@ -68,6 +70,7 @@ class Request(Model):
     scope: str = Field(default="", pattern=r"^[0-9a-f]{0,64}$")
     batch: int = Field(default=0, ge=0)
     trial: int = Field(default=0, ge=0)
+    page: int = Field(default=0, ge=0, le=1000000)
     count: int = Field(default=50, ge=50, le=100)
     selected: list[int] = Field(default_factory=list, max_length=100)
     albums: bool = False
@@ -166,8 +169,20 @@ def freeze(db, cmd):
     if not pools:
         raise Failure(409, "no_samples")
     trial = db.execute(
-        "INSERT INTO trials(scope,batch,state,stamp,options) VALUES(?,?,'已固定',unixepoch(),'{}')",
-        (cmd.scope, cmd.batch),
+        "INSERT INTO trials(scope,batch,state,stamp,options) VALUES(?,?,'已固定',unixepoch(),?)",
+        (
+            cmd.scope,
+            cmd.batch,
+            json.dumps(
+                {
+                    "frozen": dict(
+                        count=cmd.count,
+                        method="stratified-round-robin",
+                        environment=validation_export.environment(),
+                    )
+                }
+            ),
+        ),
     ).lastrowid
     for pool in pools.values():
         pool.sort(key=lambda x: digest(cmd.batch, x["track"]))
@@ -193,6 +208,8 @@ def freeze(db, cmd):
 
 def _value(k, v):
     if k in rescore.RESOURCE:
+        if isinstance(v, evidence.ResourceDigest):
+            return v[:12]
         return digest(v)[:12] if v else ""
     return v
 
@@ -202,6 +219,7 @@ def _brief(row, local, rank):
         rank=rank,
         source=row["source"],
         score=row["score"],
+        points=row["points"],
         albumScore=row.get("albumScore"),
         aligned=row.get("orderAligned", False),
         similarity=row.get("similarity"),
@@ -785,7 +803,7 @@ def _run(samples, albums, checks=None, *, legacy=False):
     stats["identifierAdded"] = steps[2]["added"]
     stats["albumAdded"] = steps[1]["added"]
     report = dict(
-        algorithm="0.4.18" if legacy else "0.4.19",
+        algorithm="0.4.18" if legacy else validation_export.ALGORITHM,
         peerSummary=peer_summary,
         directoryReasons=directory_reasons,
         resourceReasons=Counter(
@@ -821,6 +839,7 @@ def _diff(before, after):
 
 def replay(samples, albums, checks=None):
     """按同一冻结输入独立计算四个组合。历史分支只提供对照，不参与候选选择。"""
+    samples = validation_export.restore(samples)
     bare = (
         [
             dict(e, result={k: v for k, v in e["result"].items() if k != "directory"})
@@ -938,8 +957,35 @@ def package(db, cmd):
     return dict(samples=samples, albums=albums)
 
 
+def history(db, cmd):
+    """仅返回当前分区的任务索引。打开详情时再读取冻结样本。"""
+    if not cmd.scope:
+        raise Failure(400, "invalid_input")
+    limit = 20
+    batches = db.execute(
+        """SELECT id, stamp FROM batches WHERE scope=? AND state IN ('完成','已取消')
+        ORDER BY id DESC""",
+        (cmd.scope,),
+    )
+    rows = db.execute(
+        """SELECT t.id, t.batch, t.state, t.stamp,
+            (SELECT count(*) FROM trial_items WHERE trial=t.id) AS count
+        FROM trials t JOIN batches b ON b.id=t.batch AND b.scope=t.scope
+        WHERE t.scope=? AND (?=0 OR t.batch=?)
+        ORDER BY t.id DESC LIMIT ? OFFSET ?""",
+        (cmd.scope, cmd.batch, cmd.batch, limit + 1, cmd.page * limit),
+    ).fetchall()
+    return {
+        "batches": [dict(row) for row in batches],
+        "tasks": [dict(row) for row in rows[:limit]],
+        "more": len(rows) > limit,
+    }
+
+
 def command(db, cmd):
     """管理端只允许向验证表写入样本和独立人工结论。"""
+    if cmd.action == "history":
+        return history(db, cmd)
     if cmd.action == "list":
         return [
             dict(r)
@@ -972,59 +1018,56 @@ def command(db, cmd):
             "INSERT OR REPLACE INTO trial_checks VALUES(?,?,?)",
             (cmd.trial, cmd.track, cmd.verdict),
         )
+    if cmd.action in ("analysis", "package") and not cmd.consent:
+        raise Failure(403, "invalid_input")
     bundle = package(db, cmd)
     if cmd.action == "package":
-        if not cmd.consent:
-            raise Failure(403, "invalid_input")
-        return _safe_export(bundle)
+        return validation_export.portable(bundle)
     checks = dict(
         db.execute("SELECT track,verdict FROM trial_checks WHERE trial=?", (cmd.trial,))
     )
+    if cmd.action == "analysis":
+        return validation_export.analysis(row, bundle, checks, replay)
     result = replay(**bundle, checks=checks)
     if cmd.action == "report":
         return result["report"]
     return dict(result, state=row["state"], trial=cmd.trial)
 
 
-def _safe_export(value):
-    """即使旧候选夹带额外网络字段，也不能进入本地文件。"""
-    if isinstance(value, dict):
-        return {
-            k: _safe_export(v)
-            for k, v in value.items()
-            if not re.search(
-                r"(?i)url|cookie|token|path|password|secret|fingerprint|authorization|apikey|app_key|user_key|directlink|pickcode|^audio$",
-                k,
-            )
-        }
-    if isinstance(value, list):
-        return [_safe_export(v) for v in value]
-    if isinstance(value, str) and re.search(
-        r"(?i)://|^(?:[a-z]:[\\/]|/|\\\\)|(?:cookie|token|password|authorization|api_key)=",
-        value,
-    ):
-        return ""
-    return value
+_safe_export = validation_export.safe_export
 
 
 def main():
-    """只读本地 JSON，标准输出仅打印脱敏统计。"""
+    """只读本地 JSON，默认仅打印脱敏统计。"""
     import argparse
 
     parser = argparse.ArgumentParser(description="离线回放验证包")
     parser.add_argument("file")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--compare", action="store_true", help="与导出时的结果比较")
+    mode.add_argument("--verify", action="store_true", help="复现不一致时返回 1")
     args = parser.parse_args()
     try:
         with open(args.file, encoding="utf-8-sig") as stream:
             bundle = json.load(stream)
-        print(
-            json.dumps(
-                replay(bundle["samples"], bundle["albums"])["report"],
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
-    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+        result = validation_export.offline(bundle, replay)
+        output = result["report"]
+        if args.compare or args.verify:
+            if "schemaVersion" not in bundle:
+                parser.error("旧回放包没有结果基准，请使用不带选项的回放命令")
+            output = validation_export.comparison(bundle, result)
+        print(json.dumps(output, ensure_ascii=False, indent=2))
+        if args.verify and not output["identical"]:
+            raise SystemExit(1)
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        IndexError,
+        AttributeError,
+        OverflowError,
+    ):
         parser.error("无法读取回放包或格式不匹配")
 
 

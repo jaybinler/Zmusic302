@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
+from . import __version__
 from .credentials import Vault
 from .settings import Failure, Settings, load
 from .storage import Store, digest
@@ -97,7 +98,7 @@ class Runtime:
             revision=self.generation,
             started=self.start,
             ports=[self.running.proxy_port, self.running.admin_port],
-            version="0.4.20",
+            version=__version__,
             permissions=_preflight(self.path),
             token_present=Path(self.cfg.tgtodrive.token_file).is_file(),
         )

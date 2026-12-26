@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useCallback, useState } from "react";
 import { api, type Snapshot } from "./api";
 import { Button, Panel, Field, Toggle, notify } from "./ui";
 
@@ -57,7 +57,7 @@ export function useMusicAccount(account: Account, diagnostic = false) {
     fields,
     auth: saved ? { saved: account.version } : { user, password },
     ready: saved || (!!user.trim() && !!password),
-    clearPassword: () => setPassword(""),
+    clearPassword: useCallback(() => setPassword(""), []),
   };
 }
 

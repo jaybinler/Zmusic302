@@ -5,6 +5,7 @@ import unicodedata
 
 from . import identifiers, quality, rescore, rules
 
+MIN_SIMILARITY = 0.9
 _MONTHS = ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "十一", "十二"]
 _PUNCT = str.maketrans("[]‧–—‐‑", "()·----")
 _OT = re.compile(r"(?i)\s+OT\s*[:：]\s*(.+)$")
@@ -64,7 +65,7 @@ def _aliases(local, rows):
         == quality.normalize("artist", local["artist"])[0]
         and all(r["points"][k] for k in ("曲名", "歌手", "时长", "版本"))
         and not r.get("edition")
-        and 0.9 <= r.get("similarity", 1) <= 1
+        and MIN_SIMILARITY <= r.get("similarity", 1) <= 1
     }
 
 
@@ -117,7 +118,7 @@ def _recording_error(local, row, ids):
         return "录音标识无效"
     if ids.get("recording") and ids["recording"] != row["id"]:
         return "录音标识冲突"
-    if not 0.9 <= row.get("similarity", 1) <= 1:
+    if not MIN_SIMILARITY <= row.get("similarity", 1) <= 1:
         return "指纹相似度不足"
     if not p["版本"] or row.get("edition"):
         return "录音版本冲突"

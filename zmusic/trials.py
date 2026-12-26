@@ -43,6 +43,7 @@ def _transition(db, cmd, version):
         if not set(cmd.selected) <= tracks:
             raise Failure(409, "selection_changed")
         opt = dict(
+            frozen=json.loads(row["options"]).get("frozen", {}),
             selected=cmd.selected,
             sources=sorted(_sources(db)),
             useAc=bool(version),

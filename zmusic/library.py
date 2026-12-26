@@ -73,6 +73,7 @@ class Command(MusicAuth):
         "companions",
         "sequences",
         "insights",
+        "coverage",
         "covers",
         "export",
         "stages",
@@ -444,6 +445,10 @@ class Library:
             "cancelDispatch",
         ):
             return await self.db(workspace.query, cmd)
+        if a == "coverage":
+            if not cmd.scope or cmd.tid or cmd.latest or cmd.ids:
+                raise Failure(400, "invalid_input")
+            return await self.db(quality.coverage, cmd)
         if a == "corrections":
             return await self.db(corrections.overview, cmd)
         if a in ("reparse", "undo_corrections", "review_decision", "review_batch"):

@@ -18,6 +18,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --disable-pip-version-check -r requirements.txt && pip check
 COPY --from=native /native/lib/ /usr/local/lib/python3.11/site-packages/MusicLibrary/lib/
 RUN echo /usr/local/lib/python3.11/site-packages/MusicLibrary/lib > /etc/ld.so.conf.d/music.conf && ldconfig
+ARG ZMUSIC_BUILD_COMMIT
+ENV ZMUSIC_BUILD_COMMIT=${ZMUSIC_BUILD_COMMIT}
 COPY zmusic/ zmusic/
 COPY --from=console /ui/dist/ web/dist/
 USER 10001:10001

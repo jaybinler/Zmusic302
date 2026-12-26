@@ -2,9 +2,10 @@
 
 import re
 
-from . import quality, rules
+from . import evidence, quality, rules
 from .companions import lyric_type
 
+DURATION_TOLERANCE = 2
 FIELDS = (
     "artist",
     "album",
@@ -67,6 +68,15 @@ def _timeline(local, row):
     return f"同步歌词 · {len(stamps)} 个时间点 · 末尾 {stamps[-1]:g} 秒", ""
 
 
+def duplicate_lyrics(local, text):
+    if isinstance(text, evidence.ResourceDigest):
+        return text.metadata["duplicate"]
+    return quality.lyric_signature(text) in [
+        quality.lyric_signature(local.get("lyrics", "")),
+        *local.get("lyricHashes", []),
+    ]
+
+
 def assess(local, row):
     """评分只用于排序。关键证据不足、版本不明或资源异常时禁止自动采纳。"""
     points, conflicts, blocked = {}, [], {}
@@ -82,7 +92,11 @@ def assess(local, row):
         a, b = (quality.normalize(k, x.get(k, ""))[0] for x in (local, row))
         if k == "duration":
             a, b = _seconds(local), _seconds(row)
-        ok = bool(a and b and (abs(a - b) <= 2 if k == "duration" else a == b))
+        ok = bool(
+            a
+            and b
+            and (abs(a - b) <= DURATION_TOLERANCE if k == "duration" else a == b)
+        )
         if w:
             points[LABELS[k]] = w if ok else 0
         if a and b and not ok:
@@ -101,7 +115,11 @@ def assess(local, row):
     if any(versions):
         conflicts.append("核对版本 · " + " / ".join(sorted(set.union(*versions))))
     if row.get("lyrics"):
-        row["lyricType"], problem = _timeline(local, row)
+        text = row["lyrics"]
+        if isinstance(text, evidence.ResourceDigest):
+            row["lyricType"], problem = text.metadata["timeline"]
+        else:
+            row["lyricType"], problem = _timeline(local, row)
         if (
             problem
             or versions[0] != versions[1]
@@ -111,10 +129,7 @@ def assess(local, row):
             )
         ):
             blocked["lyrics"] = problem or "录音版本冲突"
-        elif quality.lyric_signature(row["lyrics"]) in [
-            quality.lyric_signature(local.get("lyrics", "")),
-            *local.get("lyricHashes", []),
-        ]:
+        elif duplicate_lyrics(local, text):
             blocked["lyrics"] = "歌词内容重复"
     for field in ("year", "discNumber", "track"):
         if field in row and rules.validity(field, row[field]) != "有效":

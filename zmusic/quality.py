@@ -188,6 +188,14 @@ def lyric_signature(text):
     return [digest(body), digest(stamps) if stamps else ""]
 
 
+def coverage(db, cmd):
+    """按补全口径只读汇总字段，不记录修正批次或下发待补曲目。"""
+    from .enrichment import summary
+
+    stats = summary(db, cmd.scope, record=False)
+    return {key: stats[key] for key in ("total", "before", "after", "unknown")}
+
+
 def insights(db, cmd):
     """只汇总当前分区，趋势使用同口径任务且不推算跨样本增幅。"""
     from .catalog import compare

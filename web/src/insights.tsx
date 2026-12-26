@@ -1,6 +1,102 @@
 import { useState, useEffect } from "react";
 import { api, when } from "./api";
-import { Button, Panel, notify } from "./ui";
+import { Button, Panel } from "./ui";
+
+import { keys } from "./online";
+
+type Coverage = {
+  total: number;
+  before: Record<string, number>;
+  after: Record<string, number>;
+  unknown: Record<string, number>;
+};
+
+function CoverageTable({
+  scope,
+  fields,
+}: {
+  scope: string;
+  fields: Record<string, string>;
+}) {
+  const [expanded, expand] = useState(false);
+  const [data, setData] = useState<Coverage>();
+  const [error, fail] = useState("");
+  const [retry, reload] = useState(0);
+  useEffect(() => {
+    if (!expanded || data) return;
+    const controller = new AbortController();
+    fail("");
+    api<Coverage>("library", { action: "coverage", scope }, controller.signal)
+      .then((result) => {
+        if (!controller.signal.aborted) setData(result);
+      })
+      .catch((e) => {
+        if (!controller.signal.aborted) fail(String(e));
+      });
+    return () => controller.abort();
+  }, [expanded, scope, data, retry]);
+  return (
+    <details onToggle={(e) => expand(e.currentTarget.open)}>
+      <summary>缺失统计与覆盖率</summary>
+      {error ? (
+        <p role="alert">
+          {error}{" "}
+          <Button variant="outline" onClick={() => reload((n) => n + 1)}>
+            重试
+          </Button>
+        </p>
+      ) : !data ? (
+        <p role="status">正在统计…</p>
+      ) : (
+        <>
+          <p className="muted">
+            共 {data.total} 首，覆盖率按各字段已验证的曲目计算。
+          </p>
+          <div className="lib-scroll survey-coverage">
+            <table>
+              <thead>
+                <tr>
+                  <th>字段</th>
+                  <th>原始缺失</th>
+                  <th>剩余缺失</th>
+                  <th>补全前覆盖率</th>
+                  <th>当前覆盖率</th>
+                  <th>未完全验证</th>
+                </tr>
+              </thead>
+              <tbody>
+                {keys.map((k) => {
+                  const unknown = data.unknown[k] || 0;
+                  const n = data.total - unknown;
+                  const before = data.before[k] || 0;
+                  const after = data.after[k] || 0;
+                  const rate = (missing: number) =>
+                    n ? (((n - missing) * 100) / n).toFixed(1) + "%" : "未验证";
+                  return (
+                    <tr key={k}>
+                      <td>{fields[k]}</td>
+                      <td>
+                        {before}
+                        <small>{rate(before)}</small>
+                      </td>
+                      <td>
+                        {after}
+                        <small>{rate(after)}</small>
+                      </td>
+                      <td>{rate(before)}</td>
+                      <td>{rate(after)}</td>
+                      <td>{unknown}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+    </details>
+  );
+}
 
 type Summary = {
   totals: Record<string, number>;
@@ -23,124 +119,134 @@ type Summary = {
 /** 区分实时分区数据与历史任务采样，分页面加载图片。 */
 export function Insights({
   scope,
-  open,
+  mode,
+  fields,
 }: {
   scope: string;
-  open: (s: string) => void;
+  mode: "insights" | "sequences" | "covers";
+  fields: Record<string, string>;
 }) {
-  const [mode, M] = useState("insights"),
-    [reference, setReference] = useState<Record<string, string>>({}),
+  const [reference, setReference] = useState<Record<string, string>>({}),
     [page, P] = useState(0),
-    [data, D] = useState<Summary>();
+    [data, D] = useState<Summary>(),
+    [error, fail] = useState(""),
+    [retry, reload] = useState(0);
   useEffect(() => {
-    let live = true;
-    D(undefined);
-    api<Summary>("library", { action: mode, scope, page })
+    const controller = new AbortController();
+    fail("");
+    api<Summary>("library", { action: mode, scope, page }, controller.signal)
       .then((d) => {
-        if (live) D(d);
+        if (!controller.signal.aborted) D(d);
       })
       .catch((e) => {
-        if (live) notify(String(e));
+        if (!controller.signal.aborted) fail(String(e));
       });
-    return () => {
-      live = false;
-    };
-  }, [scope, mode, page]);
+    return () => controller.abort();
+  }, [scope, mode, page, retry]);
   const t = data?.totals || {};
   const ratio = (v: number, n: number) =>
     n ? (((v || 0) * 100) / n).toFixed(2) + "%" : "未验证";
   const count = mode === "insights" ? t.曲目 : data?.total,
     limit = mode === "covers" ? 8 : 40;
+  const pagination =
+    !!count && count > limit ? (
+      <div className="lib-bar">
+        <Button disabled={!page} variant="outline" onClick={() => P(page - 1)}>
+          上一页
+        </Button>
+        第 {page + 1} 页　{count || 0} 首
+        <Button
+          disabled={!count || (page + 1) * limit >= count}
+          variant="outline"
+          onClick={() => P(page + 1)}
+        >
+          下一页
+        </Button>
+      </div>
+    ) : null;
   return (
     <>
-      <div className="lib-bar">
-        {Object.entries({
-          insights: "覆盖率与歌词",
-          sequences: "专辑曲序",
-          covers: "封面复用候选",
-        }).map(([k, v]) => (
-          <Button
-            variant={k === mode ? "primary" : "outline"}
-            key={k}
-            onClick={() => {
-              P(0);
-              D(undefined);
-              M(k);
-            }}
-          >
-            {v}
+      {error ? (
+        <p role="alert">
+          {error}{" "}
+          <Button variant="outline" onClick={() => reload((n) => n + 1)}>
+            重试
           </Button>
-        ))}
-      </div>
-      {!data ? (
-        "正在汇总…"
+        </p>
+      ) : !data ? (
+        <p role="status">正在汇总…</p>
       ) : mode === "insights" ? (
-        <>
-          <Panel title={"当前分区 · " + (t.曲目 || 0) + " 首（排除待确认）"}>
-            <div className="lib-bar">
-              {["封面", "歌词"].map((k) => {
-                const n = t[k + "已验证"] || 0,
-                  v = t[k === "歌词" ? "有歌词" : "封面可用"] || 0;
-                return (
-                  <div key={k}>
-                    <strong>
-                      {k} {ratio(v, n)}
-                    </strong>
-                    　{v} / {n} · 未验证 {(t.曲目 || 0) - n}
-                  </div>
-                );
-              })}
-              <Button variant="outline" onClick={() => open("调查报告")}>
-                可补全 {t.可补全字段 || 0} 个字段 · {t.可补全曲目 || 0} 首
-              </Button>
+        <Panel
+          title={"当前分区　" + (t.曲目 || 0) + " 首"}
+          action={<small>已排除待确认曲目</small>}
+        >
+          <div className="validation-stats">
+            {["封面", "歌词"].map((k) => {
+              const n = t[k + "已验证"] || 0,
+                v = t[k === "歌词" ? "有歌词" : "封面可用"] || 0;
+              return (
+                <div key={k}>
+                  {k === "封面" ? "直连封面可用率" : "歌词覆盖率"}
+                  <strong>{ratio(v, n)}</strong>
+                  <small>
+                    {v} / {n} 首　未验证 {(t.曲目 || 0) - n} 首
+                  </small>
+                </div>
+              );
+            })}
+            <div>
+              原曲已验证<strong>{t.原曲已验证 || 0}</strong>
+              <small>共 {t.曲目 || 0} 首</small>
             </div>
-            <p>
-              原曲已验证 {t.原曲已验证 || 0}{" "}
-              首。封面以直连接口实测为准。歌词按来源去重。
-            </p>
-          </Panel>
-          <Button variant="outline" onClick={() => open("标签修正")}>
-            查看修正前后对比与补全需求
-          </Button>
-          <Panel title="近期详情字段缺失趋势">
-            <p>
-              按任务时间展示 getSong 有效样本，样本不同的任务不计算改善幅度。
-            </p>
-            <div className="lib-scroll">
-              <table>
-                <thead>
-                  <tr>
-                    {[
-                      "任务",
-                      "时间",
-                      "详情样本",
-                      "缺歌手",
-                      "缺专辑",
-                      "缺封面",
-                    ].map((k) => (
-                      <th key={k}>{k}</th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {data.trend.map(([id, ts, , n, ...values]) => (
-                    <tr key={id}>
-                      <td>#{id}</td>
-                      <td>{when(ts)}</td>
-                      <td>{n}</td>
-                      {values.map((v, i) => (
-                        <td key={i}>
-                          <meter min={0} max={n} value={v} /> {v} ·{" "}
-                          {ratio(v, n)}
-                        </td>
+            <div>
+              原曲可补全<strong>{t.可补全曲目 || 0}</strong>
+              <small>{t.可补全字段 || 0} 个字段</small>
+            </div>
+          </div>
+          <CoverageTable scope={scope} fields={fields} />
+          <details>
+            <summary>近期详情字段缺失趋势</summary>
+            {!data.trend.length ? (
+              <p>暂无已验证的详情样本</p>
+            ) : (
+              <div className="lib-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      {[
+                        "任务",
+                        "时间",
+                        "详情样本",
+                        "缺歌手",
+                        "缺专辑",
+                        "缺封面",
+                      ].map((k) => (
+                        <th key={k}>{k}</th>
                       ))}
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </Panel>
-          <Panel title="歌词逐曲配对">
+                  </thead>
+                  <tbody>
+                    {data.trend.map(([id, ts, , n, ...values]) => (
+                      <tr key={id}>
+                        <td>#{id}</td>
+                        <td>{when(ts)}</td>
+                        <td>{n}</td>
+                        {values.map((v, i) => (
+                          <td key={i}>
+                            <meter min={0} max={n} value={v} /> {v}
+                            {"　"}
+                            {ratio(v, n)}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </details>
+          <details>
+            <summary>歌词来源对照</summary>
             <div className="lib-scroll">
               <table>
                 <thead>
@@ -161,7 +267,7 @@ export function Insights({
                     <tr key={name}>
                       <td>{name}</td>
                       {["同步歌词", "纯文本", "无资源", "未验证"].map((v) => (
-                        <td key={v}>{t[name + " · " + v] || 0}</td>
+                        <td key={v}>{t[name + " \u00b7 " + v] || 0}</td>
                       ))}
                     </tr>
                   ))}
@@ -178,7 +284,7 @@ export function Insights({
                 "未留指纹",
               ]
                 .map((k) => k + " " + (t[k] || 0))
-                .join(" · ")}
+                .join("　")}
             </p>
             <p>
               比较直连接口、内嵌与伴随来源。旧版未留指纹的曲目无法追溯正文或时间轴差异。
@@ -206,19 +312,18 @@ export function Insights({
                       {r.statuses.map((v, i) => (
                         <td key={i}>{v}</td>
                       ))}
-                      <td>{r.flags.join(" · ")}</td>
+                      <td>{r.flags.join("　")}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
-          </Panel>
-        </>
+            {pagination}
+          </details>
+        </Panel>
       ) : mode === "sequences" ? (
         <Panel title="曲序可信度检查">
-          <p>
-            按专辑与碟号检查搜索轨号。缺少官方曲序或版本信息时需人工核对，手工输入只在本页核对，不保存或改写轨号。
-          </p>
+          <p>正式轨号仅供本页核对，不保存。</p>
           <div className="lib-scroll">
             <table>
               <thead>
@@ -269,7 +374,7 @@ export function Insights({
                           ? "与搜索相符"
                           : "需复核")}
                     </td>
-                    <td>{r.flags.join(" · ")}</td>
+                    <td>{r.flags.join("　")}</td>
                   </tr>
                 ))}
               </tbody>
@@ -279,7 +384,7 @@ export function Insights({
       ) : (
         <Panel
           title={
-            "可复用候选 · " +
+            "可复用候选　" +
             data.total +
             " 首 / " +
             (data as Summary & { albums: number }).albums +
@@ -292,7 +397,7 @@ export function Insights({
           {data.rows.map((r) => (
             <div key={r.sid} className="lib-task">
               <strong>
-                {r.name} · {r.sid} · {r.count > 1 ? "多图待复核" : "候选"}
+                {r.name}　{r.sid}　{r.count > 1 ? "多图待复核" : "候选"}
               </strong>
               <div className="lib-bar">
                 {r.samples.map(([id, image], i) => (
@@ -306,19 +411,7 @@ export function Insights({
           ))}
         </Panel>
       )}
-      <div className="lib-bar">
-        <Button disabled={!page} variant="outline" onClick={() => P(page - 1)}>
-          上一页
-        </Button>
-        第 {page + 1} 页 · {count || 0} 首
-        <Button
-          disabled={!count || (page + 1) * limit >= count}
-          variant="outline"
-          onClick={() => P(page + 1)}
-        >
-          下一页
-        </Button>
-      </div>
+      {mode !== "insights" && pagination}
     </>
   );
 }
