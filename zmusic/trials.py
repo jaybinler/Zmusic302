@@ -8,7 +8,7 @@ import time
 
 import httpx
 
-from . import acoustid, album_match, fingerprint, health, validation
+from . import acoustid, album_match, fingerprint, health, trial_resources, validation
 from .recognition import classify
 from .recognition import unique_ids as _ids
 from .settings import Failure
@@ -114,9 +114,15 @@ class Trials:
         self.job = None
         self.current = None
         self.uses_ac = False
+        self.resource_lock = asyncio.Lock()
 
     async def execute(self, cmd):
         """回放只读本地快照，采集和恢复必须显式触发。"""
+        if cmd.action == "resources":
+            if self.resource_lock.locked():
+                raise Failure(409, "busy")
+            async with self.resource_lock:
+                return await trial_resources.fetch(self, cmd)
         if cmd.action in (
             "status",
             "check",

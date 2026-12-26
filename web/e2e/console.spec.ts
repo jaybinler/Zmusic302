@@ -321,6 +321,10 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await expect(page.getByText(/原任务采集统计/)).toBeVisible();
     await expect(page.getByText(/实际写入 0 项/)).toBeVisible();
     await expect(page.getByText(/跨发行碟号待复核/)).toBeVisible();
+    await page.getByText(/与 v0.4.14 算法对照/).click();
+    await page.getByRole("button", { name: /资源待补取 · 0 首/ }).click();
+    await expect(page.getByText(/当前筛选没有匹配歌曲/)).toBeVisible();
+    await page.getByRole("button", { name: "显示全部", exact: true }).click();
     await page.getByText("未采纳原因 · 按字段统计").click();
     await page.getByLabel("验证结果筛选").selectOption("碟号待复核");
     await expect(page.locator(".trial-item")).toHaveCount(0);
@@ -330,6 +334,41 @@ runpy.run_module("zmusic", run_name="__main__")`,
       .locator(".trial")
       .filter({ hasText: "固定样本" })
       .screenshot({ path: info.outputPath("validation.png") });
+    // 使用合成任务检查补取授权，真实平台不会收到请求。
+    let attempts = 0;
+    await page.route("**/api/validation", async (route) => {
+      const body = route.request().postDataJSON();
+      if (body.action === "resources") {
+        attempts++;
+        expect(body.consent).toBe(true);
+        expect(body.resource_source).toBe("qq");
+        expect(body.track).toBeTruthy();
+        await route.fulfill({
+          status: 503,
+          json: { error: "source_unavailable" },
+        });
+        return;
+      }
+      const response = await route.fetch();
+      const json = await response.json();
+      if (body.action === "view") {
+        json.state = "完成";
+        json.items[0].diagnostic.resourcePending = ["lyrics"];
+        json.items[0].diagnostic.resourceSource = "qq";
+      }
+      await route.fulfill({ response, json });
+    });
+    await button("离线回放").click();
+    const authorize = page.getByRole("button", { name: /授权补取.*qq/ });
+    page.once("dialog", (d) => d.dismiss());
+    await authorize.click();
+    await expect(authorize).toBeEnabled();
+    expect(attempts).toBe(0);
+    page.once("dialog", (d) => d.accept());
+    await authorize.click();
+    await expect(receipt).toContainText("补取失败");
+    expect(attempts).toBe(1);
+    await page.unroute("**/api/validation");
     await page.getByText("音频指纹与专辑验证").click();
     await page.getByText(/查看本批次写入统计/).click();
     const summary = await page

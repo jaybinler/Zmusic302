@@ -16,6 +16,13 @@ type Item = {
     recordings: number;
     releases: number;
     hints: Values;
+    tags?: string[];
+    alias?: string;
+    support?: string[];
+    previous: Values;
+    delta: { added: string[]; lost: string[]; changed: string[] };
+    resourcePending?: string[];
+    resourceSource?: string;
     summaryTrack?: string;
     trackSource?: string;
   };
@@ -34,6 +41,9 @@ type Item = {
     exceptions?: Values;
     trackPolicy?: string;
     weakTracks?: number;
+    combined?: string;
+    combinedAccepted?: boolean;
+    offset?: string;
     error?: string;
     score?: number;
   }[];
@@ -57,6 +67,7 @@ type Item = {
 };
 type Summary = {
   algorithm: string;
+  tags: Record<string, number>;
   fieldReasons: Record<string, number>;
   count: number;
   writes: number;
@@ -86,7 +97,20 @@ function candidateChanges(before: Result, after: Result) {
     ? "与上次显示相比，候选字段变化 " + count + " 项"
     : "候选字段与上次显示一致";
 }
-const steps = ["A · 旧版", "B · 专辑", "C · 标识", "D · 指纹"];
+const steps = ["A · 旧版", "B · 专辑", "C · 标识", "D · 指纹与交叉核对"];
+const checks = [
+  "多来源一致候选",
+  "多发行字段一致",
+  "歌手别名待验证",
+  "整专轨号异常",
+  "整专时长系统性偏差",
+  "有候选但证据不足",
+  "资源待补取",
+];
+function deltaKeys(i: Item) {
+  const { added, lost, changed } = i.diagnostic.delta;
+  return [...added, ...lost, ...changed];
+}
 function download(data: unknown, name: string) {
   const link = document.createElement("a");
   link.href = URL.createObjectURL(
@@ -209,9 +233,64 @@ export function Validation({
       .map(([k, v]) => label(k) + " " + v)
       .join(" · ");
   const stats = view?.report.stats || {};
+  async function fetchResource(i: Item) {
+    const source = i.diagnostic.resourceSource;
+    const targets = i.diagnostic.resourcePending;
+    if (
+      !targets ||
+      !source ||
+      !confirm(
+        "授权向 " +
+          source +
+          " 发送《" +
+          i.local.title +
+          "》的平台标识，联网读取一次详情并检查" +
+          targets.map(label).join("、") +
+          "？仅在验证任务保存校验摘要，不写入歌曲。",
+      )
+    )
+      return;
+    const id = ++request.current;
+    setReceipt({
+      state: "busy",
+      text: "正在补取《" + i.local.title + "》的资源…",
+    });
+    try {
+      const next: Result = await call("resources", {
+        track: i.track,
+        consent: true,
+        resource_source: source,
+      });
+      if (id !== request.current) return;
+      V(next);
+      const result = next.items.find((x) => x.track === i.track);
+      const count = targets.filter((k) => result?.stages[3].values[k]).length;
+      setReceipt({
+        state: "done",
+        text:
+          "《" +
+          i.local.title +
+          "》补取完成，" +
+          count +
+          " / " +
+          targets.length +
+          " 项通过校验。未写入歌曲。",
+      });
+      if (filter === "资源待补取") F("全部");
+    } catch (e) {
+      if (id !== request.current) return;
+      setReceipt({
+        state: "error",
+        text: "补取失败，保留上次结果。" + String(e),
+      });
+      throw e;
+    }
+  }
   const filtered = view?.items.filter(
     (i) =>
       filter === "全部" ||
+      i.diagnostic.tags?.includes(filter) ||
+      (filter === "本版候选变化" && deltaKeys(i).length > 0) ||
       (filter === "碟号待复核" && !!i.diagnostic.hints.discNumber) ||
       (filter === "轨号来源差异" && !!i.diagnostic.summaryTrack) ||
       (filter === "新增可靠候选"
@@ -272,7 +351,11 @@ export function Validation({
           </select>
         )}
         {view && (
-          <Button variant="outline" disabled={running} job={() => replay(view)}>
+          <Button
+            variant="outline"
+            disabled={running || replaying}
+            job={() => replay(view)}
+          >
             离线回放
           </Button>
         )}
@@ -401,6 +484,28 @@ export function Validation({
             项（未计入可靠候选） · 轨号来源差异 {stats.trackDifferences || 0} 首
           </p>
           <details>
+            <summary>
+              与 v0.4.14 算法对照 · 新增 {stats.deltaAdded || 0} · 减少{" "}
+              {stats.deltaLost || 0} · 改值 {stats.deltaChanged || 0}
+            </summary>
+            <p>
+              同一批原始证据重算。D 阶段中指纹新增 {stats.fingerprintAdded || 0}{" "}
+              项，交叉核对及授权补取新增 {stats.supplement || 0} 项。已补取{" "}
+              {stats.resourceQueries || 0} 首。
+            </p>
+            <div className="trial-actions">
+              {["本版候选变化", ...checks].map((name) => (
+                <Button key={name} variant="outline" onClick={() => F(name)}>
+                  {name} ·{" "}
+                  {name === "本版候选变化"
+                    ? view.items.filter((i) => deltaKeys(i).length).length
+                    : view.report.tags[name] || 0}{" "}
+                  首
+                </Button>
+              ))}
+            </div>
+          </details>
+          <details>
             <summary>未采纳原因 · 按字段统计</summary>
             <ul>
               {Object.entries(view.report.fieldReasons)
@@ -473,6 +578,8 @@ export function Validation({
                   "仍需复核",
                   "碟号待复核",
                   "轨号来源差异",
+                  "本版候选变化",
+                  ...checks,
                   "错配",
                   ...view.items.map((i) => i.status),
                 ]),
@@ -481,6 +588,14 @@ export function Validation({
               ))}
             </select>
           </div>
+          {filtered?.length === 0 && (
+            <p>
+              当前筛选没有匹配歌曲。
+              <Button variant="outline" onClick={() => F("全部")}>
+                显示全部
+              </Button>
+            </p>
+          )}
           {filtered?.map((i) => (
             <div className="trial-item" key={i.track}>
               {view.state === "已固定" && (
@@ -503,6 +618,33 @@ export function Validation({
                   {i.gained.length} 项 {i.verdict}
                 </summary>
                 <p>本地 · {show(i.local)}</p>
+                {i.diagnostic.tags?.length ? (
+                  <p>{i.diagnostic.tags.join(" · ")}</p>
+                ) : null}
+                {deltaKeys(i).map((k) => (
+                  <p key={k}>
+                    <strong>{label(k)}</strong>　
+                    {i.diagnostic.previous[k] || "无候选"} →{" "}
+                    {i.stages[3].values[k] || "无候选"} ·{" "}
+                    {i.stages[3].sources[k] || i.stages[3].reasons[k]}
+                  </p>
+                ))}
+                {i.diagnostic.alias && <p>{i.diagnostic.alias}</p>}
+                {i.diagnostic.support && (
+                  <p>
+                    同专辑、同年、同轨佐证 · {i.diagnostic.support.join("、")}
+                  </p>
+                )}
+                {view.state === "完成" && i.diagnostic.resourcePending && (
+                  <Button
+                    variant="outline"
+                    disabled={replaying}
+                    job={() => fetchResource(i)}
+                  >
+                    授权补取{i.diagnostic.resourcePending.map(label).join("、")}{" "}
+                    · {i.diagnostic.resourceSource}
+                  </Button>
+                )}
                 <p>
                   匹配录音 {i.diagnostic.recordings} 个 · 可比发行{" "}
                   {i.diagnostic.releases} 个
@@ -533,6 +675,21 @@ export function Validation({
                       ? " · 摘要轨号冲突 " + a.weakTracks + " 首 "
                       : ""}
                     {a.trackPolicy}
+                    {a.combined && (
+                      <>
+                        <br />
+                        {a.combined} ·{" "}
+                        {a.combinedAccepted
+                          ? "通过整专校验"
+                          : "仅诊断，缺少独立快照"}
+                      </>
+                    )}
+                    {a.offset && (
+                      <>
+                        <br />
+                        {a.offset}
+                      </>
+                    )}
                   </p>
                 ))}
                 {i.stages.map((s, n) => (

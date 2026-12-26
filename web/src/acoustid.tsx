@@ -380,7 +380,7 @@ export function AcoustID() {
               <dt>名称</dt>
               <dd>ZMusic302</dd>
               <dt>版本</dt>
-              <dd>0.4.15</dd>
+              <dd>0.4.16</dd>
               <dt>网站</dt>
               <dd>https://github.com/jaybinler/Zmusic302</dd>
             </dl>

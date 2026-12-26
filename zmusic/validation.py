@@ -18,6 +18,7 @@ from . import (
     rescore,
     rules,
 )
+from . import validation_evidence as proof
 from .settings import Failure, Model
 from .storage import digest
 
@@ -55,6 +56,7 @@ class Request(Model):
         "package",
         "judge",
         "progress",
+        "resources",
     ]
     scope: str = Field(default="", pattern=r"^[0-9a-f]{0,64}$")
     batch: int = Field(default=0, ge=0)
@@ -65,6 +67,7 @@ class Request(Model):
     ids: bool = False
     fingerprint: bool = False
     consent: bool = False
+    resource_source: str = Field(default="", max_length=24)
     seconds: int = Field(default=120, ge=15, le=120)
     mib: int = Field(default=32, ge=1, le=32)
     track: int = 0
@@ -332,13 +335,15 @@ def album_evidence(songs, record, snapshots=None):
         notes = {"source": items[0]["source"], "release": items[0]["id"]}
         for t, r in album_match.compare(songs, items, legacy=True).items():
             old[t].append(r)
-        for t, r in _album_rows(songs, items, snapshots or {}, notes).items():
+        original = _album_rows(songs, items, snapshots or {}, notes)
+        combined = proof.inspect_album(songs, items, snapshots or {}, notes)
+        for t, r in (combined or original).items():
             new[t].append(r)
         log.append(notes)
     return old, new, log
 
 
-def evaluate(sample, result, album):
+def evaluate(sample, result, album, *, baseline=False):
     """四次纯函数评估。未确定的发行版只展示，不参与发行字段决策。"""
     local = sample["local"]
     tid = str(sample["track"])
@@ -418,6 +423,18 @@ def evaluate(sample, result, album):
             )
         )
         previous = values
+    original_values = dict(previous)
+    if not baseline and result.get("status") != "未选中" and not result.get("pending"):
+        proof.supplement(sample, result, initial, fp, diagnostic, stages[-1], log)
+        final = stages[-1]
+        earlier = stages[-2]["values"]
+        final["added"] = sorted(previous.keys() - earlier.keys())
+        final["lost"] = sorted(earlier.keys() - previous.keys())
+        final["conflicts"] = sorted(
+            (set(final["conflicts"]) - diagnostic["supplement"].keys())
+            | {k for k in previous.keys() & earlier.keys() if previous[k] != earlier[k]}
+        )
+    diagnostic["previous"] = original_values
     diagnostic["hints"] = {
         k: v for k, v in diagnostic["hints"].items() if k not in previous
     }
@@ -467,6 +484,17 @@ def replay(samples, albums, checks=None):
         if entry["result"].get("status") != "未选中":
             snapshots[s["album"]][str(s["track"])] = s["local"]
     groups = {k: album_evidence(**v, snapshots=snapshots[k]) for k, v in albums.items()}
+    prior = {}
+    for key, (old, _, log) in groups.items():
+        if any(row.get("combinedAccepted") for row in log):
+            rows = defaultdict(list)
+            for release in albums[key]["record"].get("items", []):
+                if release:
+                    for t, r in _album_rows(
+                        albums[key]["songs"], release, snapshots[key], {}
+                    ).items():
+                        rows[t].append(r)
+            prior[key] = (old, rows, log)
     data = []
     stats = Counter()
     steps = [Counter() for _ in range(4)]
@@ -478,6 +506,23 @@ def replay(samples, albums, checks=None):
             groups.get(sample["album"], (defaultdict(list), defaultdict(list), [])),
         )
         verdict = (checks or {}).get(sample["track"], "未核对")
+        diag = item["diagnostic"]
+        if sample["album"] in prior:
+            diag["previous"] = evaluate(
+                sample, entry["result"], prior[sample["album"]], baseline=True
+            )["stages"][-1]["values"]
+        before = diag["previous"]
+        after = item["stages"][-1]["values"]
+        diag["delta"] = {
+            "added": sorted(after.keys() - before.keys()),
+            "lost": sorted(before.keys() - after.keys()),
+            "changed": sorted(
+                k for k in after.keys() & before.keys() if before[k] != after[k]
+            ),
+        }
+        stats.update(
+            {"delta" + k.title(): len(fields) for k, fields in diag["delta"].items()}
+        )
         summary = (
             albums.get(sample["album"], {})
             .get("songs", {})
@@ -495,6 +540,11 @@ def replay(samples, albums, checks=None):
             missing=len(item["targets"]),
             gained=len(item["gained"]),
             hints=len(item["diagnostic"]["hints"]),
+            resourcePending=int(bool(diag.get("resourcePending"))),
+            resourceQueries=int(bool(entry["result"].get("resourceProof"))),
+            supplement=len(
+                diag.get("supplement", {}).keys() & set(item["stages"][-1]["added"])
+            ),
             trackDifferences=int("summaryTrack" in item["diagnostic"]),
             review=len(item["stages"][-1]["reasons"]),
             checked=int(verdict != "未核对"),
@@ -524,11 +574,12 @@ def replay(samples, albums, checks=None):
         for entry in samples
     ):
         rates["新增可靠候选"][2] = None
-    stats["fingerprintAdded"] = steps[3]["added"]
+    stats["fingerprintAdded"] = steps[3]["added"] - stats["supplement"]
     stats["identifierAdded"] = steps[2]["added"]
     stats["albumAdded"] = steps[1]["added"]
     report = dict(
-        algorithm="0.4.14",
+        algorithm="0.4.16",
+        tags=Counter(tag for x in data for tag in x["diagnostic"].get("tags", [])),
         fieldReasons=Counter(
             reason for x in data for reason in x["stages"][-1]["reasons"].values()
         ),

@@ -69,7 +69,7 @@ function Access({ setup, done }: { setup: boolean; done: () => void }) {
             </i>
           </div>
           <footer>
-            极音乐助手 <span>v0.4.15</span>
+            极音乐助手 <span>v0.4.16</span>
           </footer>
         </aside>
         <form
