@@ -321,7 +321,9 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await expect(page.getByText(/原任务采集统计/)).toBeVisible();
     await expect(page.getByText(/实际写入 0 项/)).toBeVisible();
     await expect(page.getByText(/跨发行碟号待复核/)).toBeVisible();
-    await page.getByText(/与 v0.4.17 算法对照/).click();
+    await page.getByText(/与 v0.4.18 算法对照/).click();
+    await expect(page.getByText(/仅目录 · 候选/)).toBeVisible();
+    await expect(page.getByText(/联合结果对比 v0.4.18/)).toBeVisible();
     await expect(page.getByText(/与 v0.4.16 算法对照/)).toBeVisible();
     await expect(page.getByText(/与 v0.4.14 算法对照/)).toBeVisible();
     await expect(page.getByText(/同专快照 .*贡献/)).toBeVisible();

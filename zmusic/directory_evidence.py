@@ -59,12 +59,12 @@ def parse(relative, local, scope, root):
         return {"error": "路径格式无效"}
     folders = list(relative[:-1])
     stem, sep, ext = relative[-1].rpartition(".")
-    if (
-        not sep
-        or not re.fullmatch(r"[A-Za-z0-9]{1,8}", ext)
-        or not (title := _name(stem))
-    ):
-        return {"error": "文件名不可解析"}
+    if not sep or not re.fullmatch(r"[A-Za-z0-9]{1,8}", ext):
+        return {"error": "文件扩展名缺失或无效"}
+    # 仅处理结尾的中文问号，保留查询参数及敏感片段拦截。
+    title = _name(stem.removesuffix("？"))
+    if not title:
+        return {"error": "文件名为空、过长或含受限片段"}
     result = {
         "root": digest(scope, root),
         "folder": digest(scope, root, folders),
@@ -124,8 +124,8 @@ def parse(relative, local, scope, root):
     if sep:
         if matches(a):
             title = b
-        elif matches(b):
-            title = a
+        elif matches(title.rpartition(" - ")[2]):
+            title = title.rpartition(" - ")[0]
     result["title"] = title.strip()
     return result
 

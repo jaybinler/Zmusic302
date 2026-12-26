@@ -37,27 +37,14 @@ def _prepare(db, cmd):
     snap = enrichment.snapshot(db, cmd.scope, sample["sid"])
     if snap["track"] != cmd.track:
         raise Failure(409, "selection_changed")
-    # 同专其他快照也影响整专决策，必须与页面的上下文一致。
-    album = sample["album"]
-    peers = [dict(sample=sample, result=result)]
-    groups = {}
-    if album:
-        group = db.execute(
-            "SELECT songs,result FROM trial_albums WHERE trial=? AND album=?",
-            (cmd.trial, album),
-        ).fetchone()
-        if group:
-            groups[album] = dict(
-                songs=json.loads(group[0]), record=json.loads(group[1] or "{}")
-            )
-            peers.extend(
-                dict(sample=json.loads(raw), result=json.loads(saved or "{}"))
-                for raw, saved in db.execute(
-                    "SELECT sample,result FROM trial_items WHERE trial=? AND track!=? AND json_extract(sample,'$.album')=?",
-                    (cmd.trial, cmd.track, album),
-                )
-            )
-    view = validation.replay(peers, groups)["items"][0]
+    # 同目录可能跨专辑，按页面使用的整批证据重新验证，避免漏掉混合目录。
+    view = next(
+        i
+        for i in validation._run(**validation.package(db, cmd))["items"]
+        if i["track"] == cmd.track
+    )
+    if view["diagnostic"].get("labelReview"):
+        raise Failure(409, "selection_changed")
     fields = set(view["diagnostic"].get("resourcePending", []))
     protected = (
         set(snap["local"]["manual"])

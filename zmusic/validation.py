@@ -3,6 +3,7 @@
 import json
 import re
 from collections import Counter, defaultdict
+from copy import deepcopy
 from typing import Literal
 
 from pydantic import Field
@@ -542,7 +543,9 @@ def _version_metrics(item, stats):
     for k in reasons.keys() & rescore.RESOURCE:
         cause = reasons[k]
         reason = (
-            "可授权补取"
+            "标签待核对"
+            if diag.get("labelReview")
+            else "可授权补取"
             if k in diag.get("resourcePending", [])
             else "无字段候选"
             if cause == "无字段候选"
@@ -555,8 +558,23 @@ def _version_metrics(item, stats):
         diag.setdefault("resourceReasons", {})[k] = reason
 
 
-def replay(samples, albums, checks=None):
+def _protect(entry):
+    sample = entry["sample"]
+    blocked = set(entry["result"].get("directory", {}).get("blocked", [])) & set(
+        sample["targets"]
+    )
+    if not blocked:
+        return entry
+    local = sample["local"]
+    guarded = dict(local, manual=sorted(set(local["manual"]) | blocked))
+    reuse = {k: v for k, v in sample["reuse"].items() if k not in blocked}
+    return dict(entry, sample=dict(sample, local=guarded, reuse=reuse))
+
+
+def _run(samples, albums, checks=None, *, legacy=False):
     """从本地证据包重算全部指标；分母为零保持未验证。"""
+    if not legacy:
+        samples = [_protect(entry) for entry in samples]
     snapshots = defaultdict(dict)
     for entry in samples:
         s = entry["sample"]
@@ -641,9 +659,21 @@ def replay(samples, albums, checks=None):
             else []
         )
         data.append(item)
+    shadows = []
+    if supplemental and not legacy:
+        for entry, item in zip(samples, data):
+            s = entry["sample"]
+            key = s["album"]
+            shadows.append(
+                evaluate(s, entry["result"], supplemental[key])
+                if key in supplemental
+                else deepcopy(item)
+            )
+        trial_consensus.common_fields(samples, albums, shadows)
+        trial_consensus.covers(samples, shadows)
     trial_consensus.common_fields(samples, albums, data)
     trial_consensus.covers(samples, data)
-    for entry, item in zip(samples, data):
+    for index, (entry, item) in enumerate(zip(samples, data)):
         s = entry["sample"]
         key = s["album"]
         diag = item["diagnostic"]
@@ -654,7 +684,11 @@ def replay(samples, albums, checks=None):
             diag["peerReason"] = ev.get("reason", "旧版快照")
             diag["peerMembers"] = ev.get("members", {})
         if key in supplemental and "supplement" in diag:
-            shadow = evaluate(s, entry["result"], supplemental[key])
+            shadow = (
+                shadows[index]
+                if shadows
+                else evaluate(s, entry["result"], supplemental[key])
+            )
             proposed = shadow["stages"][-1]["values"]
             if not original.items() <= proposed.items():
                 diag["peerReason"] = "候选减少或改值，已隔离"
@@ -671,7 +705,9 @@ def replay(samples, albums, checks=None):
                         kind="peerAdded",
                     )
     trial_consensus.common_fields(samples, albums, data, grouped=True)
-    directory_reasons = directory_match.apply(samples, albums, data, active, stats)
+    directory_reasons = directory_match.apply(
+        samples, albums, data, active, stats, legacy=legacy
+    )
     peer_summary = trial_peers.diagnostics(albums, stats)
     for entry, item in zip(samples, data):
         sample = entry["sample"]
@@ -748,7 +784,7 @@ def replay(samples, albums, checks=None):
     stats["identifierAdded"] = steps[2]["added"]
     stats["albumAdded"] = steps[1]["added"]
     report = dict(
-        algorithm="0.4.18",
+        algorithm="0.4.18" if legacy else "0.4.19",
         peerSummary=peer_summary,
         directoryReasons=directory_reasons,
         resourceReasons=Counter(
@@ -770,6 +806,105 @@ def replay(samples, albums, checks=None):
         strata=Counter(x["reason"] for x in data),
     )
     return dict(report=report, items=data)
+
+
+def _diff(before, after):
+    return dict(
+        added=sorted(after.keys() - before.keys()),
+        lost=sorted(before.keys() - after.keys()),
+        changed=sorted(
+            k for k in before.keys() & after.keys() if before[k] != after[k]
+        ),
+    )
+
+
+def replay(samples, albums, checks=None):
+    """按同一冻结输入独立计算四个组合。历史分支只提供对照，不参与候选选择。"""
+    bare = (
+        [
+            dict(e, result={k: v for k, v in e["result"].items() if k != "directory"})
+            for e in samples
+        ]
+        if any("directory" in e["result"] for e in samples)
+        else samples
+    )
+    plain = (
+        {
+            key: dict(
+                g, record={k: v for k, v in g["record"].items() if k != "peerEvidence"}
+            )
+            for key, g in albums.items()
+        }
+        if any("peerEvidence" in g["record"] for g in albums.values())
+        else albums
+    )
+    cache = {}
+
+    def branch(rows, groups, legacy=False):
+        if bare is samples and plain is albums:
+            legacy = False
+        key = (rows is samples, groups is albums, legacy)
+        if key not in cache:
+            cache[key] = _run(rows, groups, checks, legacy=legacy)
+        return cache[key]
+
+    joint = branch(samples, albums)
+    report = joint["report"]
+    runs = {
+        "原始": branch(bare, plain),
+        "仅目录": branch(samples, plain),
+        "仅同专": branch(bare, albums),
+        "联合": joint,
+    }
+
+    def fields(run):
+        return {
+            (i, k): v
+            for i, item in enumerate(run["items"])
+            for k, v in item["stages"][-1]["values"].items()
+        }
+
+    def counts(a, b):
+        return {k: len(v) for k, v in _diff(a, b).items()}
+
+    maps = {k: fields(run) for k, run in runs.items()}
+    report["combinations"] = {
+        k: dict(values=len(m), **counts(maps["原始"], m)) for k, m in maps.items()
+    }
+    old = branch(samples, albums, True)
+    report["delta418"] = counts(fields(old), maps["联合"])
+    reference = fields(branch(samples, plain, True))
+    report["directory418"] = dict(
+        values=len(reference), **counts(reference, maps["联合"])
+    )
+    for i, item in enumerate(joint["items"]):
+        diag = item["diagnostic"]
+        tags = diag.setdefault("tags", [])
+        if "本版新增或调整" in tags:
+            tags.remove("本版新增或调整")
+        diag["v418"] = old["items"][i]["stages"][-1]["values"].copy()
+        current = item["stages"][-1]["values"]
+        diag["changes418"] = sorted(
+            k for keys in _diff(diag["v418"], current).values() for k in keys
+        )
+        if diag["changes418"]:
+            tags.append("本版新增或调整")
+        differences = {}
+        for name in ("仅目录", "仅同专"):
+            stage = runs[name]["items"][i]["stages"][-1]
+            diff = _diff(stage["values"], current)
+            if diff["lost"] or diff["changed"]:
+                differences[name] = {
+                    k: stage["sources"].get(k, "未知")
+                    for k in diff["lost"] + diff["changed"]
+                }
+        if differences:
+            diag["interaction"] = differences
+            tags.append("联合减少或改值")
+    report["tags"] = Counter(
+        tag for item in joint["items"] for tag in item["diagnostic"]["tags"]
+    )
+    return joint
 
 
 def job(db, cmd):

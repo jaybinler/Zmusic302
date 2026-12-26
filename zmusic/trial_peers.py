@@ -66,9 +66,21 @@ def _member(db, cmd, album, song, member, identities):
         return None, "曲目身份或时长冲突"
     if blocked.intersection(fields):
         peer["manual"] = sorted(blocked.intersection(fields))
+        peer["protection"] = {k: _origin(snap, k) for k in peer["manual"]}
     if "track" in blocked or "discNumber" in blocked:
         return peer, "碟轨受保护"
     return peer, "部分字段排除" if peer.get("manual") else "可用"
+
+
+def _origin(snap, key):
+    origin = snap["origins"].get(key, "")
+    if key in snap["locked"]:
+        return "锁定"
+    if origin in ("内部修正", "内部确认"):
+        return origin
+    if origin.startswith("自动"):
+        return "自动补全"
+    return "人工" if key in snap["local"]["manual"] else "其他来源"
 
 
 def capture(db, cmd, state):
@@ -146,9 +158,19 @@ def diagnostics(albums, stats):
     """汇总分组与成员状态，导出汇总不包含歌名和路径。"""
     groups = Counter()
     members = Counter()
+    excluded = Counter()
     for group in albums.values():
         ev = group["record"].get("peerEvidence", {})
         groups[ev.get("reason", "旧版快照" if ev else "未采集或旧包无记录")] += 1
         members.update(ev.get("members", {}).values())
         stats["peerStored"] += len(ev.get("songs", {}))
-    return dict(groups=groups, members=members)
+        for peer in ev.get("songs", {}).values():
+            for key in peer.get("manual", []):
+                reason = peer.get("protection", {}).get(key)
+                excluded[
+                    reason
+                    if reason
+                    in {"锁定", "内部修正", "内部确认", "自动补全", "人工", "其他来源"}
+                    else "旧包未知"
+                ] += 1
+    return dict(groups=groups, members=members, excluded=excluded)

@@ -27,6 +27,10 @@ type Item = {
     structure?: string;
     changes?: string[];
     v416?: Values;
+    labelReview?: string;
+    interaction?: Record<string, Values>;
+    v418?: Values;
+    changes418?: string[];
     v417?: Values;
     changes417?: string[];
     directory?: Values;
@@ -78,12 +82,22 @@ type Item = {
     isrcs?: string[];
   }[];
 };
+type Comparison = {
+  values: number;
+  added: number;
+  lost: number;
+  changed: number;
+};
 type Summary = {
+  combinations?: Record<string, Comparison>;
+  directory418?: Comparison;
+  delta418?: Omit<Comparison, "values">;
   algorithm: string;
   tags: Record<string, number>;
   fieldReasons: Record<string, number>;
   resourceReasons?: Record<string, number>;
   peerSummary?: {
+    excluded?: Record<string, number>;
     groups: Record<string, number>;
     members: Record<string, number>;
   };
@@ -120,6 +134,11 @@ const steps = ["A · 旧版", "B · 专辑", "C · 标识", "D · 指纹与交�
 const checks = [
   "本版新增或调整",
   "目录贡献",
+  "联合减少或改值",
+  "疑似原始标签错误",
+  "目录一致无新增",
+  "目录证据冲突",
+  "目录证据不足",
   "目录待核对",
   "发行分组贡献",
   "碟轨映射贡献",
@@ -622,6 +641,7 @@ export function Validation({
               完整路径解析 {stats.directoryCount || 0} 首
             </summary>
             <p>专辑分组 · {counts(view.report.peerSummary?.groups)}</p>
+            <p>邻曲排除字段 · {counts(view.report.peerSummary?.excluded)}</p>
             <p>同专成员 · {counts(view.report.peerSummary?.members)}</p>
             <p>
               快照结果隔离 {stats.peerConflict || 0} 首 ·
@@ -636,9 +656,29 @@ export function Validation({
           </details>
           <details>
             <summary>
+              与 v0.4.18 算法对照 · 新增 {view.report.delta418?.added || 0} ·
+              减少 {view.report.delta418?.lost || 0} · 改值{" "}
+              {view.report.delta418?.changed || 0}
+            </summary>
+            <p>同批证据独立重算，增减和改值均相对原始组。</p>
+            {Object.entries(view.report.combinations || {}).map(([name, c]) => (
+              <p key={name}>
+                {name} · 候选 {c.values} 项 · 新增 {c.added} · 减少 {c.lost} ·
+                改值 {c.changed}
+              </p>
+            ))}
+            {view.report.directory418 && (
+              <p>
+                联合结果对比 v0.4.18 仅目录组（{view.report.directory418.values}{" "}
+                项） · 新增 {view.report.directory418.added} · 减少{" "}
+                {view.report.directory418.lost} · 改值{" "}
+                {view.report.directory418.changed}
+              </p>
+            )}
+            <p>
               与 v0.4.17 算法对照 · 新增 {stats.added417 || 0} · 减少{" "}
               {stats.lost417 || 0} · 改值 {stats.changed417 || 0}
-            </summary>
+            </p>
             <p>
               目录贡献 {stats.directoryAdded || 0} 项 · 发行分组{" "}
               {stats.grouped || 0} 项 · 碟轨映射 {stats.layout || 0} 项
@@ -836,6 +876,33 @@ export function Validation({
                     )}
                   </>
                 )}
+                {i.diagnostic.labelReview && (
+                  <p role="note">
+                    <strong>疑似原始标签错误</strong> ·{" "}
+                    {i.diagnostic.labelReview}。下方人工核对仅记录整首判断。
+                  </p>
+                )}
+                {Object.entries(i.diagnostic.interaction || {}).map(
+                  ([branch, values]) => (
+                    <p key={branch}>
+                      {branch}与联合结果有差异 ·{" "}
+                      {Object.entries(values)
+                        .map(
+                          ([field, source]) =>
+                            label(field) + "（" + source + "）",
+                        )
+                        .join("、")}
+                    </p>
+                  ),
+                )}
+                {(i.diagnostic.changes418 || []).map((k) => (
+                  <p key={"v418" + k}>
+                    相对 v0.4.18 · {label(k)}　
+                    {i.diagnostic.v418?.[k] || "无候选"} →{" "}
+                    {i.stages[3].values[k] || "无候选"} ·{" "}
+                    {i.stages[3].sources[k] || i.stages[3].reasons[k]}
+                  </p>
+                ))}
                 {(i.diagnostic.changes417 || []).map((k) => (
                   <p key={"v417" + k}>
                     相对 v0.4.17 · {label(k)}　

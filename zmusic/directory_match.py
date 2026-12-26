@@ -3,7 +3,7 @@
 import re
 from collections import Counter, defaultdict
 
-from . import album_match, domestic, recognition, rescore, rules
+from . import album_inheritance, album_match, domestic, recognition, rescore, rules
 from . import directory_evidence as paths
 from .trial_consensus import _add
 from .validation_evidence import _position, _same, _usable
@@ -110,7 +110,7 @@ def _disc(sample, result, item, group):
     )
 
 
-def _aligned(group, tid, snapshots):
+def _aligned(group, tid, snapshots, legacy=False):
     # 只在整组唯一映射时评估摘要轨号。真实碟轨及人工保护不可移除。
     songs = group["songs"]
     if len(songs) < 3 or tid not in songs:
@@ -118,13 +118,15 @@ def _aligned(group, tid, snapshots):
     test = {}
     for t, s in songs.items():
         snap = snapshots.get(t, {})
-        if set(snap.get("manual", [])) & {"discNumber", "track"}:
+        if legacy and set(snap.get("manual", [])) & {"discNumber", "track"}:
             return
         test[t] = dict(s, title=recognition.album_title(s["title"]))
         if not snap.get("track"):
             test[t].pop("track", None)
         for k in ("track", "discNumber", "year", "albumArtist"):
-            if snap.get(k):
+            if not legacy and k in snap.get("manual", []):
+                test[t].pop(k, None)
+            elif snap.get(k):
                 test[t][k] = snap[k]
     for release in group["record"].get("items", []):
         if not release:
@@ -141,7 +143,9 @@ def _aligned(group, tid, snapshots):
         uncertain = [
             t
             for t, s in songs.items()
-            if s.get("track") and not snapshots.get(t, {}).get("track")
+            if s.get("track")
+            and not snapshots.get(t, {}).get("track")
+            and (legacy or "track" not in snapshots.get(t, {}).get("manual", []))
         ]
         conflicts = sum(not _same("track", songs[t], hits[t]) for t in uncertain)
         if conflicts and (len(uncertain) < 3 or conflicts < 0.8 * len(uncertain)):
@@ -164,6 +168,10 @@ def _title_note(local, rows):
     )
     if a and a == b:
         return "冠词、重音或标点差异，需核对录音与署名"
+    if any(re.search(r"\d{1,2}[:：]\d{2}", s) for s in (title, other)) and re.search(
+        r"[一二三四五六七八九十]+[点點]", title + other
+    ):
+        return "数字与中文时间写法可能不同，需核对同专曲序与时长"
     if len(b) >= 4 and a.startswith(b) and re.search("[一-龥]", title):
         return "疑似双语副题，需核对同专辑曲序"
     return "曲名差异，核对文件身份与标签"
@@ -255,7 +263,7 @@ def _resources(sample, result, item, rows, comparable, info):
         return
 
 
-def _directory(sample, result, item, group, snaps, info):
+def _directory(sample, result, item, group, snaps, info, legacy=False):
     local = sample["local"]
     diag = item["diagnostic"]
 
@@ -296,7 +304,7 @@ def _directory(sample, result, item, group, snaps, info):
             "曲目身份或时长冲突",
             "冻结样本变化或受保护",
             "身份缺失或重复",
-            "碟轨受保护",
+            *(["碟轨受保护"] if legacy else []),
         }
         for v in ev.get("members", {}).values()
     ):
@@ -321,7 +329,7 @@ def _directory(sample, result, item, group, snaps, info):
         for r in comparable
     ):
         return "缺少同名发行佐证"
-    rows = list(_aligned(group, str(sample["track"]), snaps))
+    rows = list(_aligned(group, str(sample["track"]), snaps, legacy))
     if not rows:
         return "完整曲序未对齐"
     fields = ("albumArtist", "year", "discNumber")
@@ -357,14 +365,17 @@ def _directory(sample, result, item, group, snaps, info):
     return "发行与整专曲序一致"
 
 
-def apply(samples, albums, views, snapshots, stats):
+def apply(samples, albums, views, snapshots, stats, legacy=False):
     """独立统计目录、发行和碟轨贡献，保留所有旧判定用于回归比较。"""
     learned = paths.learn(samples)
     folders = defaultdict(set)
-    for entry in samples:
+    members = defaultdict(list)
+    for entry, view in zip(samples, views):
         info = entry["result"].get("directory", {})
         if info.get("group") and info.get("album"):
-            folders[info["group"]].add(entry["sample"]["album"])
+            members[info["group"]].append((entry, view))
+            if legacy or entry["sample"]["album"]:
+                folders[info["group"]].add(entry["sample"]["album"])
     reasons = Counter()
     for entry, item in zip(samples, views):
         s, r = entry["sample"], entry["result"]
@@ -381,6 +392,13 @@ def apply(samples, albums, views, snapshots, stats):
         if "曲名不一致" in item["stages"][-1]["reasons"].values():
             diag["titleNote"] = _title_note(s["local"], r.get("byPrint", []))
             diag["tags"].append("曲名异名待核对")
+        if group and not legacy:
+            review = album_inheritance.label_review(
+                s["local"], info, r.get("byPrint", []), group
+            )
+            if review:
+                diag["labelReview"] = review
+                diag["tags"].append("疑似原始标签错误")
         if info:
             diag["directory"] = {
                 k: info[k]
@@ -412,12 +430,51 @@ def apply(samples, albums, views, snapshots, stats):
                     diag["pattern"] = "、".join(pattern)
                 if len(folders[info["group"]]) > 1 or info.get("mixed"):
                     reason = "同目录多个专辑标识"
+                elif (
+                    not legacy
+                    and not s["album"]
+                    and info.get("album")
+                    and len(folders[info["group"]]) == 1
+                    and (anchor := albums.get(next(iter(folders[info["group"]]))))
+                ):
+                    reason = album_inheritance.inherit(
+                        s, r, item, anchor, members[info["group"]]
+                    )
                 else:
                     reason = _directory(
-                        s, r, item, group, snapshots.get(s["album"], {}), info
+                        s, r, item, group, snapshots.get(s["album"], {}), info, legacy
                     )
             diag["directoryReason"] = reason
             reasons[reason] += 1
+        if not legacy:
+            pending = diag.get("resourcePending", [])
+            blocked = set(info.get("blocked", []))
+            if diag.get("labelReview"):
+                blocked.update(rescore.RESOURCE)
+            if pending and blocked:
+                remaining = [
+                    k
+                    for k in pending
+                    if k not in blocked and k in item["stages"][-1]["reasons"]
+                ]
+                if remaining:
+                    diag["resourcePending"] = remaining
+                else:
+                    diag.pop("resourcePending")
+                    if "资源待补取" in diag["tags"]:
+                        diag["tags"].remove("资源待补取")
+            if info and not diag.get("directoryAdded"):
+                if reason in {
+                    "同目录多个专辑标识",
+                    "同目录专辑冲突",
+                    "目录与本地碟轨或年份冲突",
+                    "目录与在线碟轨或年份冲突",
+                    "同专快照存在冲突",
+                    "专辑目录不符",
+                }:
+                    diag["tags"].append("目录证据冲突")
+                elif reason not in {"发行与整专曲序一致", "同目录发行交叉确认"}:
+                    diag["tags"].append("目录证据不足")
         for k, label in (
             ("grouped", "发行分组贡献"),
             ("layout", "碟轨映射贡献"),
@@ -427,5 +484,9 @@ def apply(samples, albums, views, snapshots, stats):
             if diag.get(k):
                 diag["tags"].append(label)
         if info and not diag.get("directoryAdded"):
-            diag["tags"].append("目录待核对")
+            diag["tags"].append(
+                "目录一致无新增"
+                if reason in {"发行与整专曲序一致", "同目录发行交叉确认"}
+                else "目录待核对"
+            )
     return reasons
