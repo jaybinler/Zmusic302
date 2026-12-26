@@ -227,6 +227,18 @@ runpy.run_module("zmusic", run_name="__main__")`,
     resumeStats();
     await expect(page.getByRole("button", { name: "检索候选" })).toBeEnabled();
     await page.unroute("**/api/online");
+    await page.getByText("全曲库离线预评估", { exact: true }).click();
+    await page.getByRole("button", { name: "开始离线预评估" }).click();
+    await expect(page.getByText("全部缺项有候选", { exact: true })).toBeVisible(
+      { timeout: 15000 },
+    );
+    const exportForecast = page.getByRole("button", { name: "导出预评估汇总" });
+    const downloaded = page.waitForEvent("download");
+    await exportForecast.click();
+    expect((await downloaded).suggestedFilename()).toBe(
+      "library-forecast-0.4.20.json",
+    );
+    await page.getByText("全曲库离线预评估", { exact: true }).click();
     const qq = page.locator(".lib-task").filter({ hasText: "QQ 音乐" });
     page.once("dialog", (d) => d.accept());
     await qq.getByRole("button", { name: "启用", exact: true }).click();

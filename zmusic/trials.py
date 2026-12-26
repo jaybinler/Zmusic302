@@ -12,6 +12,7 @@ from . import (
     acoustid,
     album_match,
     fingerprint,
+    forecast,
     health,
     trial_directories,
     trial_resources,
@@ -123,9 +124,18 @@ class Trials:
         self.current = None
         self.uses_ac = False
         self.resource_lock = asyncio.Lock()
+        self.forecast_lock = asyncio.Lock()
 
     async def execute(self, cmd):
         """回放只读本地快照，采集和恢复必须显式触发。"""
+        if cmd.action == "forecast":
+            if not cmd.scope:
+                raise Failure(400, "invalid_input")
+            if self.forecast_lock.locked() or self.lib.restoring:
+                raise Failure(409, "busy")
+            async with self.forecast_lock:
+                frozen = await self.db(forecast.collect, cmd.scope)
+                return await asyncio.to_thread(forecast.evaluate, *frozen)
         if cmd.action in ("resources", "directories"):
             if self.resource_lock.locked():
                 raise Failure(409, "busy")

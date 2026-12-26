@@ -160,7 +160,8 @@ function deltaKeys(i: Item) {
   const { added, lost, changed } = i.diagnostic.delta;
   return [...added, ...lost, ...changed];
 }
-function download(data: unknown, name: string) {
+/** 将用户选择的本地报告保存为 JSON，及时释放临时链接。 */
+export function download(data: unknown, name: string) {
   const link = document.createElement("a");
   link.href = URL.createObjectURL(
     new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }),

@@ -1,4 +1,5 @@
 import { AcoustID } from "./acoustid";
+import { Forecast } from "./forecast";
 import { useState, useEffect } from "react";
 import { api, messages, when } from "./api";
 import { Button, Panel, notify } from "./ui";
@@ -262,6 +263,7 @@ export function Online({
                 </div>
               ))}
             </details>
+            <Forecast key={scope} scope={scope} fields={fields} />
             <div className="lib-bar">
               <input
                 placeholder="筛选曲名、歌手或 ID"

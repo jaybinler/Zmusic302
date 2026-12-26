@@ -37,13 +37,14 @@ def preferences(db, cmd):
     }
 
 
-def summary(db, scope):
+def summary(db, scope, *, record=True):
     """以原调查口径计算分区内实际剩余缺口，按曲目去重。"""
     from .library import Command
 
     cmd = Command(action="corrections", scope=scope)
     groups, totals, *_ = review._data(db, cmd)
-    review._record(db, cmd, groups)
+    if record:
+        review._record(db, cmd, groups)
     filled = {(r["sid"], r["field"]) for r in groups["修正候选"] if r.get("effective")}
     filled.update(
         (s, k)

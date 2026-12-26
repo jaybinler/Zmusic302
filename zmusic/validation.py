@@ -63,6 +63,7 @@ class Request(Model):
         "resources",
         "peers",
         "directories",
+        "forecast",
     ]
     scope: str = Field(default="", pattern=r"^[0-9a-f]{0,64}$")
     batch: int = Field(default=0, ge=0)
