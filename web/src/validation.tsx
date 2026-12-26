@@ -27,6 +27,15 @@ type Item = {
     structure?: string;
     changes?: string[];
     v416?: Values;
+    v417?: Values;
+    changes417?: string[];
+    directory?: Values;
+    directoryReason?: string;
+    pattern?: string;
+    peerReason?: string;
+    peerMembers?: Values;
+    layoutNote?: string;
+    titleNote?: string;
     summaryTrack?: string;
     trackSource?: string;
   };
@@ -74,6 +83,11 @@ type Summary = {
   tags: Record<string, number>;
   fieldReasons: Record<string, number>;
   resourceReasons?: Record<string, number>;
+  peerSummary?: {
+    groups: Record<string, number>;
+    members: Record<string, number>;
+  };
+  directoryReasons?: Record<string, number>;
   count: number;
   writes: number;
   stats: Record<string, number>;
@@ -105,6 +119,11 @@ function candidateChanges(before: Result, after: Result) {
 const steps = ["A · 旧版", "B · 专辑", "C · 标识", "D · 指纹与交叉核对"];
 const checks = [
   "本版新增或调整",
+  "目录贡献",
+  "目录待核对",
+  "发行分组贡献",
+  "碟轨映射贡献",
+  "曲名异名待核对",
   "同专快照贡献",
   "多发行共有字段",
   "时长补偿佐证",
@@ -311,13 +330,15 @@ export function Validation({
       if (id !== request.current) return;
       V(next);
       const count =
-        (next.report.stats.peerCount || 0) -
-        (current.report.stats.peerCount || 0);
+        (next.report.stats.peerStored ?? next.report.stats.peerCount ?? 0) -
+        (current.report.stats.peerStored ??
+          current.report.stats.peerCount ??
+          0);
       setReceipt({
         state: "done",
         text:
-          "新增同专快照 " +
-          count +
+          (count < 0 ? "本次复核后可用快照减少 " : "新增同专快照 ") +
+          Math.abs(count) +
           " 首 · " +
           candidateChanges(current, next) +
           "。未联网，未写入歌曲。",
@@ -330,6 +351,47 @@ export function Validation({
         });
     }
   }
+  async function captureDirectories(current: Result, lookup: boolean) {
+    if (
+      !confirm(
+        lookup
+          ? "对缺少完整目录证据的样本，使用当前账号向极音乐查询 getSong 详情？只保存解析结果与匿名目录标识，不下载音频，不访问外部曲库，不改写歌曲。"
+          : "使用已有父目录索引核对样本？不联网，不读取音频，仅保存可核对的目录信息。",
+      )
+    )
+      return;
+    const id = ++request.current;
+    setReceipt({
+      state: "busy",
+      text: lookup ? "正在核对文件身份与目录层级…" : "正在核对本地目录索引…",
+    });
+    try {
+      const next: Result = await call("directories", { consent: true, lookup });
+      if (id !== request.current) return;
+      V(next);
+      const n =
+        (next.report.stats.directoryCount || 0) -
+        (current.report.stats.directoryCount || 0);
+      setReceipt({
+        state: "done",
+        text:
+          (lookup ? "新增完整路径解析 " + n + " 首" : "已核对本地父目录索引") +
+          " · " +
+          candidateChanges(current, next) +
+          "。详见采集诊断，未写入歌曲。",
+      });
+    } catch (e) {
+      if (id === request.current)
+        setReceipt({
+          state: "error",
+          text: "目录采集失败，保留上次结果。" + String(e),
+        });
+    }
+  }
+  const counts = (values: Record<string, number> = {}) =>
+    Object.entries(values)
+      .map(([key, n]) => key + " " + n)
+      .join(" · ") || "暂无记录";
   const filtered = view?.items.filter(
     (i) =>
       filter === "全部" ||
@@ -411,6 +473,24 @@ export function Validation({
           >
             补充同专快照
           </Button>
+        )}
+        {view?.state === "完成" && (
+          <>
+            <Button
+              variant="outline"
+              disabled={replaying}
+              job={() => captureDirectories(view, false)}
+            >
+              核对本地目录
+            </Button>
+            <Button
+              variant="outline"
+              disabled={replaying}
+              job={() => captureDirectories(view, true)}
+            >
+              补充目录证据
+            </Button>
+          </>
         )}
       </div>
       {receipt && (
@@ -538,9 +618,35 @@ export function Validation({
           </p>
           <details>
             <summary>
+              采集诊断 · 已保存同专快照 {stats.peerStored || 0} 首 ·
+              完整路径解析 {stats.directoryCount || 0} 首
+            </summary>
+            <p>专辑分组 · {counts(view.report.peerSummary?.groups)}</p>
+            <p>同专成员 · {counts(view.report.peerSummary?.members)}</p>
+            <p>
+              快照结果隔离 {stats.peerConflict || 0} 首 ·
+              部分证据不单独用于采纳。
+            </p>
+            <p>
+              歌手目录 {stats.directoryArtist || 0} 首 · 专辑目录{" "}
+              {stats.directoryAlbum || 0} 首 · 文件轨号 {stats.fileTrack || 0}{" "}
+              首
+            </p>
+            <p>目录核对 · {counts(view.report.directoryReasons)}</p>
+          </details>
+          <details>
+            <summary>
+              与 v0.4.17 算法对照 · 新增 {stats.added417 || 0} · 减少{" "}
+              {stats.lost417 || 0} · 改值 {stats.changed417 || 0}
+            </summary>
+            <p>
+              目录贡献 {stats.directoryAdded || 0} 项 · 发行分组{" "}
+              {stats.grouped || 0} 项 · 碟轨映射 {stats.layout || 0} 项
+            </p>
+            <p>
               与 v0.4.16 算法对照 · 新增 {stats.versionAdded || 0} · 减少{" "}
               {stats.versionLost || 0} · 改值 {stats.versionChanged || 0}
-            </summary>
+            </p>
             <p>
               同专快照 {stats.peerCount || 0} 首，贡献 {stats.peerAdded || 0} 项
               · 多发行共有 {stats.commonAdded || 0} 项（其中时长补偿佐证{" "}
@@ -694,6 +800,50 @@ export function Validation({
                 {i.diagnostic.resourceReasons && (
                   <p>资源资格 · {show(i.diagnostic.resourceReasons)}</p>
                 )}
+                {i.diagnostic.peerReason && (
+                  <details>
+                    <summary>同专快照 · {i.diagnostic.peerReason}</summary>
+                    {Object.entries(i.diagnostic.peerMembers || {}).map(
+                      ([t, reason]) => (
+                        <p key={t}>
+                          曲目 #{t} · {reason}
+                        </p>
+                      ),
+                    )}
+                  </details>
+                )}
+                {i.diagnostic.titleNote && <p>{i.diagnostic.titleNote}</p>}
+                {i.diagnostic.layoutNote && <p>{i.diagnostic.layoutNote}</p>}
+                {i.diagnostic.directoryReason && (
+                  <>
+                    <p>
+                      目录核对 · {i.diagnostic.directoryReason}
+                      {i.diagnostic.pattern &&
+                        " · 已学习层级 " + i.diagnostic.pattern}
+                    </p>
+                    {Object.entries(i.diagnostic.directory || {}).map(
+                      ([k, value]) => (
+                        <p key={k}>
+                          {k === "range"
+                            ? "收录范围"
+                            : k === "indexLabel"
+                              ? "父目录"
+                              : label(k)}{" "}
+                          · 目录 {value} · 本地 {i.local[k] || "—"} · 候选{" "}
+                          {i.stages[3].values[k] || "—"}
+                        </p>
+                      ),
+                    )}
+                  </>
+                )}
+                {(i.diagnostic.changes417 || []).map((k) => (
+                  <p key={"v417" + k}>
+                    相对 v0.4.17 · {label(k)}　
+                    {i.diagnostic.v417?.[k] || "无候选"} →{" "}
+                    {i.stages[3].values[k] || "无候选"} ·{" "}
+                    {i.stages[3].sources[k] || i.stages[3].reasons[k]}
+                  </p>
+                ))}
                 {(i.diagnostic.changes || []).map((k) => (
                   <p key={"current" + k}>
                     相对 v0.4.16 · {label(k)}　

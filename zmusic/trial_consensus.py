@@ -124,7 +124,7 @@ def _match(group, sample, editions, release):
         return (head["source"], head["id"], artist, foreign), offset
 
 
-def common_fields(samples, albums, views):
+def common_fields(samples, albums, views, *, grouped=False):
     """只确认全部可比发行共有、且有外部曲目表佐证的字段。别名限当前专辑。"""
     aliases = defaultdict(set)
     proposals = defaultdict(list)
@@ -137,7 +137,11 @@ def common_fields(samples, albums, views):
             or local.get("multi")
             or result.get("pending")
             or result.get("status") == "未选中"
-            or not item["diagnostic"]["hints"].get("discNumber")
+            or not (
+                item["diagnostic"]["hints"].get("discNumber")
+                or grouped
+                and item["diagnostic"].get("common")
+            )
         ):
             continue
         ids = recognition.unique_ids(result if "ids" in result else s)
@@ -148,7 +152,21 @@ def common_fields(samples, albums, views):
             or len({r["id"] for r in editions}) != 1
             or any(r.get("blocked") for r in editions)
             or any(
-                r.get("recordingMatched") and not r.get("releaseMatched") for r in fp
+                r.get("recordingMatched")
+                and not r.get("releaseMatched")
+                and not (
+                    grouped
+                    and r.get("album")
+                    and "专辑不一致" in r["conflicts"]
+                    and "轨号不一致" in r["conflicts"]
+                    and not _same("album", local, r)
+                    and r.get("track")
+                    and r.get("year")
+                    and _same("year", *editions)
+                    and not _same("year", editions[0], r)
+                    and not ids.get("releaseId")
+                )
+                for r in fp
             )
         ):
             continue
@@ -156,7 +174,8 @@ def common_fields(samples, albums, views):
             if release and (match := _match(group, s, editions, release)):
                 key, offset = match
                 aliases[s["album"], key].add(editions[0]["id"])
-                proposals[index].append((key, offset, editions))
+                if item["diagnostic"]["hints"].get("discNumber"):
+                    proposals[index].append((key, offset, editions))
     for index, options in proposals.items():
         s = samples[index]["sample"]
         choices = [
@@ -185,11 +204,14 @@ def common_fields(samples, albums, views):
         for field in ("discNumber", "year") if same_year else ("discNumber",):
             if rules.validity(field, row[field]) == "有效":
                 _add(item, s, field, row[field], "多发行共有 · " + key[0])
+        if grouped and diag.get("common"):
+            diag["grouped"] = list(diag["common"])
+            diag["structure"] += " · 异专辑、异年且异轨的发行仅作反证"
         if offset and diag.get("common"):
             diag["tags"].append("时长补偿佐证")
 
 
-def _add(item, s, field, value, source):
+def _add(item, s, field, value, source, *, kind=None):
     final = item["stages"][-1]
     local = s["local"]
     if (
@@ -197,8 +219,8 @@ def _add(item, s, field, value, source):
         or field not in local["missing"]
         or field in local["manual"]
         or local.get(field)
-        or final["reasons"][field]
-        in {"候选值不一致", "分碟与连续编号冲突", "已有值或受保护"}
+        or final["reasons"][field] in {"候选值不一致", "已有值或受保护"}
+        or (final["reasons"][field] == "分碟与连续编号冲突" and kind != "layout")
     ):
         return
     diag = item["diagnostic"]
@@ -207,9 +229,9 @@ def _add(item, s, field, value, source):
     final["reasons"].pop(field)
     diag["hints"].pop(field, None)
     diag["supplement"][field] = value
-    diag.setdefault("common" if field != "coverArt" else "sharedCover", []).append(
-        field
-    )
+    diag.setdefault(
+        kind or ("common" if field != "coverArt" else "sharedCover"), []
+    ).append(field)
     final["conflicts"] = sorted(set(final["conflicts"]) - {field})
     prior = item["stages"][-2]["values"]
     final["added"] = sorted(final["values"].keys() - prior.keys())

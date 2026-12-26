@@ -321,7 +321,8 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await expect(page.getByText(/原任务采集统计/)).toBeVisible();
     await expect(page.getByText(/实际写入 0 项/)).toBeVisible();
     await expect(page.getByText(/跨发行碟号待复核/)).toBeVisible();
-    await page.getByText(/与 v0.4.16 算法对照/).click();
+    await page.getByText(/与 v0.4.17 算法对照/).click();
+    await expect(page.getByText(/与 v0.4.16 算法对照/)).toBeVisible();
     await expect(page.getByText(/与 v0.4.14 算法对照/)).toBeVisible();
     await expect(page.getByText(/同专快照 .*贡献/)).toBeVisible();
     await page.getByRole("button", { name: /资源待补取 · 0 首/ }).click();
@@ -339,8 +340,21 @@ runpy.run_module("zmusic", run_name="__main__")`,
     // 使用合成任务检查补取授权，真实平台不会收到请求。
     let attempts = 0;
     let snapshots = 0;
+    const directoryRequests: boolean[] = [];
     await page.route("**/api/validation", async (route) => {
       const body = route.request().postDataJSON();
+      if (body.action === "directories") {
+        expect(body.consent).toBe(true);
+        directoryRequests.push(body.lookup);
+        const response = await route.fetch({
+          postData: { ...body, action: "view" },
+        });
+        const json = await response.json();
+        json.state = "完成";
+        json.report.stats.directoryCount = body.lookup ? 1 : 0;
+        await route.fulfill({ response, json });
+        return;
+      }
       if (body.action === "peers") {
         expect(body.consent).toBe(true);
         snapshots++;
@@ -349,7 +363,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
         });
         const json = await response.json();
         json.state = "完成";
-        json.report.stats.peerCount = 2;
+        json.report.stats.peerStored = 2;
         await route.fulfill({ response, json });
         return;
       }
@@ -390,6 +404,19 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await button("补充同专快照").click();
     await expect(receipt).toContainText("新增同专快照 2 首");
     expect(snapshots).toBe(1);
+    await page.getByText(/采集诊断 · 已保存同专快照/).click();
+    await expect(page.getByText(/同专成员 ·/)).toBeVisible();
+    page.once("dialog", (d) => d.dismiss());
+    await button("补充目录证据").click();
+    await expect(button("核对本地目录")).toBeEnabled();
+    expect(directoryRequests).toEqual([]);
+    page.once("dialog", (d) => d.accept());
+    await button("核对本地目录").click();
+    await expect(receipt).toContainText("已核对本地父目录索引");
+    page.once("dialog", (d) => d.accept());
+    await button("补充目录证据").click();
+    await expect(receipt).toContainText("新增完整路径解析 1 首");
+    expect(directoryRequests).toEqual([false, true]);
     await page.unroute("**/api/validation");
     await page.getByText("音频指纹与专辑验证").click();
     await page.getByText(/查看本批次写入统计/).click();

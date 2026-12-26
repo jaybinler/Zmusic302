@@ -2,7 +2,14 @@
 
 import json
 
-from . import batch_store, enrichment, rescore, validation, validation_evidence
+from . import (
+    batch_store,
+    directory_match,
+    enrichment,
+    rescore,
+    validation,
+    validation_evidence,
+)
 from .settings import Failure
 from .storage import digest
 
@@ -63,7 +70,10 @@ def _prepare(db, cmd):
         or not fields.issubset(snap["local"]["missing"])
     ):
         raise Failure(409, "selection_changed")
-    target = validation_evidence.resource_target(sample, result, fields)
+    if proof := view["diagnostic"].get("directoryTarget"):
+        target = directory_match.resource_target(sample, result, fields, proof)
+    else:
+        target = validation_evidence.resource_target(sample, result, fields)
     if not target or target["source"] != cmd.resource_source:
         raise Failure(409, "selection_changed")
     return sample["local"], target, fields, digest(row[0], row[1], snap["version"])

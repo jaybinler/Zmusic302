@@ -10,6 +10,7 @@ from pydantic import Field
 from . import (
     album_match,
     batch_store,
+    directory_match,
     enrichment,
     evidence,
     identifiers,
@@ -60,6 +61,7 @@ class Request(Model):
         "progress",
         "resources",
         "peers",
+        "directories",
     ]
     scope: str = Field(default="", pattern=r"^[0-9a-f]{0,64}$")
     batch: int = Field(default=0, ge=0)
@@ -70,6 +72,7 @@ class Request(Model):
     ids: bool = False
     fingerprint: bool = False
     consent: bool = False
+    lookup: bool = False
     resource_source: str = Field(default="", max_length=24)
     seconds: int = Field(default=120, ge=15, le=120)
     mib: int = Field(default=32, ge=1, le=32)
@@ -491,6 +494,15 @@ def _version_metrics(item, stats):
     diag = item["diagnostic"]
     after = item["stages"][-1]["values"]
     old = diag["v416"]
+    current = diag["v417"]
+    diag["changes417"] = sorted(
+        k for k in after.keys() | current.keys() if after.get(k) != current.get(k)
+    )
+    stats.update(
+        added417=len(after.keys() - current.keys()),
+        lost417=len(current.keys() - after.keys()),
+        changed417=sum(current[k] != after[k] for k in current.keys() & after.keys()),
+    )
     diag["changes"] = sorted(
         k for k in after.keys() | old.keys() if after.get(k) != old.get(k)
     )
@@ -508,7 +520,7 @@ def _version_metrics(item, stats):
     tags = diag.setdefault("tags", [])
     reasons = item["stages"][-1]["reasons"]
     for tag, active in (
-        ("本版新增或调整", diag["changes"]),
+        ("本版新增或调整", diag["changes417"]),
         ("同专快照贡献", diag["peerAdded"]),
         ("多发行共有字段", diag.get("common")),
         ("同版封面复用", diag.get("sharedCover")),
@@ -578,10 +590,16 @@ def replay(samples, albums, checks=None):
                         rows[t].append(r)
             prior[key] = (old, rows, log)
     enhanced = {}
+    supplemental = {}
+    active = dict(snapshots)
     stats = Counter()
     for key, group in albums.items():
         merged = trial_peers.merge(group, snapshots[key])
         if merged is not snapshots[key]:
+            ev = group["record"]["peerEvidence"]
+            active[key] = merged
+            if ev.get("version") == 2 and not ev.get("complete"):
+                continue
             enriched = {
                 t: {
                     **song,
@@ -595,7 +613,8 @@ def replay(samples, albums, checks=None):
                 else song
                 for t, song in group["songs"].items()
             }
-            enhanced[key] = album_evidence(enriched, group["record"], snapshots=merged)
+            target = supplemental if ev.get("version") == 2 else enhanced
+            target[key] = album_evidence(enriched, group["record"], snapshots=merged)
             stats["peerCount"] += len(merged) - len(snapshots[key])
     data = []
     steps = [Counter() for _ in range(4)]
@@ -624,6 +643,36 @@ def replay(samples, albums, checks=None):
         data.append(item)
     trial_consensus.common_fields(samples, albums, data)
     trial_consensus.covers(samples, data)
+    for entry, item in zip(samples, data):
+        s = entry["sample"]
+        key = s["album"]
+        diag = item["diagnostic"]
+        original = item["stages"][-1]["values"].copy()
+        diag["v417"] = original
+        ev = albums.get(key, {}).get("record", {}).get("peerEvidence", {})
+        if ev:
+            diag["peerReason"] = ev.get("reason", "旧版快照")
+            diag["peerMembers"] = ev.get("members", {})
+        if key in supplemental and "supplement" in diag:
+            shadow = evaluate(s, entry["result"], supplemental[key])
+            proposed = shadow["stages"][-1]["values"]
+            if not original.items() <= proposed.items():
+                diag["peerReason"] = "候选减少或改值，已隔离"
+                stats["peerConflict"] += 1
+                continue
+            for field in sorted(proposed.keys() - original.keys()):
+                if field not in rescore.RESOURCE:
+                    trial_consensus._add(
+                        item,
+                        s,
+                        field,
+                        proposed[field],
+                        "同专快照 + 发行曲目表",
+                        kind="peerAdded",
+                    )
+    trial_consensus.common_fields(samples, albums, data, grouped=True)
+    directory_reasons = directory_match.apply(samples, albums, data, active, stats)
+    peer_summary = trial_peers.diagnostics(albums, stats)
     for entry, item in zip(samples, data):
         sample = entry["sample"]
         verdict = (checks or {}).get(sample["track"], "未核对")
@@ -699,7 +748,9 @@ def replay(samples, albums, checks=None):
     stats["identifierAdded"] = steps[2]["added"]
     stats["albumAdded"] = steps[1]["added"]
     report = dict(
-        algorithm="0.4.17",
+        algorithm="0.4.18",
+        peerSummary=peer_summary,
+        directoryReasons=directory_reasons,
         resourceReasons=Counter(
             reason
             for x in data

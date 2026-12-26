@@ -8,7 +8,15 @@ import time
 
 import httpx
 
-from . import acoustid, album_match, fingerprint, health, trial_resources, validation
+from . import (
+    acoustid,
+    album_match,
+    fingerprint,
+    health,
+    trial_directories,
+    trial_resources,
+    validation,
+)
 from .recognition import classify
 from .recognition import unique_ids as _ids
 from .settings import Failure
@@ -118,10 +126,12 @@ class Trials:
 
     async def execute(self, cmd):
         """回放只读本地快照，采集和恢复必须显式触发。"""
-        if cmd.action == "resources":
+        if cmd.action in ("resources", "directories"):
             if self.resource_lock.locked():
                 raise Failure(409, "busy")
             async with self.resource_lock:
+                if cmd.action == "directories":
+                    return await trial_directories.capture(self, cmd)
                 return await trial_resources.fetch(self, cmd)
         if cmd.action in (
             "status",
