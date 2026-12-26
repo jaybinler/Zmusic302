@@ -229,11 +229,11 @@ def test_summary_order_needs_independent_anchors():
         s["track"] = "91"
     notes = {}
     assert not validation._album_rows(songs, rows, {"1": {}}, notes)
-    assert len(validation._album_rows(songs, rows, {"1": {}, "2": {}}, notes)) == 4
+    assert not validation._album_rows(songs, rows, {"1": {}, "2": {}}, notes)
+    peers = {t: dict(LOCAL, title=songs[t]["title"]) for t in ("1", "2")}
+    assert len(validation._album_rows(songs, rows, peers, notes)) == 4
     assert notes["weakTracks"] == 4 and songs["1"]["track"] == "91"
+    assert not validation._album_rows(songs, rows, {**peers, "3": {"track": "32"}}, {})
     assert not validation._album_rows(
-        songs, rows, {"1": {}, "2": {}, "3": {"track": "32"}}, {}
-    )
-    assert not validation._album_rows(
-        songs, rows, {"1": {}, "2": {"manual": ["track"]}}, {}
+        songs, rows, {**peers, "2": dict(peers["2"], manual=["track"])}, {}
     )

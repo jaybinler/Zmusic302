@@ -17,6 +17,8 @@ from . import (
     recognition,
     rescore,
     rules,
+    trial_consensus,
+    trial_peers,
 )
 from . import validation_evidence as proof
 from .settings import Failure, Model
@@ -57,6 +59,7 @@ class Request(Model):
         "judge",
         "progress",
         "resources",
+        "peers",
     ]
     scope: str = Field(default="", pattern=r"^[0-9a-f]{0,64}$")
     batch: int = Field(default=0, ge=0)
@@ -242,7 +245,7 @@ def _continuous_order(songs, items):
     return hits
 
 
-def _album_rows(songs, items, snapshots, notes):
+def _album_rows(songs, items, snapshots, notes, *, historical=False):
     # 旧包中的 summary 可能是文件序号。单曲快照优先，无快照的同专歌曲保持原样。
     aligned, weak = dict(songs), set()
     for tid, local in snapshots.items():
@@ -250,7 +253,11 @@ def _album_rows(songs, items, snapshots, notes):
             continue
         if local.get("track"):
             aligned[tid] = dict(songs[tid], track=local["track"])
-        elif songs[tid].get("track") and "track" not in local.get("manual", []):
+        elif (
+            songs[tid].get("track")
+            and "track" not in local.get("manual", [])
+            and (historical or proof.valid_snapshot(songs[tid], local))
+        ):
             weak.add(tid)
     # 以至少三首其他歌曲确定专辑后，才尝试解释 OT 副题和重复版本词。
     strict = album_match.compare(aligned, items, diagnostics=notes)
@@ -325,7 +332,7 @@ def _initial_rows(local, base, album, legacy):
     return rows
 
 
-def album_evidence(songs, record, snapshots=None):
+def album_evidence(songs, record, snapshots=None, *, historical=False):
     """用相同的发行明细分别运行新旧专辑匹配。"""
     old, new = defaultdict(list), defaultdict(list)
     log = list(record.get("log", []))
@@ -335,8 +342,12 @@ def album_evidence(songs, record, snapshots=None):
         notes = {"source": items[0]["source"], "release": items[0]["id"]}
         for t, r in album_match.compare(songs, items, legacy=True).items():
             old[t].append(r)
-        original = _album_rows(songs, items, snapshots or {}, notes)
-        combined = proof.inspect_album(songs, items, snapshots or {}, notes)
+        original = _album_rows(
+            songs, items, snapshots or {}, notes, historical=historical
+        )
+        combined = proof.inspect_album(
+            songs, items, snapshots or {}, notes, historical=historical
+        )
         for t, r in (combined or original).items():
             new[t].append(r)
         log.append(notes)
@@ -476,6 +487,62 @@ def evaluate(sample, result, album, *, baseline=False):
     )
 
 
+def _version_metrics(item, stats):
+    diag = item["diagnostic"]
+    after = item["stages"][-1]["values"]
+    old = diag["v416"]
+    diag["changes"] = sorted(
+        k for k in after.keys() | old.keys() if after.get(k) != old.get(k)
+    )
+    stats.update(
+        versionAdded=len(after.keys() - old.keys()),
+        versionLost=len(old.keys() - after.keys()),
+        versionChanged=sum(old[k] != after[k] for k in old.keys() & after.keys()),
+        peerAdded=len(diag["peerAdded"]),
+        commonAdded=len(diag.get("common", [])),
+        offsetAdded=len(diag.get("common", []))
+        if "时长补偿佐证" in diag.get("tags", [])
+        else 0,
+        coverReused=len(diag.get("sharedCover", [])),
+    )
+    tags = diag.setdefault("tags", [])
+    reasons = item["stages"][-1]["reasons"]
+    for tag, active in (
+        ("本版新增或调整", diag["changes"]),
+        ("同专快照贡献", diag["peerAdded"]),
+        ("多发行共有字段", diag.get("common")),
+        ("同版封面复用", diag.get("sharedCover")),
+        (
+            "疑似标签错配",
+            "曲名不一致" in reasons.values()
+            and any(
+                (r.get("similarity") or 0) >= 0.95 and "曲名不一致" in r["conflicts"]
+                for r in item["ranking"]
+            ),
+        ),
+    ):
+        if active:
+            tags.append(tag)
+    if not diag["hints"] and "多发行字段一致" in tags:
+        tags.remove("多发行字段一致")
+    if not reasons.keys() - rescore.RESOURCE and "有候选但证据不足" in tags:
+        tags.remove("有候选但证据不足")
+    for k in reasons.keys() & rescore.RESOURCE:
+        cause = reasons[k]
+        reason = (
+            "可授权补取"
+            if k in diag.get("resourcePending", [])
+            else "无字段候选"
+            if cause == "无字段候选"
+            else "资源校验失败"
+            if "校验" in cause
+            else "发行未确定"
+            if item["status"] != "发行确定"
+            else "缺少合格平台标识"
+        )
+        diag.setdefault("resourceReasons", {})[k] = reason
+
+
 def replay(samples, albums, checks=None):
     """从本地证据包重算全部指标；分母为零保持未验证。"""
     snapshots = defaultdict(dict)
@@ -484,19 +551,53 @@ def replay(samples, albums, checks=None):
         if entry["result"].get("status") != "未选中":
             snapshots[s["album"]][str(s["track"])] = s["local"]
     groups = {k: album_evidence(**v, snapshots=snapshots[k]) for k, v in albums.items()}
+    # 仅历史对照重现旧版对缺轨号快照的宽松处理，绝不参与当前采纳。
+    historical = {
+        key: album_evidence(**group, snapshots=snapshots[key], historical=True)
+        for key, group in albums.items()
+        if any(
+            t in group["songs"]
+            and not s.get("track")
+            and not proof.valid_snapshot(group["songs"][t], s)
+            for t, s in snapshots[key].items()
+        )
+    }
     prior = {}
-    for key, (old, _, log) in groups.items():
+    for key, (old, _, log) in (groups | historical).items():
         if any(row.get("combinedAccepted") for row in log):
             rows = defaultdict(list)
             for release in albums[key]["record"].get("items", []):
                 if release:
                     for t, r in _album_rows(
-                        albums[key]["songs"], release, snapshots[key], {}
+                        albums[key]["songs"],
+                        release,
+                        snapshots[key],
+                        {},
+                        historical=True,
                     ).items():
                         rows[t].append(r)
             prior[key] = (old, rows, log)
-    data = []
+    enhanced = {}
     stats = Counter()
+    for key, group in albums.items():
+        merged = trial_peers.merge(group, snapshots[key])
+        if merged is not snapshots[key]:
+            enriched = {
+                t: {
+                    **song,
+                    **{
+                        k: merged[t][k]
+                        for k in ("discNumber", "year", "albumArtist")
+                        if merged[t].get(k)
+                    },
+                }
+                if t not in snapshots[key]
+                else song
+                for t, song in group["songs"].items()
+            }
+            enhanced[key] = album_evidence(enriched, group["record"], snapshots=merged)
+            stats["peerCount"] += len(merged) - len(snapshots[key])
+    data = []
     steps = [Counter() for _ in range(4)]
     for entry in samples:
         sample = entry["sample"]
@@ -505,6 +606,26 @@ def replay(samples, albums, checks=None):
             entry["result"],
             groups.get(sample["album"], (defaultdict(list), defaultdict(list), [])),
         )
+        comparison = item
+        if sample["album"] in historical:
+            comparison = evaluate(sample, entry["result"], historical[sample["album"]])
+            item["diagnostic"]["previous"] = comparison["diagnostic"]["previous"]
+        original = comparison["stages"][-1]["values"].copy()
+        if sample["album"] in enhanced:
+            baseline = item["diagnostic"]["previous"]
+            item = evaluate(sample, entry["result"], enhanced[sample["album"]])
+            item["diagnostic"]["previous"] = baseline
+        item["diagnostic"]["v416"] = original
+        item["diagnostic"]["peerAdded"] = (
+            sorted(item["stages"][-1]["values"].keys() - original.keys())
+            if sample["album"] in enhanced
+            else []
+        )
+        data.append(item)
+    trial_consensus.common_fields(samples, albums, data)
+    trial_consensus.covers(samples, data)
+    for entry, item in zip(samples, data):
+        sample = entry["sample"]
         verdict = (checks or {}).get(sample["track"], "未核对")
         diag = item["diagnostic"]
         if sample["album"] in prior:
@@ -513,6 +634,7 @@ def replay(samples, albums, checks=None):
             )["stages"][-1]["values"]
         before = diag["previous"]
         after = item["stages"][-1]["values"]
+        _version_metrics(item, stats)
         diag["delta"] = {
             "added": sorted(after.keys() - before.keys()),
             "lost": sorted(before.keys() - after.keys()),
@@ -534,7 +656,6 @@ def replay(samples, albums, checks=None):
                 "trackSource", "旧包来源未知"
             )
         item["verdict"] = verdict
-        data.append(item)
         stats.update(item["metrics"])
         stats.update(
             missing=len(item["targets"]),
@@ -578,7 +699,12 @@ def replay(samples, albums, checks=None):
     stats["identifierAdded"] = steps[2]["added"]
     stats["albumAdded"] = steps[1]["added"]
     report = dict(
-        algorithm="0.4.16",
+        algorithm="0.4.17",
+        resourceReasons=Counter(
+            reason
+            for x in data
+            for reason in x["diagnostic"].get("resourceReasons", {}).values()
+        ),
         tags=Counter(tag for x in data for tag in x["diagnostic"].get("tags", [])),
         fieldReasons=Counter(
             reason for x in data for reason in x["stages"][-1]["reasons"].values()
@@ -638,6 +764,8 @@ def command(db, cmd):
     if cmd.action == "create":
         return dict(trial=freeze(db, cmd))
     row = job(db, cmd)
+    if cmd.action == "peers":
+        trial_peers.capture(db, cmd, row["state"])
     if cmd.action == "progress":
         done, total = db.execute(
             "SELECT count(CASE WHEN result IS NOT NULL AND coalesce(json_extract(result,'$.pending'),0)=0 THEN 1 END),count(*) FROM trial_items WHERE trial=?",

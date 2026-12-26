@@ -23,7 +23,7 @@ def _position(row):
     return tuple(_norm(k, row) for k in ("discNumber", "track"))
 
 
-def _duration_notes(songs, rows):
+def _duration_notes(songs, rows, exclude=None):
     # 仅使用唯一碟轨且曲名一致的锚点，偏移量不参与录音判定。
     def index(seq):
         groups = defaultdict(list)
@@ -41,7 +41,7 @@ def _duration_notes(songs, rows):
         if len(left[key]) != 1 or len(right[key]) != 1:
             continue
         a, b = left[key][0], right[key][0]
-        if not _same("title", a, b):
+        if a is exclude or not _same("title", a, b):
             continue
         x, y = (float(rules.number("duration", r["duration"]) or 0) for r in (a, b))
         if x and y:
@@ -50,10 +50,30 @@ def _duration_notes(songs, rows):
         offset = median(deltas)
         support = sum(abs(d - offset) <= 1 for d in deltas)
         if abs(offset) > 2 and support >= 0.75 * len(deltas):
+            if exclude is not None:
+                return offset
             return f"本地减在线 {offset:+.1f} 秒，{support}/{len(deltas)} 个同名同轨锚点，仅供核对"
 
 
-def inspect_album(songs, items, snapshots, notes):
+def valid_snapshot(song, local):
+    """只接受可核对身份的同专曲目，缺轨号与空记录严格区分。"""
+    return (
+        all(_same(k, song, local) for k in ("title", "artist", "album"))
+        and all(
+            not song.get(k) or not local.get(k) or _same(k, song, local)
+            for k in ("year", "discNumber")
+        )
+        and bool(local.get("duration"))
+        and abs(
+            float(rules.number("duration", local["duration"]) or 0)
+            - float(rules.number("duration", song.get("duration", "")) or 0)
+        )
+        <= 2
+        and float(rules.number("duration", local["duration"]) or 0) > 2
+    )
+
+
+def inspect_album(songs, items, snapshots, notes, *, historical=False):
     """对组合规则做旁路评估，缺少两个快照时只给诊断，不采纳字段。"""
     if offset := _duration_notes(songs, items[1:]):
         notes["offset"] = offset
@@ -61,10 +81,12 @@ def inspect_album(songs, items, snapshots, notes):
         t
         for t, s in snapshots.items()
         if t in songs
+        and (historical or valid_snapshot(songs[t], s))
         and songs[t].get("track")
         and not s.get("track")
         and "track" not in s.get("manual", [])
     }
+    notes["combinedAccepted"] = False
     if not weak or len(songs) < 3 or notes.get("status") == "命中":
         return {}
     test = {}
@@ -284,6 +306,7 @@ def supplement(sample, result, initial, fp, diag, stage, log):
     if resources and (target := resource_target(sample, result, resources)):
         stored = result.get("resourceProof", {})
         diag["resourceSource"] = target["source"]
+        diag["resourceRelease"] = target["release"]
         if (
             stored.get("id") == target["id"]
             and stored.get("source") == target["source"]

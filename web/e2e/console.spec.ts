@@ -321,7 +321,9 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await expect(page.getByText(/原任务采集统计/)).toBeVisible();
     await expect(page.getByText(/实际写入 0 项/)).toBeVisible();
     await expect(page.getByText(/跨发行碟号待复核/)).toBeVisible();
-    await page.getByText(/与 v0.4.14 算法对照/).click();
+    await page.getByText(/与 v0.4.16 算法对照/).click();
+    await expect(page.getByText(/与 v0.4.14 算法对照/)).toBeVisible();
+    await expect(page.getByText(/同专快照 .*贡献/)).toBeVisible();
     await page.getByRole("button", { name: /资源待补取 · 0 首/ }).click();
     await expect(page.getByText(/当前筛选没有匹配歌曲/)).toBeVisible();
     await page.getByRole("button", { name: "显示全部", exact: true }).click();
@@ -336,8 +338,21 @@ runpy.run_module("zmusic", run_name="__main__")`,
       .screenshot({ path: info.outputPath("validation.png") });
     // 使用合成任务检查补取授权，真实平台不会收到请求。
     let attempts = 0;
+    let snapshots = 0;
     await page.route("**/api/validation", async (route) => {
       const body = route.request().postDataJSON();
+      if (body.action === "peers") {
+        expect(body.consent).toBe(true);
+        snapshots++;
+        const response = await route.fetch({
+          postData: { ...body, action: "view" },
+        });
+        const json = await response.json();
+        json.state = "完成";
+        json.report.stats.peerCount = 2;
+        await route.fulfill({ response, json });
+        return;
+      }
       if (body.action === "resources") {
         attempts++;
         expect(body.consent).toBe(true);
@@ -368,6 +383,13 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await authorize.click();
     await expect(receipt).toContainText("补取失败");
     expect(attempts).toBe(1);
+    page.once("dialog", (d) => d.dismiss());
+    await button("补充同专快照").click();
+    expect(snapshots).toBe(0);
+    page.once("dialog", (d) => d.accept());
+    await button("补充同专快照").click();
+    await expect(receipt).toContainText("新增同专快照 2 首");
+    expect(snapshots).toBe(1);
     await page.unroute("**/api/validation");
     await page.getByText("音频指纹与专辑验证").click();
     await page.getByText(/查看本批次写入统计/).click();

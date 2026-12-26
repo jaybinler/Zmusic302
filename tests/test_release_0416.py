@@ -145,13 +145,15 @@ def test_combined_shadow_then_verified():
     notes = {}
     assert not evidence.inspect_album(songs, rows, {"1": {}}, notes)
     assert not notes["combinedAccepted"]
-    assert len(evidence.inspect_album(songs, rows, {"1": {}, "2": {}}, notes)) == 5
+    assert not evidence.inspect_album(songs, rows, {"1": {}, "2": {}}, notes)
+    snapshots = {t: dict(LOCAL, title=songs[t]["title"]) for t in ("1", "2")}
+    assert len(evidence.inspect_album(songs, rows, snapshots, notes)) == 5
     assert notes["combinedAccepted"]
     assert not evidence.inspect_album(
-        songs, rows, {"1": {}, "2": {}, "3": {"track": "99"}}, {}
+        songs, rows, {**snapshots, "3": {"track": "99"}}, {}
     )
     rows[-1]["id"] = "1"
-    assert not evidence.inspect_album(songs, rows, {"1": {}, "2": {}}, {})
+    assert not evidence.inspect_album(songs, rows, snapshots, {})
 
 
 def test_offset_does_not_change_recording():

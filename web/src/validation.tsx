@@ -23,6 +23,10 @@ type Item = {
     delta: { added: string[]; lost: string[]; changed: string[] };
     resourcePending?: string[];
     resourceSource?: string;
+    resourceReasons?: Values;
+    structure?: string;
+    changes?: string[];
+    v416?: Values;
     summaryTrack?: string;
     trackSource?: string;
   };
@@ -69,6 +73,7 @@ type Summary = {
   algorithm: string;
   tags: Record<string, number>;
   fieldReasons: Record<string, number>;
+  resourceReasons?: Record<string, number>;
   count: number;
   writes: number;
   stats: Record<string, number>;
@@ -99,6 +104,12 @@ function candidateChanges(before: Result, after: Result) {
 }
 const steps = ["A · 旧版", "B · 专辑", "C · 标识", "D · 指纹与交叉核对"];
 const checks = [
+  "本版新增或调整",
+  "同专快照贡献",
+  "多发行共有字段",
+  "时长补偿佐证",
+  "疑似标签错配",
+  "同版封面复用",
   "多来源一致候选",
   "多发行字段一致",
   "歌手别名待验证",
@@ -286,11 +297,44 @@ export function Validation({
       throw e;
     }
   }
+  async function capturePeers(current: Result) {
+    if (
+      !confirm(
+        "读取当前分区同专辑的本地曲目信息并附加到此验证任务？只补充尚未保存的专辑快照，不联网，不改写歌曲。",
+      )
+    )
+      return;
+    const id = ++request.current;
+    setReceipt({ state: "busy", text: "正在核对同专辑曲目并离线回放…" });
+    try {
+      const next: Result = await call("peers", { consent: true });
+      if (id !== request.current) return;
+      V(next);
+      const count =
+        (next.report.stats.peerCount || 0) -
+        (current.report.stats.peerCount || 0);
+      setReceipt({
+        state: "done",
+        text:
+          "新增同专快照 " +
+          count +
+          " 首 · " +
+          candidateChanges(current, next) +
+          "。未联网，未写入歌曲。",
+      });
+    } catch (e) {
+      if (id === request.current)
+        setReceipt({
+          state: "error",
+          text: "补充快照失败，保留上次结果。" + String(e),
+        });
+    }
+  }
   const filtered = view?.items.filter(
     (i) =>
       filter === "全部" ||
       i.diagnostic.tags?.includes(filter) ||
-      (filter === "本版候选变化" && deltaKeys(i).length > 0) ||
+      (filter === "相对 v0.4.14 变化" && deltaKeys(i).length > 0) ||
       (filter === "碟号待复核" && !!i.diagnostic.hints.discNumber) ||
       (filter === "轨号来源差异" && !!i.diagnostic.summaryTrack) ||
       (filter === "新增可靠候选"
@@ -357,6 +401,15 @@ export function Validation({
             job={() => replay(view)}
           >
             离线回放
+          </Button>
+        )}
+        {view?.state === "完成" && (
+          <Button
+            variant="outline"
+            disabled={replaying}
+            job={() => capturePeers(view)}
+          >
+            补充同专快照
           </Button>
         )}
       </div>
@@ -485,19 +538,29 @@ export function Validation({
           </p>
           <details>
             <summary>
+              与 v0.4.16 算法对照 · 新增 {stats.versionAdded || 0} · 减少{" "}
+              {stats.versionLost || 0} · 改值 {stats.versionChanged || 0}
+            </summary>
+            <p>
+              同专快照 {stats.peerCount || 0} 首，贡献 {stats.peerAdded || 0} 项
+              · 多发行共有 {stats.commonAdded || 0} 项（其中时长补偿佐证{" "}
+              {stats.offsetAdded || 0} 项） · 封面复用 {stats.coverReused || 0}{" "}
+              项
+            </p>
+            <p>
               与 v0.4.14 算法对照 · 新增 {stats.deltaAdded || 0} · 减少{" "}
               {stats.deltaLost || 0} · 改值 {stats.deltaChanged || 0}
-            </summary>
+            </p>
             <p>
               同一批原始证据重算。D 阶段中指纹新增 {stats.fingerprintAdded || 0}{" "}
               项，交叉核对及授权补取新增 {stats.supplement || 0} 项。已补取{" "}
               {stats.resourceQueries || 0} 首。
             </p>
             <div className="trial-actions">
-              {["本版候选变化", ...checks].map((name) => (
+              {["相对 v0.4.14 变化", ...checks].map((name) => (
                 <Button key={name} variant="outline" onClick={() => F(name)}>
                   {name} ·{" "}
-                  {name === "本版候选变化"
+                  {name === "相对 v0.4.14 变化"
                     ? view.items.filter((i) => deltaKeys(i).length).length
                     : view.report.tags[name] || 0}{" "}
                   首
@@ -507,6 +570,12 @@ export function Validation({
           </details>
           <details>
             <summary>未采纳原因 · 按字段统计</summary>
+            <p>
+              歌词与封面 ·{" "}
+              {Object.entries(view.report.resourceReasons || {})
+                .map(([reason, n]) => reason + " " + n + " 项")
+                .join(" · ") || "无待复核资源"}
+            </p>
             <ul>
               {Object.entries(view.report.fieldReasons)
                 .sort((a, b) => b[1] - a[1])
@@ -578,7 +647,7 @@ export function Validation({
                   "仍需复核",
                   "碟号待复核",
                   "轨号来源差异",
-                  "本版候选变化",
+                  "相对 v0.4.14 变化",
                   ...checks,
                   "错配",
                   ...view.items.map((i) => i.status),
@@ -621,6 +690,19 @@ export function Validation({
                 {i.diagnostic.tags?.length ? (
                   <p>{i.diagnostic.tags.join(" · ")}</p>
                 ) : null}
+                {i.diagnostic.structure && <p>{i.diagnostic.structure}</p>}
+                {i.diagnostic.resourceReasons && (
+                  <p>资源资格 · {show(i.diagnostic.resourceReasons)}</p>
+                )}
+                {(i.diagnostic.changes || []).map((k) => (
+                  <p key={"current" + k}>
+                    相对 v0.4.16 · {label(k)}　
+                    {i.diagnostic.v416?.[k] || "无候选"} →{" "}
+                    {i.stages[3].values[k] || "无候选"} ·{" "}
+                    {i.stages[3].sources[k] || i.stages[3].reasons[k]}
+                  </p>
+                ))}
+                {deltaKeys(i).length > 0 && <p>相对 v0.4.14 的变化</p>}
                 {deltaKeys(i).map((k) => (
                   <p key={k}>
                     <strong>{label(k)}</strong>　
