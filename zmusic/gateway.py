@@ -89,8 +89,10 @@ def _auth_mode(params):
             return "missing"
         if password.startswith("enc:"):
             raw = password[4:]
-            if not raw or len(raw) % 2 or any(
-                ch not in "0123456789abcdefABCDEF" for ch in raw
+            if (
+                not raw
+                or len(raw) % 2
+                or any(ch not in "0123456789abcdefABCDEF" for ch in raw)
             ):
                 return "invalid"
             return "encoded"
@@ -110,7 +112,7 @@ def _image_type(data):
     return "unknown"
 
 
-async def _metadata(client, cfg, route, params, trace=None):
+async def _metadata(client, cfg, route, params, trace=None, *, allow_absent=False):
     url = cfg.server.upstream + "/rest/" + route
     async with client.stream(
         "GET", url, params=params, headers={"Accept-Encoding": "identity"}
@@ -119,6 +121,8 @@ async def _metadata(client, cfg, route, params, trace=None):
             trace["upstreamStatus"] = r.status_code
         if r.status_code in (401, 403):
             raise Failure(401, "unauthorized")
+        if allow_absent and r.status_code in (404, 405, 501):
+            return None
         if r.status_code == 404 and route.removesuffix(".view") == "getCoverArt":
             raise Failure(404, "cover_missing")
         if r.status_code != 200:
@@ -231,10 +235,25 @@ async def _dispatch(
         follow_redirects=False,
     ) as client:
         if name in META:
-            response = await _metadata(
-                client, cfg, route, params.multi_items(), details["trace"]
-            )
+            from . import metadata_overlay as overlay
+
             library = getattr(runtime, "library", None)
+            virtual = name == "getCoverArt" and params.get("id", "").startswith(
+                overlay.covers.PREFIX
+            )
+            if virtual:
+                result = await overlay.apply(client, cfg, library, name, params, None)
+                if result is None:
+                    raise Failure(404, "cover_missing")
+                return result
+            response = await _metadata(
+                client,
+                cfg,
+                route,
+                params.multi_items(),
+                details["trace"],
+                allow_absent=bool(library and name in overlay.LYRICS | {overlay.EXT}),
+            )
             if (
                 library
                 and name in ("getSong", "search3", "getAlbum")
@@ -254,6 +273,12 @@ async def _dispatch(
                 runtime.store.remember_art(
                     digest(params["id"]), response.media_type, response.body
                 )
+            if library:
+                response = await overlay.apply(
+                    client, cfg, library, name, params, response
+                )
+            if response is None:
+                raise Failure(502, "metadata_status")
             return response
         if len(params.multi_items()) != len(params):
             raise Failure(400, "duplicate_parameter")

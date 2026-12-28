@@ -264,7 +264,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
     const downloaded = page.waitForEvent("download");
     await page.getByRole("button", { name: "导出汇总" }).click();
     expect((await downloaded).suggestedFilename()).toBe(
-      "library-forecast-0.4.26.json",
+      "library-forecast-0.4.27.json",
     );
     await page.screenshot({
       path: info.outputPath("forecast.png"),
@@ -611,6 +611,14 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await button("完成本曲复核").click();
     await expect(button("已复核 1")).toBeVisible();
     await button("资料库设置").click();
+    const toggleOverlay = page.getByLabel("启用本库接管");
+    await expect(toggleOverlay).toBeChecked();
+    await toggleOverlay.uncheck();
+    await button("保存接管设置").click();
+    await expect(button("保存接管设置")).toBeDisabled();
+    await toggleOverlay.check();
+    await button("保存接管设置").click();
+    await expect(button("刷新接管统计")).toBeEnabled();
     await button("在线来源").click();
     const ac = page.locator(".trial").filter({ hasText: "AcoustID" });
     await ac.locator(":scope > summary").click();
@@ -1078,6 +1086,10 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await expect(button("取消专辑筛选")).toBeVisible();
     await page.getByRole("link", { name: "单曲诊断" }).click();
     await page.getByLabel("歌名或歌曲 ID").fill("fixture");
+    await button("按 ID 查看播放器返回").click();
+    await expect(
+      page.getByText("播放器最终返回", { exact: true }),
+    ).toBeVisible();
     await page.getByRole("button", { name: "搜索歌曲" }).click();
     await expect(page.getByText("测试单曲")).toBeVisible();
     await page.getByRole("link", { name: "系统设置" }).click();

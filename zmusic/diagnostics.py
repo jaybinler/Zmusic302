@@ -84,6 +84,25 @@ async def diagnose(runtime, data):
         if not data.user or not data.password or not data.query:
             raise Failure(400, "missing_auth")
         query = _params(data.user, data.password)
+        if data.action == "overlay":
+            from . import metadata_overlay
+            from .library import _scope
+
+            song = await metadata_overlay.authorized(client, cfg, query, data.query)
+            try:
+                original = await _metadata(
+                    client,
+                    cfg,
+                    "getLyricsBySongId.view",
+                    {**query, "id": data.query},
+                    allow_absent=True,
+                )
+                rank = metadata_overlay.lyric_rank(original)
+            except (Failure, ValueError, TypeError, AttributeError, httpx.HTTPError):
+                rank = -1
+            return await runtime.library.db(
+                metadata_overlay.compare, _scope(cfg, data.user), song, rank
+            )
         if data.action == "search":
             query.update(query=data.query, songCount=20, artistCount=0, albumCount=0)
             response = await _metadata(client, cfg, "search3.view", query)

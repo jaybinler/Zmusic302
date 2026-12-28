@@ -23,6 +23,7 @@ from .cloud import validate
 from .credentials import MusicAuth
 from .diagnostics import benchmark, diagnose
 from .library import Command, Library
+from . import metadata_overlay, overlay_store
 from .online import Online
 from .online import Request as OnlineRequest
 from .scheduler import SERVICES, check, schedule
@@ -64,7 +65,14 @@ class Probe(MusicAuth):
     """受限诊断参数，不接受任意上游 URL。"""
 
     action: Literal[
-        "music", "tgtodrive", "drive", "song", "search", "directory", "benchmark"
+        "music",
+        "tgtodrive",
+        "drive",
+        "song",
+        "search",
+        "directory",
+        "benchmark",
+        "overlay",
     ]
     query: str = Field(default="", max_length=1024)
     ua: str = Field(default="ZMusic302", pattern=r"^[ -~]{1,512}$")
@@ -230,6 +238,17 @@ def admin_app(runtime, static=None):
     async def library_command(data: Command):
         return await library.execute(data)
 
+    @app.post("/api/overlay")
+    async def overlay_settings(data: overlay_store.Preferences):
+        """按分区读取和更新播放器接管选项。"""
+        if library.restoring:
+            raise Failure(409, "busy")
+        options = await library.db(overlay_store.settings, data)
+        return {
+            "flags": options,
+            "stats": dict(metadata_overlay.stats(library, data.scope)),
+        }
+
     @app.get("/api/session")
     async def session(request: Request):
         return dict(setup=auth.pending(), authenticated=auth.valid(request.state.token))
@@ -364,7 +383,7 @@ def admin_app(runtime, static=None):
             raise Failure(503, "busy")
         try:
             async with runtime.diagnostics:
-                if data.action in ("song", "search", "benchmark"):
+                if data.action in ("song", "search", "benchmark", "overlay"):
                     data.user, data.password = data.resolve(runtime)
                 if data.action == "benchmark":
                     return await benchmark(runtime, data)

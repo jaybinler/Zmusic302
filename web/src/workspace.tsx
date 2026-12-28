@@ -6,6 +6,7 @@ import { Button, Panel, notify } from "./ui";
 import { keys, Song } from "./online";
 
 import { Mode } from "./replay";
+import { PlayerSettings } from "./overlay";
 export type Prefs = {
   mode: string;
   sourceNames: Labels;
@@ -1188,6 +1189,7 @@ export function Preferences({
           >
             保存本库设置
           </Button>
+          <PlayerSettings key={scope} scope={scope} />
         </>
       )}
       <p>在线来源、备份与恢复影响所有资料库，备份包含封面和歌词。</p>

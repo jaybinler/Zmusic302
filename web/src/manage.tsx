@@ -12,6 +12,7 @@ import {
 import { Panel, Button, Field, Toggle, notify } from "./ui";
 import { AccountSettings, useMusicAccount } from "./account";
 import { Pages, Checks } from "./monitor";
+import { PlayerComparison, type Comparison } from "./overlay";
 
 type Props = {
   snap: Snapshot;
@@ -46,12 +47,14 @@ export function Diagnostic({
   seed?: string;
 }) {
   const music = useMusicAccount(account, true);
+  const [comparison, compare] = useState<Comparison>();
   const [query, Q] = useState(seed || ""),
     [ua, A] = useState(navigator.userAgent),
     [songs, S] = useState<Song[]>([]),
     [result, R] = useState<Result>(),
     [err, E] = useState("");
   async function run(action: string, id = query) {
+    compare(undefined);
     E("");
     R(undefined);
     try {
@@ -61,7 +64,8 @@ export function Diagnostic({
         ...music.auth,
         ua,
       });
-      if (action === "search") {
+      if (action === "overlay") compare(data);
+      else if (action === "search") {
         S(data.songs);
         if (!data.songs.length) E("没有匹配歌曲");
       } else R(data);
@@ -93,6 +97,9 @@ export function Diagnostic({
           <Button variant="outline" job={() => run("song")}>
             按 ID 诊断
           </Button>
+          <Button variant="outline" job={() => run("overlay")}>
+            按 ID 查看播放器返回
+          </Button>
           <Button variant="outline" job={() => run("benchmark")}>
             按 ID 对照测速
           </Button>
@@ -119,11 +126,18 @@ export function Diagnostic({
               <Button variant="outline" job={() => run("song", String(s.id))}>
                 开始诊断
               </Button>
+              <Button
+                variant="outline"
+                job={() => run("overlay", String(s.id))}
+              >
+                查看播放器返回
+              </Button>
             </div>
           </div>
         ))}
         {err && <p role="alert">{err}</p>}
       </Panel>
+      {comparison && <PlayerComparison data={comparison} />}
       {result && (
         <Panel title={result.title || "诊断结果"}>
           <p>
@@ -186,7 +200,8 @@ export function Diagnostic({
               </div>
             ))}
           <p>
-            CDN　{result.host}{"　"}
+            CDN　{result.host}
+            {"　"}
             {result.approved
               ? "已批准，可进行播放验证"
               : "待审核，请前往 CDN 域名页"}
@@ -328,7 +343,8 @@ function Hosts({
     <>
       <Panel title="可信 CDN" action={<ShieldCheck />}>
         <p>
-          输入完整主机名或 *.example.org。通配符匹配所有层级的子域名，不含根域，也不能用于公共后缀。保存后生效。
+          输入完整主机名或
+          *.example.org。通配符匹配所有层级的子域名，不含根域，也不能用于公共后缀。保存后生效。
         </p>
         <p>
           保存后，暂停中的扫描请先到「扫描任务」点「继续」。若提示配置已变更，请使用同一账号点击「重新授权续扫」。
@@ -711,7 +727,8 @@ export function Manage({ page, snap, stats, update, refresh }: Props) {
           <Password />
           <Panel title="关于极音乐助手">
             <p>
-              运行身份 UID {snap.permissions.uid} / GID {snap.permissions.gid}{"　"}
+              运行身份 UID {snap.permissions.uid} / GID {snap.permissions.gid}
+              {"　"}
               ZMusic-302 v{snap.version}　播放端口 {snap.ports[0]}　管理端口{" "}
               {snap.ports[1]}
             </p>
