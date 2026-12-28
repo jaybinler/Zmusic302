@@ -98,6 +98,7 @@ class Book:
         self.groups = defaultdict(dict)
         self.track = {}
         self.values = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
+        self.cover_labels = defaultdict(lambda: defaultdict(set))
         self.remote = {}
         self.art_info = {}
         self.identities = {}
@@ -158,7 +159,9 @@ class Book:
                     if not v or v in seen:
                         continue
                     seen.add(v)
-                    self._add(group, tid, k, v, False)
+                    self._add(
+                        group, tid, k, v, False, detail.get(k) if data is base else None
+                    )
         for tid, k, v, event, decision in db.execute(
             """SELECT e.track,e.field,coalesce(e.value,r.content),e.id,e.decision FROM online_current c
         JOIN online_events e ON e.id=c.event JOIN tracks t ON t.id=c.track LEFT JOIN online_resources r ON r.hash=e.resource
@@ -172,7 +175,7 @@ class Book:
                     self.confirmed[tid] = event
                 self._add(self.track[tid], tid, k, v, confirmed if confirmed else None)
 
-    def _add(self, group, tid, k, v, confirmed):
+    def _add(self, group, tid, k, v, confirmed, detail_value=None):
         if k == "year" and rules.validity(k, v) != "有效":
             return
         if k == "coverArt":
@@ -197,6 +200,14 @@ class Book:
                 }
         key = digest(v) if k == "coverArt" else norm(k, v)
         if key:
+            if k in ("album", "albumArtist"):
+                # 只在封面比对中合并同曲 getSong 逐字佐证的乱码。保留原值及其他字段的冲突判断。
+                label = key
+                if detail_value and detail_value != v:
+                    candidate, confidence, _ = rules.inspect_field(k, v, detail_value)
+                    if confidence == "高" and candidate == detail_value:
+                        label = norm(k, detail_value)
+                self.cover_labels[group][k].add(label)
             entries = self.values[group][k][key]
             entries.append((tid, entries[0][1] if entries else v, confirmed))
 
@@ -208,19 +219,23 @@ class Book:
             return {}
         local = snap["local"]
         vals = self.values[group]
+        cover_only = strict or group not in self.stable
         for k in ("album", "year", "albumArtist"):
+            labels = vals[k] if k == "year" else self.cover_labels[group][k]
             if (
-                len(vals[k]) > 1
+                len(labels) > 1
                 or local.get(k)
-                and vals[k]
-                and norm(k, local[k]) not in vals[k]
+                and labels
+                and norm(k, local[k]) not in labels
             ):
                 return {}
-        if len(vals["album"]) != 1:
+            if len(vals[k]) > 1:
+                cover_only = True
+        if len(self.cover_labels[group]["album"]) != 1:
             return {}
         out = {}
         for k in SHARED:
-            if (strict or group not in self.stable) and k != "coverArt":
+            if cover_only and k != "coverArt":
                 continue
             if k == "album" and len({r[1] for v in vals[k].values() for r in v}) > 1:
                 continue

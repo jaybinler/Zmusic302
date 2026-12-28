@@ -487,7 +487,7 @@ export function Song({
         updated.coverSynced
           ? `封面已保存，已同步至同专辑另外 ${updated.coverSynced} 首歌曲`
           : updated.coverSynced === 0
-            ? "封面已保存，未找到可同步的同专辑歌曲"
+            ? "封面已保存，本次同步 0 首。仅补齐同专辑中无冲突、未受保护的缺失封面。"
             : updated.coverReverted
               ? `已同时撤销同专辑另外 ${updated.coverReverted} 首歌曲的封面`
               : "补全记录已更新",
