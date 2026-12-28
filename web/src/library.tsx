@@ -1124,7 +1124,13 @@ export function Library({
         />
       )}
       {tab === "在线补全" && (
-        <Online key={scope} scope={scope} initial={onlineSid} fields={fields} />
+        <Online
+          key={scope}
+          scope={scope}
+          initial={onlineSid}
+          fields={fields}
+          onChange={() => refresh()}
+        />
       )}
       {tab === "冲突复核" && (
         <Differences

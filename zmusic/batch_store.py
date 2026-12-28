@@ -630,6 +630,7 @@ def finish(db, cmd, item, rows, fields, status, reason):
     if status in ("待复核", "成功") and not rows:
         if store.snapshot(db, cmd.scope, cmd.sid)["version"] != version:
             raise Failure(409, "selection_changed")
+    inherited = None
     if rows or fields or opt.get("parent") and status in ("待复核", "成功"):
         if opt.get("parent") and not _still_pending(db, opt["parent"], item):
             db.execute(
@@ -645,8 +646,15 @@ def finish(db, cmd, item, rows, fields, status, reason):
                 from .album_match import Book
 
                 reuse = {k: v for k, v in fields.items() if v["source"] == "library"}
-                if Book(db, cmd.scope, item["peers"]).select(snap, reuse) != reuse:
+                book = (
+                    Book.for_track(db, cmd.scope, snap)
+                    if "coverArt" in reuse
+                    else Book(db, cmd.scope, item["peers"])
+                )
+                if book.select(snap, reuse) != reuse:
                     raise Failure(409, "selection_changed")
+                if "coverArt" in reuse:
+                    inherited = snap
             # 字段可以来自不同录音来源，各自写入真实证据；同一事务中任一步失败全部回滚。
             for k, row in fields.items():
                 snap = store.commit(
@@ -654,6 +662,7 @@ def finish(db, cmd, item, rows, fields, status, reason):
                     cmd.model_copy(update={"fields": [k], "version": snap["version"]}),
                     row,
                     "自动",
+                    defer_cover=inherited is not None,
                 )
             version = snap["version"]
             remaining = [k for k in json.loads(item["fields"]) if k not in fields]
@@ -713,6 +722,11 @@ def finish(db, cmd, item, rows, fields, status, reason):
         "UPDATE batch_items SET state=?,reason=?,candidates=?,version=?,signature=?,remaining=? WHERE batch=? AND track=?",
         (status, reason, _compact(rows), version, sig, json.dumps(remaining), bid, tid),
     )
+    if inherited:
+        # 子批次接管后再更新其他活跃待办，保留父项供批次回退恢复。
+        from .cover_share import reconcile
+
+        reconcile(db, cmd, inherited, snap, "自动", fields["coverArt"])
 
 
 def review_rows(db, cmd):

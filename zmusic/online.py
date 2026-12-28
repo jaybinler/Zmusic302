@@ -342,6 +342,7 @@ class Online:
         prefs,
         *,
         batch=False,
+        skip_cover=False,
         targets=(),
         mode="strict",
         albums=None,
@@ -441,7 +442,7 @@ class Online:
                             cmd,
                             local,
                             row,
-                            cover=not batch or "coverArt" in gaps,
+                            cover=not skip_cover and (not batch or "coverArt" in gaps),
                             lyrics=not batch or "lyrics" in gaps,
                         )
                     except Failure as exc:
@@ -570,13 +571,39 @@ class Online:
         return rows, errors, chosen
 
     async def _match(self, cmd, snapshot, prefs):
-        rows, errors, chosen = await self.candidates(cmd, snapshot, prefs)
-        if chosen:
-            from . import field_policy
+        from . import cover_share, field_policy
 
-            levels = await self.db(field_policy.current, cmd.scope)
-            chosen = [k for k in chosen if levels.get(k) != "忽略"]
+        missing = snapshot["local"]["missing"]
+        cover = None
+        if cmd.auto and "coverArt" in missing:
+            cover = await self.db(cover_share.local_candidate, cmd.scope, snapshot)
+        if cover and (
+            set(missing) == {"coverArt"}
+            or not any(v[0] for k, v in prefs.items() if k != "caa")
+        ):
+            rows, errors, chosen = [], {}, []
+        else:
+            rows, errors, chosen = await self.candidates(
+                cmd, snapshot, prefs, skip_cover=bool(cover)
+            )
         if chosen:
+            levels = await self.db(field_policy.current, cmd.scope)
+            chosen = [
+                k
+                for k in chosen
+                if levels.get(k) != "忽略" and not (cover and k == "coverArt")
+            ]
+        if cover:
+            snapshot = await self.db(
+                cover_share.adopt,
+                cmd,
+                snapshot,
+                cover,
+                chosen,
+                rows[0] if chosen else {},
+            )
+            chosen.append("coverArt")
+        elif chosen:
             snapshot = await self.db(
                 store.commit, cmd.model_copy(update={"fields": chosen}), rows[0], "自动"
             )

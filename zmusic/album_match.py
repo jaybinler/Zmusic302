@@ -57,19 +57,54 @@ def title(v, artist):
 class Book:
     """本次任务内的原始专辑目录，自动写入不能作为新一轮独立证据。"""
 
+    @classmethod
+    def for_track(cls, db, scope, snap):
+        """写入前重新读取本库同一发行的候选，包含任务启动后新增的歌曲。"""
+        aid = snap["detail"].get("albumId") or snap["local"].get("albumId")
+        if aid and aid != "0":
+            clause = "json_extract(t.summary,'$.albumId')=?"
+            arg = aid
+        else:
+            folder = db.execute(
+                "SELECT folder FROM track_dirs WHERE track=?", (snap["track"],)
+            ).fetchone()
+            clause = (
+                "coalesce(json_extract(t.summary,'$.albumId'),'0') IN ('','0') AND "
+            )
+            if folder and folder[0]:
+                clause += "d.folder=?"
+                arg = folder[0]
+            else:
+                clause += "d.folder IS NULL AND json_extract(t.summary,'$.year')=?"
+                arg = snap["local"].get("year")
+        ids = [
+            r[0]
+            for r in db.execute(
+                "SELECT t.id FROM tracks t LEFT JOIN track_dirs d ON d.track=t.id WHERE t.scope=? AND t.review=0 AND "
+                + clause,
+                (scope, arg),
+            )
+        ]
+        return cls(db, scope, ids or [snap["track"]])
+
     def __init__(self, db, scope, subset=None):
         restrict = " AND t.id IN (SELECT value FROM json_each(?))" if subset else ""
         args = (scope, json.dumps(list(subset))) if subset else (scope,)
         self.stable = set()
+        self.fallback = set()
+        self.artists = defaultdict(set)
+        self.confirmed = {}
+        self.sids = {}
         self.groups = defaultdict(dict)
         self.track = {}
         self.values = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
         self.remote = {}
         self.art_info = {}
         self.identities = {}
-        for tid, raw, original, detail, art in db.execute(
-            """SELECT t.id,t.summary,r.value,d.value,coalesce(a.preview,c.preview)
+        for tid, raw, original, detail, art, folder, sid in db.execute(
+            """SELECT t.id,t.summary,r.value,d.value,coalesce(a.preview,c.preview),p.folder,t.sid
         FROM tracks t JOIN observations d ON d.track=t.id AND d.verified=1 AND d.source='getSong'
+        LEFT JOIN track_dirs p ON p.track=t.id
         LEFT JOIN observations r ON r.track=t.id AND r.verified=1 AND r.source='原曲'
         LEFT JOIN assets a ON a.track=t.id AND r.track IS NOT NULL
         LEFT JOIN covers c ON c.track=t.id
@@ -81,25 +116,39 @@ class Book:
             base = json.loads(original or "{}")
             detail = json.loads(detail)
             aid = detail.get("albumId") or song.get("albumId")
+            self.sids[tid] = sid
             if not aid or aid == "0":
-                if song.get("album") and song.get("artist"):
-                    key = digest(
-                        scope,
-                        "search",
-                        norm("album", song["album"]),
-                        norm("artist", song["artist"]),
-                    )
-                    self.track[tid] = key
-                    self.groups[key][tid] = song
-                continue
-            if base.get("albumId") and base["albumId"] != aid:
-                continue
-            group = digest(scope, aid)
-            self.stable.add(group)
+                artist = song.get("albumArtist") or song.get("artist")
+                if (
+                    not song.get("album")
+                    or not artist
+                    or base.get("albumId") not in (None, "", "0")
+                ):
+                    continue
+                year = song.get("year", "")
+                anchor = folder or (
+                    year if rules.validity("year", year) == "有效" else ""
+                )
+                group = digest(
+                    scope,
+                    "search",
+                    norm("album", song["album"]),
+                    norm("artist", artist),
+                    anchor,
+                )
+                if anchor and norm("album", song["album"]) and norm("artist", artist):
+                    self.fallback.add(group)
+            else:
+                if base.get("albumId") not in (None, "", "0", aid):
+                    continue
+                group = digest(scope, aid)
+                self.stable.add(group)
             self.identities[tid] = (
                 norm("title", song.get("title", "")),
                 norm("artist", song.get("artist", "")),
             )
+            if self.identities[tid][1]:
+                self.artists[group].add(self.identities[tid][1])
             self.groups[group][tid] = song
             self.track[tid] = group
             for k in SHARED:
@@ -110,15 +159,18 @@ class Book:
                         continue
                     seen.add(v)
                     self._add(group, tid, k, v, False)
-        for tid, k, v in db.execute(
-            """SELECT e.track,e.field,coalesce(e.value,r.content) FROM online_current c
+        for tid, k, v, event, decision in db.execute(
+            """SELECT e.track,e.field,coalesce(e.value,r.content),e.id,e.decision FROM online_current c
         JOIN online_events e ON e.id=c.event JOIN tracks t ON t.id=c.track LEFT JOIN online_resources r ON r.hash=e.resource
-        WHERE t.scope=? AND t.review=0 AND e.decision IN ('确认','编辑','专辑确认') AND e.field IN ('album','albumArtist','year','coverArt')"""
+        WHERE t.scope=? AND t.review=0 AND (e.decision IN ('确认','编辑','专辑确认') OR e.field='coverArt') AND e.field IN ('album','albumArtist','year','coverArt')"""
             + restrict,
             args,
         ):
             if tid in self.track and k in SHARED and v:
-                self._add(self.track[tid], tid, k, v, True)
+                confirmed = decision in ("确认", "编辑", "专辑确认")
+                if k == "coverArt" and confirmed:
+                    self.confirmed[tid] = event
+                self._add(self.track[tid], tid, k, v, confirmed if confirmed else None)
 
     def _add(self, group, tid, k, v, confirmed):
         if k == "year" and rules.validity(k, v) != "有效":
@@ -148,11 +200,11 @@ class Book:
             entries = self.values[group][k][key]
             entries.append((tid, entries[0][1] if entries else v, confirmed))
 
-    def select(self, snap, targets):
-        """相同稳定 ID、专辑名称和年份无冲突，需两首独立原始曲目或人工确认。"""
+    def select(self, snap, targets, *, strict=False):
+        """严格模式和无稳定 ID 的发行仅复用封面，须人工确认或两首独立原曲互证。"""
         tid = snap["track"]
         group = self.track.get(tid)
-        if group not in self.stable:
+        if group not in self.stable and group not in self.fallback:
             return {}
         local = snap["local"]
         vals = self.values[group]
@@ -168,6 +220,8 @@ class Book:
             return {}
         out = {}
         for k in SHARED:
+            if (strict or group not in self.stable) and k != "coverArt":
+                continue
             if k == "album" and len({r[1] for v in vals[k].values() for r in v}) > 1:
                 continue
             if (
@@ -180,17 +234,27 @@ class Book:
             ):
                 continue
             variants = vals[k]
+            if (
+                k == "coverArt"
+                and not vals["albumArtist"]
+                and len(self.artists[group]) != 1
+            ):
+                continue
             if k == "coverArt" and len(variants) > 1:
                 if not evidence.equivalent(
                     k, {key: [self.art_info[key]] for key in variants}
                 ):
                     continue
             refs = [
-                r for group_refs in variants.values() for r in group_refs if r[0] != tid
+                r
+                for group_refs in variants.values()
+                for r in group_refs
+                if r[0] != tid and r[2] is not None
             ]
             if k == "coverArt":
                 refs.sort(
-                    key=lambda r: self.art_info[digest(r[1])]["coverArea"], reverse=True
+                    key=lambda r: (r[2], self.art_info[digest(r[1])]["coverArea"]),
+                    reverse=True,
                 )
 
             independent = {
@@ -207,6 +271,8 @@ class Book:
                 "peerCount": len(independent),
                 "peerBasis": "人工确认" if confirmed else "同专原始资料",
             }
+            if k == "coverArt" and confirmed:
+                out[k]["coverParent"] = self.confirmed[refs[0][0]]
         return out
 
     async def lookup(self, online, cmd, snap, prefs, gaps):

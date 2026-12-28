@@ -54,6 +54,8 @@ type Candidate = {
   albumArtist?: string;
 };
 type State = {
+  coverSynced?: number;
+  coverReverted?: number;
   sid: string;
   version: string;
   local: Values & { missing: string[] };
@@ -172,10 +174,12 @@ export function Online({
   scope,
   initial,
   fields,
+  onChange,
 }: {
   scope: string;
   initial: string;
   fields: Values;
+  onChange: () => Promise<void>;
 }) {
   const [data, D] = useState<View>(),
     [settingsOpen, setSettingsOpen] = useState<boolean>(),
@@ -294,7 +298,9 @@ export function Online({
           sid={sid}
           fields={fields}
           sources={sources}
-          refresh={refresh}
+          refresh={async () => {
+            await Promise.all([refresh(), onChange()]);
+          }}
         />
       )}
     </>
@@ -443,6 +449,13 @@ export function Song({
     });
   }
   async function decide(action: string, list: string[]) {
+    const cover = list.includes("coverArt");
+    const effect =
+      cover && action === "save"
+        ? "同时为同专辑缺少封面的歌曲补齐封面，已有封面保持不变。"
+        : cover && action === "undo"
+          ? "同时撤销由本次确认同步且未再修改的封面。"
+          : "仅更新本曲的独立补全记录。";
     if (
       !confirm(
         (action === "save" && row?.conflicts.length
@@ -455,16 +468,30 @@ export function Song({
           ] +
           "　" +
           list.map((k) => fields[k]).join("、") +
-          "？仅更新本曲的独立补全记录。",
+          "？" +
+          effect,
       )
     )
       return;
     await perform(async () => {
       edit("");
-      D(await request(action, { fields: list, index, token: result?.token }));
+      const updated: State = await request(action, {
+        fields: list,
+        index,
+        token: result?.token,
+      });
+      D(updated);
       reset();
       if (batch) await reload();
-      notify("补全记录已更新");
+      notify(
+        updated.coverSynced
+          ? `封面已保存，已同步至同专辑另外 ${updated.coverSynced} 首歌曲`
+          : updated.coverSynced === 0
+            ? "封面已保存，未找到可同步的同专辑歌曲"
+            : updated.coverReverted
+              ? `已同时撤销同专辑另外 ${updated.coverReverted} 首歌曲的封面`
+              : "补全记录已更新",
+      );
       await refresh();
     });
   }
@@ -609,7 +636,9 @@ export function Song({
               </p>
             )}
             {!row ? (
-              <p>没有可用候选，请调整检索词或检查来源。</p>
+              result.adopted.length ? null : (
+                <p>没有可用候选，请调整检索词或检查来源。</p>
+              )
             ) : (
               <>
                 <div className="lib-bar">

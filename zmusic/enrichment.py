@@ -157,6 +157,8 @@ def snapshot(db, scope, sid):
             + " · "
             + (proof.get("release") or proof["id"])
         )
+        if k == "coverArt" and source == "library":
+            origins[k] = "同专辑继承 · " + proof.get("peerBasis", "资料库")
     manual.update(
         r[0]
         for r in db.execute(
@@ -224,6 +226,14 @@ def snapshot(db, scope, sid):
     } - {""}
     if hints:
         base["discHint"] = next(iter(hints)) if len(hints) == 1 else "冲突"
+    # 无效的 getCoverArt 引用仍保留在详情与原始版本指纹中，不能抵消已核实的封面缺口。
+    if (
+        "coverArt" in missing
+        and "coverArt" not in internal
+        and "coverArt" not in origins
+        and resource.get("直连 getCoverArt") in ("无效图片", "无资源", "缺少引用")
+    ):
+        base.pop("coverArt", None)
     return {
         "needs": needs,
         "track": tid,
@@ -240,7 +250,7 @@ def snapshot(db, scope, sid):
     }
 
 
-def commit(db, cmd, row, decision):
+def commit(db, cmd, row, decision, *, defer_cover=False):
     """校验最新状态后原子提交，撤销只恢复当前字段的直接前驱。"""
     if not db.in_transaction:
         db.execute("BEGIN IMMEDIATE")
@@ -345,4 +355,8 @@ def commit(db, cmd, row, decision):
         from .followup import record
 
         record(db, cmd, after, decision, cmd.fields)
+    if "coverArt" in cmd.fields and not defer_cover:
+        from .cover_share import reconcile
+
+        reconcile(db, cmd, state, after, decision, row)
     return after

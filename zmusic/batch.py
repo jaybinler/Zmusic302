@@ -274,7 +274,7 @@ class Batches:
                 )
                 rows = rescore.rank(local, rows)
         gaps = missing()
-        if self.book and opt.get("albumSearch") and gaps:
+        if self.book and mode != "strict" and opt.get("albumSearch") and gaps:
             extra, problems = await self.book.lookup(
                 self.online, cmd, snap, prefs, gaps
             )
@@ -318,9 +318,17 @@ class Batches:
             targets = json.loads(item["fields"])
             local = snap["local"]
             mode = opt.get("mode", "strict")
-            if mode != "strict" and opt["auto"] and self.book is None:
+            if (
+                (mode != "strict" or "coverArt" in targets)
+                and opt["auto"]
+                and self.book is None
+            ):
                 self.book = await self.db(album_match.Book, scope)
-            reuse = self.book.select(snap, targets) if self.book else {}
+            reuse = (
+                self.book.select(snap, targets, strict=mode == "strict")
+                if self.book and opt["auto"]
+                else {}
+            )
             if reuse:
                 item["peers"] = list(self.book.groups[self.book.track[snap["track"]]])
             pending = [k for k in targets if k not in reuse]
@@ -388,6 +396,8 @@ class Batches:
                 item["route"] = rescore.route(rows, reasons, relevant, opt["auto"])
             if fields:
                 notes.insert(0, "已补 " + "、".join(rescore.LABELS[k] for k in fields))
+                if "coverArt" in reuse:
+                    notes.append("同专辑继承封面")
             await self.db(
                 data.finish, cmd, item, rows, fields, status, "；".join(notes)
             )

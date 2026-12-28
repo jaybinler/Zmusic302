@@ -285,7 +285,11 @@ def plan(db, cmd, *, retry=None):
         if cmd.mode != "strict" and {"year", "albumArtist"}.intersection(opt["fields"])
         else {}
     )
-    book = album_match.Book(db, cmd.scope) if cmd.mode != "strict" else None
+    book = (
+        album_match.Book(db, cmd.scope)
+        if cmd.mode != "strict" or "coverArt" in opt["fields"]
+        else None
+    )
     parents = []
     for i in series.pending(db, cmd.scope, ids):
         if selection and i["sid"] not in selection:
@@ -321,7 +325,7 @@ def plan(db, cmd, *, retry=None):
             json.dumps(candidates, ensure_ascii=False) if credits else i["candidates"]
         )
         rows = rescore.rank(local, candidates)
-        reuse = book.select(snap, targets) if book else {}
+        reuse = book.select(snap, targets, strict=cmd.mode == "strict") if book else {}
         accepted, reasons = rescore.decide(
             local, rows, [k for k in targets if k not in reuse], cmd.mode
         )

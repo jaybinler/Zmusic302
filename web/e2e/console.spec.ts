@@ -76,6 +76,12 @@ async def sample(source, query, timeout):
         row = dict(source="qq", id="mock-mid", title="测试单曲", artist="测试歌手")
         if isinstance(query,dict):
             row.update(album="快速搜索专辑",loaded=True,lyrics="匿名歌词样本")
+            if not query.get("_skipCover"):
+                import io
+                from PIL import Image
+                image = io.BytesIO()
+                Image.new("RGB",(128,128),"red").save(image,format="PNG")
+                row.update(providers._image(image.getvalue()))
         return [row]
     assert source == "lrc"
     return [dict(source="lrc", id="mock-1", title="测试单曲", artist="测试歌手", album="模拟专辑", lyrics="歌词预览样本")]
@@ -258,7 +264,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
     const downloaded = page.waitForEvent("download");
     await page.getByRole("button", { name: "导出汇总" }).click();
     expect((await downloaded).suggestedFilename()).toBe(
-      "library-forecast-0.4.24.json",
+      "library-forecast-0.4.25.json",
     );
     await page.screenshot({
       path: info.outputPath("forecast.png"),
@@ -278,6 +284,17 @@ runpy.run_module("zmusic", run_name="__main__")`,
       .getByRole("button", { name: "读取详情、封面和歌词", exact: true })
       .click();
     await expect(page.getByText("匿名歌词样本").first()).toBeVisible();
+    const cover = page.getByLabel("采纳封面", { exact: true });
+    await cover.check();
+    const confirmation = page.waitForEvent("dialog");
+    const saving = page.getByRole("button", { name: "保存所选 1 项" }).click();
+    const dialog = await confirmation;
+    const text = dialog.message();
+    await dialog.dismiss();
+    await saving;
+    expect(text).toContain("同专辑缺少封面");
+    expect(text).toContain("已有封面保持不变");
+    await cover.uncheck();
     await page.getByLabel("采纳专辑", { exact: true }).check();
     page.once("dialog", (d) => d.accept());
     await page.getByRole("button", { name: "保存所选 1 项" }).click();
