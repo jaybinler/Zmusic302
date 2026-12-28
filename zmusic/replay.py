@@ -12,6 +12,7 @@ from . import (
     enrichment,
     evidence,
     field_policy,
+    fill_stats,
     matching,
     providers,
     rescore,
@@ -103,17 +104,57 @@ def report(db, cmd):
     sources = Counter()
     evidence = Counter()
     stats = Counter()
+    contributions = Counter()
+    for values in proof.values():
+        contributions.update(
+            v["source"]
+            if v["source"] in providers.SOURCES or v["source"] == "library"
+            else "unknown"
+            for v in values
+        )
+    unresolved = Counter()
+    by_queue = defaultdict(Counter)
     routes = Counter()
     effective = _summary()
     samples = []
-    for tid, fields, state, reason, route, network, title, candidates in db.execute(
+    for (
+        tid,
+        fields,
+        state,
+        reason,
+        route,
+        network,
+        title,
+        candidates,
+        remaining,
+        retry,
+    ) in db.execute(
         ITEMS
-        + "SELECT i.track,i.fields,i.state,i.reason,i.route,m.network,i.title,i.candidates FROM live i LEFT JOIN fill_metrics m USING(batch,track) WHERE i.batch=? ORDER BY i.track",
+        + "SELECT i.track,i.fields,i.state,i.reason,i.route,m.network,i.title,i.candidates,i.remaining,d.retry FROM live i LEFT JOIN fill_metrics m USING(batch,track) LEFT JOIN fill_diagnostics d USING(batch,track) WHERE i.batch=? ORDER BY i.track",
         (cmd.batch,),
     ):
         if state in ("待执行", "已取消"):
             continue
         if state != "跳过":
+            gaps = set(json.loads(fields)).intersection(matching.FIELDS) - events[tid]
+            if gaps:
+                unresolved["+".join(sorted(gaps))] += 1
+            if route in (
+                "待复核",
+                "等待重试",
+                "重试已结束",
+                "待补查",
+                "来源不可用",
+                "无匹配",
+            ):
+                active = (
+                    gaps
+                    if remaining is None
+                    else set(json.loads(remaining)).intersection(matching.FIELDS)
+                )
+                if route in ("等待重试", "重试已结束") and retry:
+                    active &= diagnosis.supported(json.loads(retry))
+                by_queue[route].update(active)
             saved = json.loads(candidates)
             sources.update(
                 {r["source"] for r in saved if r.get("source") in providers.SOURCES}
@@ -146,6 +187,10 @@ def report(db, cmd):
 
     sync(db, cmd.scope)
     result.update(
+        performance=fill_stats.aggregate(db, cmd.batch),
+        contributions=contributions,
+        outstanding=unresolved,
+        queueFields=by_queue,
         completeness=field_policy.completeness(db, cmd.scope, cmd.batch),
         diagnostics=diagnosis.summarize(db, cmd.batch),
         sources=sources,
@@ -155,6 +200,8 @@ def report(db, cmd):
         effective=effective,
         samples=samples,
     )
+    if cmd.action=="statistics":
+        return fill_stats.export(result,cmd.batch)
     return result
 
 
@@ -255,7 +302,9 @@ def plan(db, cmd, *, retry=None):
             skipped["无可补缺项或已保护"] += 1
             continue
         local = snap["local"]
-        if retry and set(targets) <= field_policy.passive(local, opt):
+        if retry and not (
+            set(targets) - field_policy.passive(local, opt)
+        ) & diagnosis.supported(retry[1]):
             continue
         before[i["route"]] += 1
         candidates = evidence.apply(json.loads(i["candidates"]), credits)

@@ -244,7 +244,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
     const downloaded = page.waitForEvent("download");
     await page.getByRole("button", { name: "导出汇总" }).click();
     expect((await downloaded).suggestedFilename()).toBe(
-      "library-forecast-0.4.21.json",
+      "library-forecast-0.4.22.json",
     );
     await page.screenshot({
       path: info.outputPath("forecast.png"),
@@ -297,6 +297,18 @@ runpy.run_module("zmusic", run_name="__main__")`,
       (await request.get("http://127.0.0.1:" + player + "/healthz")).status(),
     ).toBe(200);
     await expect(button("复核候选")).toBeVisible({ timeout: 8000 });
+    await page.getByText(/查看本批次写入统计/).click();
+    await page.getByText("来源调用、缓存和采纳贡献").click();
+    await expect(page.getByText("候选条数", { exact: true })).toBeVisible();
+    const statsFile = page.waitForEvent("download");
+    await button("导出脱敏统计 JSON").click();
+    const exported = await statsFile;
+    expect(exported.suggestedFilename()).toBe("fill-summary-1.json");
+    const statsText = readFileSync(await exported.path(), "utf8");
+    expect(JSON.parse(statsText).performance.measured).toBe(1);
+    expect(statsText).not.toMatch(
+      /测试单曲|测试歌手|fixture|歌词预览样本|匿名歌词样本|unmapped/,
+    );
     await button("去复核 1 首").click();
     await expect(page.locator(".lib-entry").first()).toBeVisible();
     await page.screenshot({
@@ -531,11 +543,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await page.unroute("**/api/validation");
     await button("补全 #1").click();
     await page.getByText(/查看本批次写入统计/).click();
-    const summary = await page
-      .getByText("导出脱敏统计 JSON")
-      .getAttribute("href");
-    expect(decodeURIComponent(summary || "")).not.toContain("测试单曲");
-    expect(decodeURIComponent(summary || "")).toContain("fieldReasons");
+    expect(JSON.parse(statsText).diagnostics).toHaveProperty("fieldReasons");
     await page.getByText(/累计自动补全/).click();
     const series = await page
       .getByText("导出累计脱敏统计 JSON")
@@ -556,6 +564,15 @@ runpy.run_module("zmusic", run_name="__main__")`,
     });
     await button("离线重评并自动采纳").click();
     await expect(page.getByText(/重评自 #1/)).toBeVisible();
+    await page.getByText(/查看本批次写入统计/).click();
+    await page.getByLabel("对比基准批次").selectOption("1");
+    await expect(page.getByText("基准 #1", { exact: true })).toBeVisible();
+    const comparison = page.waitForEvent("download");
+    await button("导出脱敏统计 JSON（含对比基准）").click();
+    const compared = readFileSync(await (await comparison).path(), "utf8");
+    expect(JSON.parse(compared).baseline.batch).toBe(1);
+    expect(JSON.parse(compared).activity["请求次数"]).toBe(0);
+    expect(compared).not.toMatch(/测试单曲|测试歌手|fixture|匿名歌词样本/);
     await button("复核候选").click();
     await button("读取详情、封面和歌词").click();
     await expect(page.getByText("匿名歌词样本").first()).toBeVisible();
@@ -878,7 +895,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await page.getByRole("button", { name: "资料库维护" }).click();
     await page.getByRole("button", { name: "立即备份" }).click();
     await expect(page.getByText(/library-.*bak/)).toBeVisible();
-    await expect(page.getByText(/数据库版本 14/)).toBeVisible();
+    await expect(page.getByText(/数据库版本 15/)).toBeVisible();
     await button("检查完整性").click();
     await page.screenshot({
       path: info.outputPath("maintenance.png"),

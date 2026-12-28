@@ -24,6 +24,45 @@ TRANSIENT = {
     "upstream_error",
     "worker_failed",
 }
+NO_RETRY = {"候选值不一致", "发行版本有分歧", "已有值或受保护"}
+ERROR_CODES = TRANSIENT | {
+    "source_restricted",
+    "invalid_cover",
+    "source_credentials",
+    "not_found",
+    "invalid_keyword",
+    "source_disabled",
+    "selection_changed",
+    "cover_limit",
+    "body_limit",
+    "lyric_mismatch",
+    "worker_limit",
+}
+PROBLEM_CODES = (
+    NO_RETRY
+    | {
+        "歌手缺少跨平台佐证",
+        "专辑缺少跨平台佐证",
+        "碟轨缺少跨平台佐证",
+        "时长不足且缺少跨平台佐证",
+        "版本冲突或录音证据不足",
+        "无候选",
+        "资源正文未缓存",
+        "候选值未通过校验",
+        "无字段候选",
+        "曲名未对齐",
+        "版本标记冲突或不明确",
+        "缺少时长证据",
+        "歌词时间轴、版本或重复校验未通过",
+        "存在纯文本歌词，缺少可采纳的同步歌词",
+        "封面获取或图片校验失败",
+        "缺少发行标识",
+        "检索词无效",
+        "未能完成字段校验",
+        "仅生成候选",
+    }
+    | {label + "不一致" for label in matching.LABELS.values()}
+)
 BASIC = {"artist", "album"}
 RELEASE = set(matching.FIELDS) - {"lyrics", "coverArt"}
 CAPABILITIES = {
@@ -37,13 +76,16 @@ CAPABILITIES = {
 }
 
 
+def supported(sources):
+    """列出本次授权来源能补查的字段，封面归档必须配合发行检索。"""
+    return set().union(
+        *(CAPABILITIES.get(s, set()) for s in sources if s != "caa" or "mb" in sources)
+    )
+
+
 def relevant(errors, reasons, sources):
     """仅当失败来源能够补充未决字段时，才让该来源影响分流。"""
-    gaps = {
-        k
-        for k, v in reasons.items()
-        if v not in ("候选值不一致", "发行版本有分歧", "已有值或受保护")
-    }
+    gaps = {k for k, v in reasons.items() if v not in NO_RETRY}
     return {
         src: code
         for src, code in errors.items()
@@ -58,23 +100,7 @@ def relevant(errors, reasons, sources):
 def record(db, item, opt, route):
     """只保存受控原因、调用计数和来源代码，禁止离线重评转为后台联网。"""
     errors = {
-        s: c
-        if c
-        in TRANSIENT
-        | {
-            "source_restricted",
-            "invalid_cover",
-            "source_credentials",
-            "not_found",
-            "invalid_keyword",
-            "source_disabled",
-            "selection_changed",
-            "cover_limit",
-            "body_limit",
-            "lyric_mismatch",
-            "worker_limit",
-        }
-        else "other"
+        s: c if c in ERROR_CODES else "other"
         for s, c in item.get("errors", {}).items()
         if s in providers.SOURCES
     }
@@ -90,6 +116,13 @@ def record(db, item, opt, route):
         and not opt.get("automaticRetry")
         and retry - {"caa"}
     )
+    due = None
+    if schedule:
+        until = db.execute(
+            "SELECT max(until) FROM source_health WHERE source IN (SELECT value FROM json_each(?))",
+            (json.dumps(sorted(retry)),),
+        ).fetchone()[0]
+        due = max(int(time.time()) + 300, until or 0)
     db.execute(
         "INSERT OR REPLACE INTO fill_diagnostics VALUES(?,?,?,?,?,?,?)",
         (
@@ -99,7 +132,7 @@ def record(db, item, opt, route):
             json.dumps(errors),
             json.dumps(Counter(item.get("network", []))),
             json.dumps(sorted(retry)),
-            int(time.time()) + 300 if schedule else None,
+            due,
         ),
     )
 
@@ -130,11 +163,18 @@ def summarize(db, bid):
                     errors[src][code] += 1
             continue
         for k, v in json.loads(problems).items():
-            fields[k][v] += 1
+            if k in matching.FIELDS:
+                fields[k][v if v in PROBLEM_CODES else "其他原因"] += 1
         for src, code in json.loads(raw).items():
             if src in providers.SOURCES:
-                errors[src][code] += 1
-        calls.update(json.loads(network))
+                errors[src][code if code in ERROR_CODES else "other"] += 1
+        calls.update(
+            {
+                k: n
+                for k, n in json.loads(network).items()
+                if k in providers.SOURCES and type(n) is int
+            }
+        )
         pending += int(due is not None and route == "等待重试")
     return dict(
         fieldReasons=fields,
@@ -172,12 +212,13 @@ def claim(db, enabled):
             ITEMS
             + """
         SELECT t.sid FROM live i JOIN tracks t ON t.id=i.track JOIN fill_diagnostics d ON d.batch=i.batch AND d.track=i.track
-        WHERE i.batch=? AND d.retry=? AND d.due IS NOT NULL AND i.route='等待重试' AND t.scope=?""",
-            (bid, raw, scope),
+        WHERE i.batch=? AND d.retry=? AND d.due<=? AND i.route='等待重试' AND t.scope=?""",
+            (bid, raw, now, scope),
         )
     ]
     db.execute(
-        "UPDATE fill_diagnostics SET due=NULL WHERE batch=? AND retry=?", (bid, raw)
+        "UPDATE fill_diagnostics SET due=NULL WHERE batch=? AND retry=? AND due<=?",
+        (bid, raw, now),
     )
     if not ids:
         return None

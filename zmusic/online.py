@@ -1,6 +1,7 @@
 """管理端单曲补全。候选保留在有界服务端缓存，浏览器不能任意提交字段值或请求地址。"""
 
 import asyncio
+import json
 import re
 import secrets
 import time
@@ -9,7 +10,7 @@ from typing import Literal
 
 from pydantic import Field
 
-from . import domestic, health, matching, providers, rescore
+from . import fill_stats, domestic, health, matching, providers, rescore
 from . import enrichment as store
 from .settings import Failure, Model
 
@@ -78,14 +79,47 @@ class Online:
         for task in self.active.values():
             task.cancel()
 
+    def _cache_key(self, cmd, src, query):
+        # 请求参数与平台实际读取的字段一致，避免复制资源正文。
+        payload = query
+        if src in domestic.SOURCES and isinstance(query, dict) and "id" in query:
+            payload = {k: query[k] for k in domestic._KEYS if k in query}
+        return json.dumps([self.generation, cmd.scope, src, payload], sort_keys=True)
+
     async def _read(self, cmd, src, query):
         async with self.locks[src]:
+            state = fill_stats.context.get()
+            key = None
+            if state is not None:
+                key = self._cache_key(cmd, src, query)
+                cached = state[0].get(key)
+                if (
+                    cached is None
+                    and isinstance(query, dict)
+                    and "albumLookup" in query
+                    and not query.get("art")
+                ):
+                    # 已获取整专曲序、封面的发行资料可覆盖相同发行的简版查询。
+                    for art in (True, False):
+                        full = dict(albumLookup=query["albumLookup"], positions=True)
+                        if art:
+                            full["art"] = True
+                        cached = state[0].get(self._cache_key(cmd, src, full))
+                        if cached is not None:
+                            break
+                if cached is not None:
+                    prefs = await self.db(store.preferences, Request(action="overview"))
+                    if not prefs.get(src, (False,))[0]:
+                        raise Failure(409, "source_disabled")
+                    fill_stats.count(src, "hits")
+                    return cached
             if src not in self.cooldown:
                 self.cooldown[src] = (
                     0,
                     time.monotonic() + await self.db(health.read, src),
                 )
             if self.cooldown.get(src, (0, 0))[1] > time.monotonic():
+                fill_stats.count(src, "cooling")
                 raise Failure(429, "source_cooling")
             delay = self.last.get(src, 0) + 1.05 - time.monotonic()
             if delay > 0:
@@ -98,13 +132,19 @@ class Online:
             meter = requests_made.get()
             if meter is not None:
                 meter.append(src)
+            fill_stats.count(src, "misses")
             task = asyncio.create_task(providers.fetch(src, query, timeout))
             self.active[src] = task
             try:
                 result = await task
+                if key is not None and not any(
+                    row.get("coverError") or row.get("lyricError") for row in result
+                ):
+                    state[0].put(key, result)
                 self.cooldown[src] = (0, 0)
                 return result
             except Failure as exc:
+                fill_stats.count(src, "failed")
                 if exc.code in (
                     "source_rate",
                     "source_unavailable",
@@ -126,6 +166,9 @@ class Online:
                     if seconds:
                         await self.db(health.record, src, seconds, exc.code)
                 raise
+            except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                fill_stats.count(src, "failed")
+                raise Failure(502, "upstream_error") from exc
             except asyncio.CancelledError:
                 if asyncio.current_task().cancelling():
                     raise
@@ -157,6 +200,25 @@ class Online:
             positions = any(
                 k in targets and not row.get(k) for k in ("discNumber", "track")
             )
+            if (
+                (positions and cache.get("positions"))
+                or (
+                    "albumArtist" in targets
+                    and not row.get("albumArtist")
+                    and cache.get("checked")
+                )
+                or (
+                    "coverArt" in targets
+                    and not row.get("coverArt")
+                    and cache.get("coverArt")
+                )
+            ):
+                fill_stats.count(
+                    cache.get("coverSource", row["source"])
+                    if "coverArt" in targets and cache.get("coverArt")
+                    else row["source"],
+                    "hits",
+                )
             if (
                 row["source"] in ("netease", "qq")
                 and (
@@ -310,7 +372,8 @@ class Online:
                 items = await self._read(cmd, src, keyword)
             except Failure as exc:
                 if (
-                    not targets
+                    src == "mb"
+                    or not targets
                     or mode == "strict"
                     or len(sources) < 2
                     or exc.code not in ("timeout", "upstream_error")
@@ -365,7 +428,9 @@ class Online:
         groups = [sources]
         if targets and mode != "strict" and cmd.auto:
             primary = (
-                domestic.SOURCES if re.search(r"[一-鿿]", query) else {"mb", "lrc"}
+                {"lrc"}
+                if set(targets) == {"lyrics"} and not re.search(r"[一-鿿]", query)
+                else domestic.SOURCES
             )
             from .diagnosis import CAPABILITIES
 
@@ -375,18 +440,19 @@ class Online:
                 if set(targets) & CAPABILITIES[s]
                 or s == "mb"
                 and "coverArt" in targets
-                and "caa" in prefs
+                and prefs.get("caa", (False,))[0]
             ]
             if not usable:
                 return [], {}, []
-            # 中文检索最后才查询 MusicBrainz，已有可靠资料时直接结束。
+            # 智能批次最后才查询 MusicBrainz。仅有西文歌词需求时优先 LRCLIB。
             groups = [
                 [s for s in usable if s in primary],
                 [s for s in usable if s not in primary and s != "mb"],
             ]
-            if "mb" in usable and "mb" not in primary:
+            if "mb" in usable:
                 groups.append(["mb"])
         for group in groups:
+            gaps = set(targets)
             if rows and targets and mode != "strict" and cmd.auto:
                 gaps = set(targets) - set(
                     rescore.decide(local, rescore.rank(local, rows), targets, mode)[0]
@@ -397,8 +463,29 @@ class Online:
                     if gaps & CAPABILITIES[s]
                     or s == "mb"
                     and "coverArt" in gaps
-                    and "caa" in prefs
+                    and prefs.get("caa", (False,))[0]
                 ]
+            if (
+                batch
+                and prefs.get("caa", (False,))[0]
+                and "mb" in group
+                and gaps == {"coverArt"}
+                and self.cooldown.get("caa", (0, 0))[1] > time.monotonic()
+            ):
+                group = [s for s in group if s != "mb"]
+                errors["caa"] = "source_cooling"
+                fill_stats.count("caa", "cooling")
+            if (
+                batch
+                and "mb" in group
+                and self.cooldown.get("mb", (0, 0))[1] > time.monotonic()
+            ):
+                state = fill_stats.context.get()
+                key = self._cache_key(cmd, "mb", mb_query)
+                if state is None or key not in state[0]:
+                    group = [s for s in group if s != "mb"]
+                    errors["mb"] = "source_cooling"
+                    fill_stats.count("mb", "cooling")
             if not group:
                 continue
             results = await asyncio.gather(
@@ -417,7 +504,13 @@ class Online:
                     if problem:
                         errors[src] = problem
             if targets and mode != "strict" and cmd.auto:
-                await self._album_data(cmd, local, rows, prefs, targets, albums, errors)
+                accepted, _ = rescore.decide(
+                    local, rescore.rank(local, rows), targets, mode
+                )
+                gaps = set(targets) - accepted.keys()
+                if not gaps:
+                    break
+                await self._album_data(cmd, local, rows, prefs, gaps, albums, errors)
                 if generation != self.generation:
                     raise Failure(409, "selection_changed")
                 if set(targets) <= set(

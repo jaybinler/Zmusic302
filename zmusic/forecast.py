@@ -303,7 +303,7 @@ def evaluate(samples, albums, stats):
             ),
         )
     return dict(
-        version="0.4.21",
+        version="0.4.22",
         writes=0,
         stats=stats,
         fields=fields,

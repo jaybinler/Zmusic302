@@ -7,6 +7,8 @@ export type Coverage = {
   onlyDisc: number;
   optionalMissing: number;
   states: Record<string, number>;
+  combinations: Record<string, number>;
+  single: Record<string, number>;
   fields: Record<string, number | null>;
   levels: Record<string, string>;
 };

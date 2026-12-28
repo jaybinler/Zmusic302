@@ -1,4 +1,5 @@
 import { Completeness, type Coverage } from "./completeness";
+import { BatchAnalysis, type Metrics } from "./batch-analysis";
 import { displayNote } from "./api";
 import { useEffect, useState, useRef } from "react";
 import { api } from "./api";
@@ -13,25 +14,26 @@ type Summary = {
   outcomes: Counts;
   reasons: Counts;
 };
-type Report = Summary & {
-  completeness?: Coverage;
-  diagnostics: {
-    legacy: number;
-    scheduled: number;
-    fieldReasons: Record<string, Counts>;
-    sourceErrors: Record<string, Counts>;
-    sourceCalls: Counts;
+type Report = Summary &
+  Metrics & {
+    completeness?: Coverage;
+    diagnostics: {
+      legacy: number;
+      scheduled: number;
+      fieldReasons: Record<string, Counts>;
+      sourceErrors: Record<string, Counts>;
+      sourceCalls: Counts;
+    };
+    activity: Counts;
+    routes: Counts;
+    effective: Summary;
+    sources: Counts;
+    evidence: Counts;
+    samples: {
+      title: string;
+      values: { field: string; source: string; value: string }[];
+    }[];
   };
-  activity: Counts;
-  routes: Counts;
-  effective: Summary;
-  sources: Counts;
-  evidence: Counts;
-  samples: {
-    title: string;
-    values: { field: string; source: string; value: string }[];
-  }[];
-};
 /** 仅影响自动补缺的证据要求，始终保留版本与锁定检查。 */
 export function Mode({
   value,
@@ -70,11 +72,15 @@ const errors: CountsLabel = {
 };
 type CountsLabel = Record<string, string>;
 function Diagnosis({
+  scope,
+  jobs,
   batch,
   data,
   labels,
   name,
 }: {
+  scope: string;
+  jobs: number[];
   batch: number;
   data: Report;
   labels: Labels;
@@ -90,17 +96,6 @@ function Diagnosis({
       .sort((a, b) => b[1] - a[1])
       .map(([k, n]) => (errors[k] || displayNote(k)) + " " + n + " 首")
       .join("　");
-  const stats = {
-    batch,
-    completeness: data.completeness,
-    diagnostics: d,
-    activity,
-    routes,
-    sources,
-    evidence,
-    fields: effective.fields,
-    outcomes: effective.outcomes,
-  };
   return (
     <>
       <h4>本批曲目当前资料（含跳过项）</h4>
@@ -145,7 +140,7 @@ function Diagnosis({
       {!!d.scheduled && (
         <p>
           已安排自动重试 {d.scheduled} 首。批次完成 5
-          分钟后仅向相关来源再查一次，结果单独记录。
+          分钟后且冷却结束时仅向相关来源再查一次，结果单独记录。
         </p>
       )}
       <details>
@@ -179,15 +174,14 @@ function Diagnosis({
             <p>无未写入原因或来源异常记录</p>
           )}
       </details>
-      <a
-        download={`fill-summary-${batch}.json`}
-        href={
-          "data:application/json;charset=utf-8," +
-          encodeURIComponent(JSON.stringify(stats, null, 2))
-        }
-      >
-        导出脱敏统计 JSON
-      </a>
+      <BatchAnalysis
+        scope={scope}
+        batch={batch}
+        jobs={jobs}
+        data={data}
+        labels={labels}
+        name={name}
+      />
       {!!data.samples.length && (
         <details>
           <summary>抽查已写入记录　前 30 首</summary>
@@ -307,6 +301,7 @@ function Numbers({
 
 /** 对已有批次预览或提交重评。只有显式开启补取后，执行阶段才会访问平台。 */
 export function Replay({
+  jobs,
   scope,
   batch,
   count,
@@ -316,6 +311,7 @@ export function Replay({
   ids,
   clear,
 }: {
+  jobs: number[];
   scope: string;
   batch: number;
   count: number;
@@ -434,7 +430,14 @@ export function Replay({
             按本批次目标字段和{report.manual ? "人工采纳" : "自动写入"}
             记录统计，不含后续人工操作或回退。没有目标字段的记录不计入。
           </p>
-          <Diagnosis batch={batch} data={report} labels={fields} name={name} />
+          <Diagnosis
+            scope={scope}
+            jobs={jobs}
+            batch={batch}
+            data={report}
+            labels={fields}
+            name={name}
+          />
           <Numbers data={report} labels={fields} />
         </details>
       )}

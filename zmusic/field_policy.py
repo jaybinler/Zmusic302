@@ -83,6 +83,8 @@ def completeness(db, scope, batch=None):
     counts = Counter()
     songs = only = full = core = 0
     states = Counter()
+    combos = Counter()
+    singles = Counter()
     for raw, gaps, unknowns in rows:
         songs += 1
         song = json.loads(raw)
@@ -104,7 +106,12 @@ def completeness(db, scope, batch=None):
         counts.update(valid)
         core += CORE <= valid
         full += len(valid) == len(LEVELS)
-        only += LEVELS.keys() - valid == {DISC}
+        gaps = LEVELS.keys() - valid
+        only += gaps == {DISC}
+        if batch is not None and gaps:
+            combos["+".join(sorted(gaps))] += 1
+            if len(gaps) == 1:
+                singles.update(gaps)
 
     def rate(keys):
         return (
@@ -120,6 +127,8 @@ def completeness(db, scope, batch=None):
         coreComplete=core,
         complete=full,
         onlyDisc=only,
+        combinations=combos,
+        single=singles,
         optionalMissing=songs - counts[DISC],
         states=states,
         fields={k: rate([k]) for k in LEVELS},

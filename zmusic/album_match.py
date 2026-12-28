@@ -5,7 +5,7 @@ import json
 import re
 from collections import defaultdict
 
-from . import companions, matching, quality, rules
+from . import fill_stats, companions, matching, quality, rules
 from .settings import Failure
 from .storage import digest
 
@@ -199,40 +199,45 @@ class Book:
             )
         ):
             return [], {}
-        if key not in self.remote:
-            matches = defaultdict(list)
-            errors = {}
-            for src in ("netease", "qq"):
-                if src not in prefs:
+        if key in self.remote:
+            for src in ("qq", "netease"):
+                if src in prefs:
+                    fill_stats.count(src, "hits")
+            matches, errors = self.remote[key]
+            return matches.get(tid, []), dict(errors)
+        matches = defaultdict(list)
+        errors = {}
+        for src in ("netease", "qq"):
+            if src not in prefs:
+                continue
+            try:
+                results = await online._read(cmd, src, {"albumSearch": album})
+                exact = {
+                    r["id"]
+                    for r in results
+                    if norm("album", r["title"]) == norm("album", album)
+                }
+                if len(exact) > 2:
                     continue
-                try:
-                    results = await online._read(cmd, src, {"albumSearch": album})
-                    exact = {
-                        r["id"]
-                        for r in results
-                        if norm("album", r["title"]) == norm("album", album)
-                    }
-                    if len(exact) > 2:
+                for release in sorted(exact):
+                    items = await online._read(
+                        cmd,
+                        src,
+                        {"albumLookup": release, "positions": True, "art": True},
+                    )
+                    if not items or items[0]["id"] != release:
                         continue
-                    for release in sorted(exact):
-                        items = await online._read(
-                            cmd,
-                            src,
-                            {"albumLookup": release, "positions": True, "art": True},
-                        )
-                        if not items or items[0]["id"] != release:
-                            continue
-                        rated = compare(self.groups[key], items)
-                        for t, r in rated.items():
-                            matches[t].append(r)
-                except Failure as exc:
-                    if exc.code == "source_disabled":
-                        raise
-                    errors[src] = exc.code
-            if len(self.remote) >= 6:
-                self.remote.pop(next(iter(self.remote)))
+                    rated = compare(self.groups[key], items)
+                    for t, r in rated.items():
+                        matches[t].append(r)
+            except Failure as exc:
+                if exc.code == "source_disabled":
+                    raise
+                errors[src] = exc.code
+        if len(self.remote) >= 6:
+            self.remote.pop(next(iter(self.remote)))
+        if not errors:
             self.remote[key] = matches, errors
-        matches, errors = self.remote[key]
         return matches.get(tid, []), dict(errors)
 
 

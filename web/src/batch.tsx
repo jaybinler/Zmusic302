@@ -626,6 +626,13 @@ export function Batch({
               {closed && (
                 <Replay
                   key={job.id}
+                  jobs={view.jobs
+                    .filter(
+                      (j) =>
+                        j.id !== job.id &&
+                        ["完成", "已取消", "已回退"].includes(j.state),
+                    )
+                    .map((j) => j.id)}
                   scope={scope}
                   batch={job.id}
                   count={actionable.reduce((n, k) => n + (counts[k] || 0), 0)}

@@ -5,7 +5,7 @@ import re
 import time
 from collections import Counter
 
-from . import field_policy, diagnosis, matching, rescore, rules, series
+from . import fill_stats, field_policy, diagnosis, matching, rescore, rules, series
 from . import enrichment as store
 from .fill import ITEMS
 from .online import Request
@@ -695,6 +695,7 @@ def finish(db, cmd, item, rows, fields, status, reason):
             route = status = "待复核"
             reason += "；保留未选字段"
     diagnosis.record(db, item, opt, route)
+    fill_stats.record(db, item, rows)
     db.execute(
         "INSERT OR REPLACE INTO fill_metrics VALUES(?,?,?,?,?)",
         (bid, tid, parent, route, len(item.get("network", []))),

@@ -3,12 +3,14 @@
 import asyncio
 import json
 import sqlite3
+from collections import defaultdict, Counter
 from typing import Literal
 
 from pydantic import Field
 
 from . import (
     field_policy,
+    fill_stats,
     album_match,
     diagnosis,
     enrichment,
@@ -33,6 +35,7 @@ class BatchRequest(Model):
         "rescore_preview",
         "rescore_start",
         "report",
+        "statistics",
         "start",
         "pause",
         "resume",
@@ -108,7 +111,7 @@ class Batches:
                 return await self.db(data.view, cmd)
             if cmd.action == "options":
                 return await self.db(data.options, cmd.scope)
-            if cmd.action == "report":
+            if cmd.action in ("report", "statistics"):
                 return await self.db(replay.report, cmd)
             if cmd.action == "rescore_preview":
                 return await self.db(replay.plan, cmd)
@@ -175,17 +178,21 @@ class Batches:
 
     async def _run(self, scope, bid):
         self.albums = {}
+        cache = fill_stats.ResponseCache()
         failures = 0
         self.book = None
         try:
             while work := await self.db(data.next_item, scope, bid):
                 item, opt, prefs = work
                 item["network"] = []
+                item["stats"] = defaultdict(Counter)
+                stat_token = fill_stats.context.set((cache, item["stats"]))
                 token = requests_made.set(item["network"])
                 try:
                     status, requested = await self._item(scope, item, opt, prefs)
                 finally:
                     requests_made.reset(token)
+                    fill_stats.context.reset(stat_token)
                 if opt.get("automaticRetry") and set(
                     item.get("errors", {}).values()
                 ) & (diagnosis.TRANSIENT | {"source_restricted"}):
@@ -222,8 +229,12 @@ class Batches:
         errors = {}
 
         def missing():
-            accepted, _ = rescore.decide(local, rows, targets, mode)
-            return set(targets) - set(accepted) - field_policy.passive(local, opt)
+            accepted, reasons = rescore.decide(local, rows, targets, mode)
+            gaps = set(targets) - set(accepted) - field_policy.passive(local, opt)
+            if opt.get("automaticRetry"):
+                gaps &= diagnosis.supported(prefs)
+                gaps -= {k for k, v in reasons.items() if v in diagnosis.NO_RETRY}
+            return gaps
 
         if not targets:
             return rows, errors
@@ -332,6 +343,12 @@ class Batches:
                 notes.append("仅余可选碟号")
             elif not rows and not fields:
                 status = "失败" if errors else "待复核"
+                if (
+                    opt["auto"]
+                    and mode != "strict"
+                    and ("mb" in relevant or "source_cooling" in relevant.values())
+                ):
+                    status = "待复核"
                 if not errors:
                     notes.append("没有匹配候选")
             elif not fields or set(fields) != set(targets):
