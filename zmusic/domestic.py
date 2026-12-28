@@ -147,6 +147,8 @@ async def _qq(query):
                 "discNumber": song.index_cd,
                 "_image": album.cover_url(500) if album.mid else "",
             }
+            if query.get("_skipLyrics"):
+                return [row]
             await asyncio.sleep(1.05)
             try:
                 row["lyrics"] = (await client.lyric.get_lyric(mid)).lyric
@@ -226,11 +228,31 @@ async def _cover(src, url):
     return await asyncio.to_thread(_image, raw)
 
 
+async def _release_cover(src, release, url):
+    """同批次同平台同发行的同一封面只下载一次。缓存键不持久化。"""
+    from . import fill_stats
+    from .storage import digest
+
+    state = fill_stats.context.get()
+    if state is None:
+        return await _cover(src, url)
+    key = "cover:" + digest(src, release, str(url))
+    saved = state[0].get(key)
+    if saved is not None:
+        fill_stats.count(src, "coverHits")
+        return saved
+    image = await _cover(src, url)
+    if not image.get("coverError"):
+        state[0].put(key, image)
+    return image
+
+
 async def fetch(src, query, timeout):
     """搜索仅返回有限候选。详情按服务端 ID 获取，图片失败仍允许核实其他字段。"""
     try:
         async with asyncio.timeout(timeout):
             detail = isinstance(query, dict)
+            skip_cover = detail and query.get("_skipCover") is True
             if detail and "albumSearch" in query:
                 if src not in ("qq", "netease"):
                     raise Failure(400, "invalid_input")
@@ -249,7 +271,8 @@ async def fetch(src, query, timeout):
                 if query.get("art") and items[0].get("_image"):
                     try:
                         cleaned[0].update(
-                            await _cover(src, items[0]["_image"]), coverSource=src
+                            await _release_cover(src, release, items[0]["_image"]),
+                            coverSource=src,
                         )
                     except (
                         Failure,
@@ -261,7 +284,10 @@ async def fetch(src, query, timeout):
                         cleaned[0]["coverError"] = "invalid_cover"
                 return cleaned
             if detail:
+                skip_lyrics = query.get("_skipLyrics") is True
                 query = {k: query[k] for k in _KEYS if k in query}
+                if skip_lyrics:
+                    query["_skipLyrics"] = True
             items = await (_qq(query) if src == "qq" else _worker(src, query))
             rows = []
             for item in items[:12]:
@@ -273,10 +299,13 @@ async def fetch(src, query, timeout):
                         and row.get("release") != query["release"]
                     ):
                         raise Failure(409, "selection_changed")
-                    if item.get("_image") and row.get("release"):
+                    if not skip_cover and item.get("_image") and row.get("release"):
                         try:
                             row.update(
-                                await _cover(src, item["_image"]), coverSource=src
+                                await _release_cover(
+                                    src, row["release"], item["_image"]
+                                ),
+                                coverSource=src,
                             )
                         except Failure as exc:
                             row["coverError"] = exc.code

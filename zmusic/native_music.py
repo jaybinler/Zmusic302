@@ -88,6 +88,8 @@ def _netease(client, query):
             .date()
             .isoformat()
         )
+    if query.get("_skipLyrics"):
+        return [row]
     try:
         data = _lookup(client.lyric, item["id"])
         if not data.get("nolyric") and not data.get("uncollected"):
@@ -156,6 +158,8 @@ def _kugou(client, query):
             row["coverError"] = "source_restricted"
         except (ValueError, KeyError, TypeError, IndexError):
             row["coverError"] = "upstream_error"
+    if query.get("_skipLyrics"):
+        return [row]
     try:
         data = _lookup(client.search_lyric, row["title"] + " " + row["artist"], h)
         candidates = data.get("candidates", [])

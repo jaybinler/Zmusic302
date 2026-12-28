@@ -200,8 +200,9 @@ def report(db, cmd):
         effective=effective,
         samples=samples,
     )
-    if cmd.action=="statistics":
-        return fill_stats.export(result,cmd.batch)
+    result["policy"] = field_policy.describe(result["completeness"]["levels"])
+    if cmd.action == "statistics":
+        return fill_stats.export(result, cmd.batch)
     return result
 
 
@@ -215,6 +216,12 @@ def plan(db, cmd, *, retry=None):
     ):
         raise Failure(409, "selection_changed")
     opts = json.loads(parent["options"])
+    levels = (
+        field_policy.validate(opts.get("levels", field_policy.LEVELS))
+        if retry
+        else field_policy.current(db, cmd.scope)
+    )
+    excluded = field_policy.ignored({"levels": levels})
     ids = series.family(db, cmd.scope, cmd.batch) if cmd.joint else [cmd.batch]
     if cmd.joint:
         permitted = set(opts["sources"])
@@ -225,7 +232,7 @@ def plan(db, cmd, *, retry=None):
             permitted.intersection_update(json.loads(raw).get("sources", []))
         opts["sources"] = sorted(permitted)
     enabled = []
-    if cmd.resources and set(cmd.fields) & rescore.RESOURCE:
+    if cmd.resources and (set(cmd.fields) - excluded) & rescore.RESOURCE:
         enabled = sorted(
             s
             for (s,) in db.execute("SELECT source FROM online_sources WHERE enabled=1")
@@ -245,6 +252,7 @@ def plan(db, cmd, *, retry=None):
     if cmd.search and not set(search) - {"caa"}:
         raise Failure(409, "source_disabled")
     opt = {
+        "levels": levels,
         "mode": cmd.mode,
         "joint": cmd.joint,
         "albumSearch": cmd.album_search and cmd.search,
@@ -274,7 +282,7 @@ def plan(db, cmd, *, retry=None):
     forecast = Counter()
     credits = (
         evidence.credits(db, ids)
-        if cmd.mode != "strict" and "albumArtist" in opt["fields"]
+        if cmd.mode != "strict" and {"year", "albumArtist"}.intersection(opt["fields"])
         else {}
     )
     book = album_match.Book(db, cmd.scope) if cmd.mode != "strict" else None
@@ -301,6 +309,7 @@ def plan(db, cmd, *, retry=None):
         if not targets:
             skipped["无可补缺项或已保护"] += 1
             continue
+        targets = [k for k in targets if k not in excluded]
         local = snap["local"]
         if retry and not (
             set(targets) - field_policy.passive(local, opt)
@@ -334,6 +343,8 @@ def plan(db, cmd, *, retry=None):
             else "待复核"
         ] += 1
         _count(result, targets, accepted)
+        if not targets and not extra:
+            result["ignoredOnly"] = result.get("ignoredOnly", 0) + 1
         if set(targets) - accepted.keys() and not reasons and not extra:
             result["optionalOnly"] = result.get("optionalOnly", 0) + 1
         result["reasons"].update(set(reasons.values()))
@@ -345,7 +356,12 @@ def plan(db, cmd, *, retry=None):
             ] += 1
         if (
             search and set(reasons) - field_policy.passive(local, opt)
-        ) or rescore.detail_target(local, rows, set(targets) - set(accepted), enabled):
+        ) or rescore.detail_target(
+            local,
+            rows,
+            set(targets) - set(accepted) - field_policy.passive(local, opt),
+            enabled,
+        ):
             lookups += 1
         if accepted and len(samples) < 30:
             samples.append(
@@ -387,6 +403,7 @@ def plan(db, cmd, *, retry=None):
             result,
             token=token,
             pending=len(items),
+            policy=field_policy.describe(levels),
             skipped=skipped,
             lookups=lookups,
             forecast=forecast,

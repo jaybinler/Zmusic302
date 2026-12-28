@@ -7,6 +7,7 @@ type Counts = Record<string, number>;
 type Platform = {
   calls?: number;
   hits?: number;
+  coverHits?: number;
   misses?: number;
   failed?: number;
   cooling?: number;
@@ -15,6 +16,7 @@ type Platform = {
   errorRate: number | null;
 };
 export type Metrics = {
+  policy: { name: string; levels: Record<string, string> };
   performance: {
     platforms: Record<string, Platform>;
     measured: number;
@@ -171,6 +173,7 @@ export function BatchAnalysis({
                   "写入字段",
                   "命中",
                   "命中率",
+                  "封面复用",
                   "失败",
                   "错误率",
                   "冷却拦截",
@@ -194,6 +197,7 @@ export function BatchAnalysis({
                     <td>{data.contributions[k] || 0}</td>
                     <td>{p ? p.hits || 0 : "—"}</td>
                     <td>{percent(p?.cacheRate)}</td>
+                    <td>{p ? p.coverHits || 0 : "—"}</td>
                     <td>{p ? p.failed || 0 : "—"}</td>
                     <td>{percent(p?.errorRate)}</td>
                     <td>{p ? p.cooling || 0 : "—"}</td>
@@ -204,7 +208,7 @@ export function BatchAnalysis({
           </table>
         </div>
         <small>
-          候选条数按归并后、存档截断前统计，含重评复用。命中率按缓存命中与实际调用合计计算，错误率只统计实际调用失败。冷却拦截不计入请求。
+          候选条数按归并后、存档截断前统计，含重评复用。命中率按缓存命中与实际调用合计计算，错误率只统计实际调用失败。冷却拦截不计入请求。封面复用单列国内平台详情中省去的重复下载。
         </small>
       </details>
       <label>
@@ -231,6 +235,11 @@ export function BatchAnalysis({
           <p>
             按各批次独立统计。选曲、字段及来源不同会影响结果，待办为当前状态。
           </p>
+          {Object.entries(data.policy.levels).some(
+            ([key, value]) => prior.policy.levels[key] !== value,
+          ) && (
+            <p>两批字段策略不同，核心完整率和待办数量可能受规则变化影响。</p>
+          )}
           <div className="scroll">
             <table>
               <thead>

@@ -27,6 +27,7 @@ class BatchRequest(Model):
     """受管理端登录保护的批量操作。只接受当前分区内的摘要标识。"""
 
     action: Literal[
+        "policy_save",
         "options",
         "series",
         "groups",
@@ -49,6 +50,8 @@ class BatchRequest(Model):
         "reopen",
         "rollbackPreview",
     ]
+    levels: dict[str, str] = Field(default_factory=dict, max_length=9)
+    previous: dict[str, str] = Field(default_factory=dict, max_length=9)
     scope: str = Field(pattern=r"^[0-9a-f]{1,64}$")
     batch: int = Field(default=0, ge=0, le=2147483647)
     fields: list[str] = Field(
@@ -97,6 +100,8 @@ class Batches:
         async with self.library.control:
             if self.library.restoring:
                 raise Failure(409, "busy")
+            if cmd.action == "policy_save":
+                return await self.db(field_policy.save, cmd)
             if cmd.action == "series":
                 from .series import report
 
@@ -231,6 +236,8 @@ class Batches:
         def missing():
             accepted, reasons = rescore.decide(local, rows, targets, mode)
             gaps = set(targets) - set(accepted) - field_policy.passive(local, opt)
+            if reasons.get("lyrics") == "纯音乐":
+                gaps.discard("lyrics")
             if opt.get("automaticRetry"):
                 gaps &= diagnosis.supported(prefs)
                 gaps -= {k for k, v in reasons.items() if v in diagnosis.NO_RETRY}
@@ -245,7 +252,13 @@ class Batches:
             )
             if target:
                 try:
-                    detail = await self.online.resources(cmd, local, target)
+                    detail = await self.online.resources(
+                        cmd,
+                        local,
+                        target,
+                        cover="coverArt" in gaps,
+                        lyrics="lyrics" in gaps,
+                    )
                     if "lyrics" not in gaps:
                         detail.pop("lyrics", None)
                     rows = rescore.rank(local, [detail, *rows])
@@ -327,6 +340,12 @@ class Batches:
                 if opt["auto"]
                 else dict.fromkeys(targets, "仅生成候选")
             )
+            if (
+                opt["auto"]
+                and reasons.get("lyrics") in ("无候选", "无字段候选", "暂无歌词")
+                and diagnosis.relevant(errors, {"lyrics": reasons["lyrics"]}, prefs)
+            ):
+                item["problems"]["lyrics"] = "歌词检索失败"
             if opt["auto"]:
                 active = field_policy.unresolved(local, opt, reasons)
                 item["passive"] = reasons.keys() - active.keys()
@@ -338,9 +357,16 @@ class Batches:
             if not opt["auto"]:
                 fields = {}
             notes = [f"{s} · {code}" for s, code in errors.items()]
-            if opt["auto"] and not reasons and set(targets) - fields.keys():
+            if not targets and opt.get("parent"):
                 status = "成功"
-                notes.append("仅余可选碟号")
+                notes.append("按策略忽略")
+            elif opt["auto"] and not reasons and set(targets) - fields.keys():
+                status = "成功"
+                notes.append(
+                    "仅余可选碟号"
+                    if set(targets) - fields.keys() == {"discNumber"}
+                    else "仅余可选字段"
+                )
             elif not rows and not fields:
                 status = "失败" if errors else "待复核"
                 if (

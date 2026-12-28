@@ -30,8 +30,12 @@ export function Completeness({
         <strong>{percent(data.all)}</strong>　仅缺碟号 {data.onlyDisc} 首
       </summary>
       <p>
-        按当前 {data.songs}{" "}
-        首歌曲的有效字段数计算。核心统计含曲名、歌手、专辑、封面和歌词，全部统计另含年份、专辑歌手、轨号和碟号。
+        按当前 {data.songs} 首歌曲的有效字段数计算。核心统计含
+        {Object.entries(data.levels)
+          .filter(([, level]) => ["核心", "高"].includes(level))
+          .map(([k]) => labels[k] || k)
+          .join("、")}
+        。全部统计含九项。
       </p>
       <p>
         全部补全 {data.complete} 首　仅核心补全完成{" "}

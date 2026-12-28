@@ -2,7 +2,7 @@
 
 import re
 
-from . import evidence, quality, rules
+from . import evidence, quality, rules, song_keys
 from .companions import lyric_type
 
 DURATION_TOLERANCE = 2
@@ -26,7 +26,7 @@ LABELS = {
     "year": "年份",
 }
 VERSION = re.compile(
-    r"现场|演唱会|翻唱|重制|重录|混音|伴奏|原声|合辑|精选|典藏|金曲|群星|纪念|豪华|清唱|不插电|[国粤]语版|(?<![a-z])(?:live|cover|remaster(?:ed)?|remix|instrumental|deluxe|acoustic|karaoke|version|edit|demo|unplugged|mono|stereo|compilation)(?![a-z])",
+    r"现场|演唱会|翻唱|重制|重录|混音|伴奏|纯音乐|钢琴版|DJ版|加速版|降调版|原声|合辑|精选|典藏|金曲|群星|纪念|豪华|清唱|不插电|[国粤]语版|(?<![a-z])(?:live|cover|remaster(?:ed)?|remix|instrumental|deluxe|acoustic|karaoke|version|edit|demo|unplugged|mono|stereo|compilation)(?![a-z])",
     re.IGNORECASE,
 )
 STAMP = re.compile(r"\[(\d{1,3}):([0-5]\d)(?:[.:](\d{1,3}))?\]")
@@ -36,14 +36,48 @@ def _seconds(item):
     return float(rules.number("duration", item.get("duration", "")) or 0)
 
 
+def lyric_status(text):
+    """识别平台占位内容，避免把提示语或整首重复内容当作歌词。"""
+    lines = [
+        re.sub(r"\[[^\]]*\]|\s+|[。！!，,.~～]", "", s).casefold()
+        for s in text.splitlines()
+    ]
+    lines = [s for s in lines if s]
+    if not lines:
+        return "歌词正文为空"
+    if all(
+        re.fullmatch(
+            r"(?:本歌曲?为?)?纯音乐(?:请欣赏|无歌词|请您欣赏)?|instrumental", s
+        )
+        for s in lines
+    ):
+        return "纯音乐"
+    if all(
+        re.fullmatch(
+            r"(?:暂时)?暂无歌词|暂无歌词信息|暂无同步歌词|该歌曲暂无歌词|nolyrics(?:available)?",
+            s,
+        )
+        for s in lines
+    ):
+        return "暂无歌词"
+    if len(lines) >= 5 and len(set(lines)) == 1:
+        return "歌词整段重复"
+    return ""
+
+
 def _timeline(local, row):
     text = row["lyrics"]
     stamps = [
         int(m) * 60 + int(s) + float("0." + (f or "0"))
         for m, s, f in STAMP.findall(text)
     ]
-    if not re.sub(r"\[[^\]]*\]|\s+", "", text):
-        return "异常", "歌词正文为空"
+    if problem := lyric_status(text):
+        return "异常", problem
+    if any(
+        re.search(r"\[(?:ti|ar):", line, re.I) and STAMP.search(line)
+        for line in text.splitlines()
+    ):
+        return "异常", "时间轴异常"
     if not stamps and not row.get("synced") and not re.search(r"\[\d+:", text):
         return "纯文本", "已有同步歌词" if lyric_type(
             local.get("lyrics", "")
@@ -53,7 +87,14 @@ def _timeline(local, row):
         or len(stamps) != len(re.findall(r"\[\d+:", text))
         or not STAMP.sub("", text).strip()
         or stamps != sorted(stamps)
-        or re.search(r"\[offset:\s*[+-]?[1-9]", text, re.IGNORECASE)
+        or any(
+            not re.fullmatch(r"[+-]?0+", m.strip())
+            for m in re.findall(r"\[offset:([^\]]*)\]", text, re.I)
+        )
+        or any(
+            STAMP.search(line) and not STAMP.match(line.strip().lstrip("\ufeff"))
+            for line in text.splitlines()
+        )
     ):
         return "异常", "时间轴异常"
     length = _seconds(local) or _seconds(row)
@@ -106,10 +147,25 @@ def assess(local, row):
             conflicts.append(LABELS[k] + "不一致")
         elif w and not ok:
             conflicts.append(LABELS[k] + "证据不足")
+    if (
+        (not points["曲名"] or not points["歌手"])
+        and points["时长"]
+        and points["专辑"]
+        and not row.get("edition")
+    ):
+        method = song_keys.compare(local, row, VERSION)
+        if method:
+            points.update(曲名=30, 歌手=25)
+            conflicts = [c for c in conflicts if c not in ("曲名不一致", "歌手不一致")]
+            row = dict(row, creditMatch=method)
     versions = [
         set(
             VERSION.findall(
-                " ".join(x.get(k, "") for k in ("title", "album", "edition")).lower()
+                quality.simplified(
+                    " ".join(
+                        x.get(k, "") for k in ("title", "album", "edition")
+                    ).lower()
+                )
             )
         )
         for x in (local, row)
@@ -134,6 +190,8 @@ def assess(local, row):
             blocked["lyrics"] = problem or "录音版本冲突"
         elif duplicate_lyrics(local, text):
             blocked["lyrics"] = "歌词内容重复"
+    if row.get("instrumental") in (True, "True", "1"):
+        blocked["lyrics"] = "纯音乐"
     for field in ("year", "discNumber", "track"):
         if field in row and rules.validity(field, row[field]) != "有效":
             blocked[field] = "无效数值"

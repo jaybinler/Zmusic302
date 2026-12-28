@@ -10,7 +10,7 @@ from typing import Literal
 
 from pydantic import Field
 
-from . import fill_stats, domestic, health, matching, providers, rescore
+from . import song_keys, fill_stats, domestic, health, matching, providers, rescore
 from . import enrichment as store
 from .settings import Failure, Model
 
@@ -83,7 +83,11 @@ class Online:
         # 请求参数与平台实际读取的字段一致，避免复制资源正文。
         payload = query
         if src in domestic.SOURCES and isinstance(query, dict) and "id" in query:
-            payload = {k: query[k] for k in domestic._KEYS if k in query}
+            payload = {
+                k: query[k]
+                for k in (*domestic._KEYS, "_skipCover", "_skipLyrics")
+                if k in query
+            }
         return json.dumps([self.generation, cmd.scope, src, payload], sort_keys=True)
 
     async def _read(self, cmd, src, query):
@@ -176,9 +180,14 @@ class Online:
             finally:
                 self.active.pop(src, None)
 
-    async def resources(self, cmd, local, row):
+    async def resources(self, cmd, local, row, *, cover=True, lyrics=True):
         """仅使用服务端选定的曲目证据读取详情，保留统一的开关和限流校验。"""
-        items = await self._read(cmd, row["source"], row)
+        query = dict(row)
+        if not cover:
+            query["_skipCover"] = True
+        if not lyrics:
+            query["_skipLyrics"] = True
+        items = await self._read(cmd, row["source"], query)
         if not items:
             raise Failure(404, "not_found")
         return matching.assess(local, items[0])
@@ -267,8 +276,10 @@ class Online:
                 "coverArea",
                 "coverPixels",
             ):
-                if k in cache:
-                    row.setdefault(k, cache[k])
+                if k in cache and k not in row:
+                    row[k] = cache[k]
+                    if k in ("albumArtist", "year"):
+                        row.setdefault("cacheDerived", []).append(k)
             if (
                 "coverArt" in targets
                 and not row.get("coverArt")
@@ -366,7 +377,7 @@ class Online:
         )
         generation = self.generation
 
-        async def candidates(src):
+        async def candidates(src, gaps):
             keyword = mb_query if src == "mb" else query
             try:
                 items = await self._read(cmd, src, keyword)
@@ -385,6 +396,24 @@ class Online:
                 if batch
                 else [matching.assess(local, r) for r in items]
             )
+            if (
+                batch
+                and cmd.auto
+                and mode != "strict"
+                and src in domestic.SOURCES
+                and not cmd.query.strip()
+                and set(gaps) & rescore.RESOURCE
+                and not any(r["points"]["曲名"] and r["points"]["歌手"] for r in ranked)
+                and (alternate := song_keys.alternative(title, artist))
+                and alternate != query
+            ):
+                try:
+                    more = await self._read(cmd, src, alternate)
+                    ranked = rescore.rank(local, [*items, *more])
+                except Failure as exc:
+                    if exc.code == "source_disabled":
+                        raise
+                    return ranked, exc.code
             ranked.sort(key=lambda r: r["score"], reverse=True)
             error = None
             if src in domestic.SOURCES and ranked:
@@ -403,23 +432,27 @@ class Online:
                         not row["points"]["版本"]
                         or (
                             any(c.endswith("不一致") for c in row["conflicts"])
-                            and not (
-                                "lyrics" in targets and rescore.recording_match(row)
-                            )
+                            and not ("lyrics" in gaps and rescore.recording_match(row))
                         )
                     ):
                         continue
                     try:
-                        ranked[idx] = await self.resources(cmd, local, row)
+                        ranked[idx] = await self.resources(
+                            cmd,
+                            local,
+                            row,
+                            cover=not batch or "coverArt" in gaps,
+                            lyrics=not batch or "lyrics" in gaps,
+                        )
                     except Failure as exc:
                         error = exc.code
                         if error == "not_found":
                             continue
                         break
-                    if limit > 1 and set(targets) <= set(
-                        rescore.decide(
-                            local, rescore.rank(local, ranked), targets, mode
-                        )[0]
+                    if limit > 1 and set(gaps) <= set(
+                        rescore.decide(local, rescore.rank(local, ranked), gaps, mode)[
+                            0
+                        ]
                     ):
                         break
             return ranked, error
@@ -454,9 +487,12 @@ class Online:
         for group in groups:
             gaps = set(targets)
             if rows and targets and mode != "strict" and cmd.auto:
-                gaps = set(targets) - set(
-                    rescore.decide(local, rescore.rank(local, rows), targets, mode)[0]
+                accepted, problems = rescore.decide(
+                    local, rescore.rank(local, rows), targets, mode
                 )
+                gaps = set(targets) - accepted.keys()
+                if problems.get("lyrics") == "纯音乐":
+                    gaps.discard("lyrics")
                 group = [
                     s
                     for s in group
@@ -489,7 +525,7 @@ class Online:
             if not group:
                 continue
             results = await asyncio.gather(
-                *(candidates(s) for s in group), return_exceptions=True
+                *(candidates(s, gaps) for s in group), return_exceptions=True
             )
             if generation != self.generation:
                 raise Failure(409, "selection_changed")
@@ -504,10 +540,12 @@ class Online:
                     if problem:
                         errors[src] = problem
             if targets and mode != "strict" and cmd.auto:
-                accepted, _ = rescore.decide(
+                accepted, problems = rescore.decide(
                     local, rescore.rank(local, rows), targets, mode
                 )
                 gaps = set(targets) - accepted.keys()
+                if problems.get("lyrics") == "纯音乐":
+                    gaps.discard("lyrics")
                 if not gaps:
                     break
                 await self._album_data(cmd, local, rows, prefs, gaps, albums, errors)
@@ -533,6 +571,11 @@ class Online:
 
     async def _match(self, cmd, snapshot, prefs):
         rows, errors, chosen = await self.candidates(cmd, snapshot, prefs)
+        if chosen:
+            from . import field_policy
+
+            levels = await self.db(field_policy.current, cmd.scope)
+            chosen = [k for k in chosen if levels.get(k) != "忽略"]
         if chosen:
             snapshot = await self.db(
                 store.commit, cmd.model_copy(update={"fields": chosen}), rows[0], "自动"

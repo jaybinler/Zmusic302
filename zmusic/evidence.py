@@ -5,7 +5,7 @@ import re
 import unicodedata
 from collections import defaultdict
 
-from . import quality
+from . import quality, rules
 
 
 class ResourceDigest(str):
@@ -29,47 +29,66 @@ def _key(row):
 
 
 def credits(db, batch):
-    """要求同平台同发行的不同曲目明确署名一致。任何分歧都阻止共享。"""
-    groups = defaultdict(lambda: defaultdict(dict))
-    for (raw,) in db.execute(
-        """SELECT i.candidates FROM batch_items i JOIN tracks t ON t.id=i.track
-      WHERE i.batch IN (SELECT value FROM json_each(?)) AND t.review=0 AND i.state IN ('成功','待复核','已复核')""",
+    """同平台、发行 ID、专辑名下汇总原始署名和年份。冲突或重复录音不贡献额外票数。"""
+    groups = defaultdict(lambda: defaultdict(lambda: defaultdict(dict)))
+    for tid, raw in db.execute(
+        """SELECT i.track,i.candidates FROM batch_items i JOIN tracks t ON t.id=i.track
+        WHERE i.batch IN (SELECT value FROM json_each(?)) AND t.review=0 AND i.state IN ('成功','待复核','已复核')""",
         (json.dumps(batch if isinstance(batch, list) else [batch]),),
     ):
         for row in json.loads(raw):
             if (
-                not all(
-                    row.get(k)
-                    for k in ("source", "release", "album", "albumArtist", "id")
-                )
+                not all(row.get(k) for k in ("source", "release", "album", "id"))
                 or row.get("edition")
-                or row.get("sharedCredit")
+                or row.get("release") == "0"
+                or any(c.endswith("不一致") for c in row.get("conflicts", []))
             ):
                 continue
-            if any(c.endswith("不一致") for c in row.get("conflicts", [])):
-                continue
-            name = quality.normalize("albumArtist", row["albumArtist"])[0]
-            if name:
-                groups[_key(row)][name][row["id"]] = row["albumArtist"]
+            for k, flag in (("year", "sharedYear"), ("albumArtist", "sharedCredit")):
+                if (
+                    row.get(flag)
+                    or k in (row.get("cacheDerived") or ())
+                    or rules.validity(k, row.get(k)) != "有效"
+                ):
+                    continue
+                normalized = quality.normalize(k, row[k])[0]
+                if normalized:
+                    groups[_key(row)][k][normalized][(tid, row["id"])] = (
+                        normalized if k == "year" else row[k]
+                    )
     result = {}
-    for key, variants in groups.items():
-        if len(variants) == 1:
-            songs = next(iter(variants.values()))
-            if len(songs) >= 2:
-                result[key] = next(iter(songs.values()))
+    for key, values in groups.items():
+        if any(len(variants) > 1 for variants in values.values()):
+            continue
+        facts = {}
+        for field, variants in values.items():
+            refs = next(iter(variants.values()))
+            count = min(len({t for t, _ in refs}), len({song for _, song in refs}))
+            if count >= 2:
+                facts[field] = (next(iter(refs.values())), count)
+        if facts:
+            result[key] = facts
     return result
 
 
 def apply(rows, index):
-    """只补候选缺少的专辑署名，仍须经过正常录音及字段校验。"""
+    """只补缺项，保留继承标志和独立曲目数。新值仍须经过录音和发行校验。"""
     if index:
-        for r in rows:
-            if (
-                not r.get("albumArtist")
-                and r.get("release")
-                and (name := index.get(_key(r)))
+        for row in rows:
+            if not row.get("release") or row.get("edition"):
+                continue
+            facts = index.get(_key(row), {})
+            if any(
+                row.get(k)
+                and quality.normalize(k, row[k])[0] != quality.normalize(k, v)[0]
+                for k, (v, n) in facts.items()
             ):
-                r.update(albumArtist=name, sharedCredit=True)
+                continue
+            for k, (v, n) in facts.items():
+                if not row.get(k):
+                    row[k] = v
+                    row["sharedYear" if k == "year" else "sharedCredit"] = True
+                    row.setdefault("releasePeers", {})[k] = n
     return rows
 
 

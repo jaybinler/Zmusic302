@@ -14,6 +14,7 @@ LABELS = {
     "albumArtist": "专辑艺术家",
 }
 _DERIVED = {
+    "creditMatch",
     "eligible",
     "score",
     "points",
@@ -189,6 +190,14 @@ def decide(local, rows, targets, mode="strict"):
                     )
                 ):
                     matches = [r for group in synced.values() for r in group]
+                    matches.sort(
+                        key=lambda r: (
+                            r["points"]["专辑"],
+                            -abs(matching._seconds(local) - matching._seconds(r)),
+                            bool(r.get("loaded")),
+                        ),
+                        reverse=True,
+                    )
                     selected[k] = dict(
                         matches[0], corroborated=sorted({r["source"] for r in matches})
                     )
@@ -196,6 +205,23 @@ def decide(local, rows, targets, mode="strict"):
                 if len(synced) > 1:
                     reasons[k] = "候选值不一致"
                     continue
+        if k == "lyrics" and not any(
+            r.get("lyrics") and "lyrics" not in r["blocked"] for r in strong
+        ):
+            states = {r["blocked"].get("lyrics") for r in strong}
+            if "纯音乐" in states:
+                reasons[k] = "纯音乐"
+                continue
+            if (
+                "暂无歌词" in states
+                or strong
+                and not any(
+                    r.get("lyrics") or r.get("lyricError") or r.get("loaded") is False
+                    for r in strong
+                )
+            ):
+                reasons[k] = "暂无歌词"
+                continue
         if not strong:
             reasons[k] = "版本冲突或录音证据不足" if rows else "无候选"
             continue
@@ -234,6 +260,29 @@ def decide(local, rows, targets, mode="strict"):
                 and (not smart or not local.get("album") or r["points"]["专辑"])
             ]
         )
+        if k == "coverArt" and smart:
+            evidence = [
+                r
+                for r in evidence
+                if not (
+                    local.get("albumArtist")
+                    and r.get("albumArtist")
+                    and _norm("albumArtist", local["albumArtist"])
+                    != _norm("albumArtist", r["albumArtist"])
+                )
+            ]
+            if (
+                len(
+                    {
+                        _norm("year", r["year"])
+                        for r in evidence
+                        if r.get("year") and "year" not in r["blocked"]
+                    }
+                )
+                > 1
+            ):
+                reasons[k] = "发行版本有分歧"
+                continue
         values = _value(k, evidence)
         if not values:
             reasons[k] = (
@@ -321,8 +370,14 @@ def decide(local, rows, targets, mode="strict"):
 
 def detail_target(local, rows, remaining, enabled):
     """每首最多选一个已知标识补取缺少的资源，拒绝用关键词重新搜索。"""
+    resources = remaining & RESOURCE
+    if "lyrics" in resources and any(
+        r.get("blocked", {}).get("lyrics") == "纯音乐" and aligned(local, r)
+        for r in rows
+    ):
+        resources.discard("lyrics")
     if (
-        not remaining & RESOURCE
+        not resources
         or local.get("multi")
         or not local.get("artist")
         or not local.get("duration")

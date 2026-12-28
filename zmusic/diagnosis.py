@@ -24,7 +24,7 @@ TRANSIENT = {
     "upstream_error",
     "worker_failed",
 }
-NO_RETRY = {"候选值不一致", "发行版本有分歧", "已有值或受保护"}
+NO_RETRY = {"纯音乐", "候选值不一致", "发行版本有分歧", "已有值或受保护"}
 ERROR_CODES = TRANSIENT | {
     "source_restricted",
     "invalid_cover",
@@ -57,6 +57,9 @@ PROBLEM_CODES = (
         "存在纯文本歌词，缺少可采纳的同步歌词",
         "封面获取或图片校验失败",
         "缺少发行标识",
+        "暂无歌词",
+        "歌词检索失败",
+        "歌词整段重复",
         "检索词无效",
         "未能完成字段校验",
         "仅生成候选",
@@ -243,7 +246,13 @@ def field_reasons(rows, reasons):
     """只输出预定义的字段分类，避免将曲名、标识、歌词或异常文本带入导出。"""
     result = dict(reasons)
     for field, problem in reasons.items():
-        if problem == "版本冲突或录音证据不足" and rows:
+        if (
+            field == "lyrics"
+            and any(r.get("blocked", {}).get(field) == "歌词整段重复" for r in rows)
+            and problem == "候选值未通过校验"
+        ):
+            result[field] = "歌词整段重复"
+        elif problem == "版本冲突或录音证据不足" and rows:
             top = rows[0]
             points = top["points"]
             if not points["曲名"]:

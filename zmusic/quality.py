@@ -20,6 +20,11 @@ def _converter():
     return OpenCC("t2s")
 
 
+def simplified(value):
+    """复用简繁转换器生成只读检索键。"""
+    return _converter().convert(value)
+
+
 def title_query(value):
     """只清除明确的数字序号前缀，保留版本信息。"""
     return re.sub(

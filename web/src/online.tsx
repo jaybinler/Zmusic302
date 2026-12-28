@@ -37,6 +37,10 @@ type Candidate = {
   blocked: Values;
   conflicts: string[];
   lyricType?: string;
+  creditMatch?: string;
+  peerBasis?: string;
+  peerCount?: number;
+  releasePeers?: Record<string, number>;
   image?: string;
   title: string;
   artist?: string;
@@ -269,7 +273,8 @@ export function Online({
                 )}
                 {songs.map((s) => (
                   <option value={s.sid} key={s.sid}>
-                    {s.title}　{s.artist}　{s.sid}{"　"}
+                    {s.title}　{s.artist}　{s.sid}
+                    {"　"}
                     {s.missing.map((k) => fields[k]).join(" / ")}
                   </option>
                 ))}
@@ -619,7 +624,8 @@ export function Song({
                   >
                     {result.rows.map((r, i) => (
                       <option key={i} value={i}>
-                        {r.score} 分　{name(r.source)}{"　"}
+                        {r.score} 分　{name(r.source)}
+                        {"　"}
                         {[
                           r.title,
                           r.artist,
@@ -640,7 +646,8 @@ export function Song({
                   <strong>
                     {row.title}　{row.artist}
                   </strong>
-                  {"　"}{row.album}　{row.duration || "—"} 秒　{row.date}{" "}
+                  {"　"}
+                  {row.album}　{row.duration || "—"} 秒　{row.date}{" "}
                   {row.edition} {row.country}
                 </p>
                 <p>
@@ -891,7 +898,8 @@ export function Song({
                       </small>
                       {row?.[k] && (
                         <small>
-                          {name(row.source)}{"　"}
+                          {name(row.source)}
+                          {"　"}
                           {row[k] === local[k]
                             ? "相同"
                             : local[k]
@@ -948,6 +956,19 @@ export function Song({
               {when(e.stamp)}　{fields[e.field]}　{e.decision}　{e.value}{" "}
               {name(e.evidence.source)} {e.evidence.title} {e.evidence.date}{" "}
               {e.evidence.edition} {e.evidence.id} {e.evidence.release}
+              {e.evidence.creditMatch && (
+                <small>　署名核对 · {e.evidence.creditMatch}</small>
+              )}
+              {e.evidence.peerBasis && (
+                <small>
+                  　{e.evidence.peerBasis} · {e.evidence.peerCount} 首互证
+                </small>
+              )}
+              {e.evidence.releasePeers?.[e.field] && (
+                <small>
+                  　同发行 · {e.evidence.releasePeers[e.field]} 首互证
+                </small>
+              )}
             </div>
           ))}
         </details>

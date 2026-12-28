@@ -902,6 +902,21 @@ html {
   border-top: 0.5px solid var(--line);
   overflow-wrap: anywhere;
 }
+.policy-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 185px), 1fr));
+  gap: 12px 24px;
+  margin: 18px 0;
+}
+.policy-fields label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.policy-fields select {
+  width: 6em;
+}
 .library summary {
   cursor: pointer;
   color: var(--accent);

@@ -188,6 +188,20 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await page.getByRole("button", { name: "资料库", exact: true }).click();
     await expect(page.getByText(/核心字段完整率/).first()).toBeVisible();
     await expect(page.getByText(/全部字段完整率/).first()).toBeVisible();
+    await page.locator("summary").filter({ hasText: "补全策略" }).click();
+    await expect(page.getByLabel("曲名优先级")).toBeDisabled();
+    await page.getByLabel("字段优先级方案").selectOption("听歌优先");
+    await expect(page.getByLabel("年份优先级")).toHaveValue("可选");
+    await page.getByLabel("年份优先级").selectOption("忽略");
+    await page.getByRole("button", { name: "保存补全策略" }).click();
+    await expect(
+      page.locator("summary").filter({ hasText: "自定义模式" }),
+    ).toBeVisible();
+    await page.locator("summary").filter({ hasText: "补全策略" }).click();
+    await page.getByRole("button", { name: "恢复推荐策略" }).click();
+    await expect(
+      page.locator("summary").filter({ hasText: "推荐模式" }),
+    ).toBeVisible();
     await page.getByRole("button", { name: "补全本曲" }).click();
     await expect(page.getByLabel("在线检索词")).toHaveValue(/测试单曲/);
     await expect(page.getByText("逐字段核对")).toBeVisible();
@@ -244,7 +258,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
     const downloaded = page.waitForEvent("download");
     await page.getByRole("button", { name: "导出汇总" }).click();
     expect((await downloaded).suggestedFilename()).toBe(
-      "library-forecast-0.4.22.json",
+      "library-forecast-0.4.24.json",
     );
     await page.screenshot({
       path: info.outputPath("forecast.png"),
@@ -895,7 +909,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await page.getByRole("button", { name: "资料库维护" }).click();
     await page.getByRole("button", { name: "立即备份" }).click();
     await expect(page.getByText(/library-.*bak/)).toBeVisible();
-    await expect(page.getByText(/数据库版本 15/)).toBeVisible();
+    await expect(page.getByText(/数据库版本 16/)).toBeVisible();
     await button("检查完整性").click();
     await page.screenshot({
       path: info.outputPath("maintenance.png"),

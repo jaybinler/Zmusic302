@@ -242,7 +242,9 @@ def correlate(local, rows, fp, diag):
         if not related or not _same(k, *editions, *related):
             continue
         sources = {
-            a["source"] for a in support if a.get(k) and not a.get("sharedCredit")
+            a["source"]
+            for a in support
+            if a.get(k) and not a.get("sharedCredit") and not a.get("sharedYear")
         }
         if sources:
             result[k] = (editions[0][k], "、".join(sorted(sources)))
@@ -282,6 +284,8 @@ def supplement(sample, result, initial, fp, diag, stage, log):
     local = sample["local"]
     reasons = stage["reasons"]
     remaining = set(reasons) & set(local["missing"]) - set(local["manual"])
+    if reasons.get("lyrics") == "纯音乐":
+        remaining.discard("lyrics")
     remaining = {k for k in remaining if not local.get(k)}
     extra = {}
     anchors = recognition.unique_ids(result if "ids" in result else sample)

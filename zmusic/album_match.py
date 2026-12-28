@@ -5,7 +5,7 @@ import json
 import re
 from collections import defaultdict
 
-from . import fill_stats, companions, matching, quality, rules
+from . import fill_stats, evidence, providers, matching, quality, rules
 from .settings import Failure
 from .storage import digest
 
@@ -65,6 +65,8 @@ class Book:
         self.track = {}
         self.values = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
         self.remote = {}
+        self.art_info = {}
+        self.identities = {}
         for tid, raw, original, detail, art in db.execute(
             """SELECT t.id,t.summary,r.value,d.value,coalesce(a.preview,c.preview)
         FROM tracks t JOIN observations d ON d.track=t.id AND d.verified=1 AND d.source='getSong'
@@ -94,6 +96,10 @@ class Book:
                 continue
             group = digest(scope, aid)
             self.stable.add(group)
+            self.identities[tid] = (
+                norm("title", song.get("title", "")),
+                norm("artist", song.get("artist", "")),
+            )
             self.groups[group][tid] = song
             self.track[tid] = group
             for k in SHARED:
@@ -124,13 +130,19 @@ class Book:
                 or not re.match(r"^data:image/(?:jpeg|png|webp|gif);base64,", v)
             ):
                 return
-            try:
-                if not companions.image_ok(
-                    base64.b64decode(v.partition(",")[2], validate=True)
-                ):
+            image_id = digest(v)
+            if image_id not in self.art_info:
+                try:
+                    info = providers._image(
+                        base64.b64decode(v.partition(",")[2], validate=True)
+                    )
+                except (Failure, ValueError, OSError):
                     return
-            except ValueError:
-                return
+                if info.get("coverError"):
+                    return
+                self.art_info[image_id] = {
+                    k: info[k] for k in ("coverPixels", "coverArea")
+                }
         key = digest(v) if k == "coverArt" else norm(k, v)
         if key:
             entries = self.values[group][k][key]
@@ -160,21 +172,40 @@ class Book:
                 continue
             if (
                 k not in targets
-                or len(vals[k]) != 1
+                or not vals[k]
+                or (k != "coverArt" and len(vals[k]) != 1)
                 or k not in local["missing"]
                 or local.get(k)
                 or k in local["manual"]
             ):
                 continue
-            refs = [r for r in next(iter(vals[k].values())) if r[0] != tid]
-            if len({r[0] for r in refs}) < 2 and not any(r[2] for r in refs):
+            variants = vals[k]
+            if k == "coverArt" and len(variants) > 1:
+                if not evidence.equivalent(
+                    k, {key: [self.art_info[key]] for key in variants}
+                ):
+                    continue
+            refs = [
+                r for group_refs in variants.values() for r in group_refs if r[0] != tid
+            ]
+            if k == "coverArt":
+                refs.sort(
+                    key=lambda r: self.art_info[digest(r[1])]["coverArea"], reverse=True
+                )
+
+            independent = {
+                self.identities[t] for t, _, _ in refs if self.identities[t][0]
+            } - {self.identities[tid]}
+            confirmed = any(r[2] for r in refs)
+            if len(independent) < 2 and not confirmed:
                 continue
             out[k] = {
                 "id": group,
                 "source": "library",
                 "blocked": {},
                 k: refs[0][1],
-                "peerCount": len({r[0] for r in refs}),
+                "peerCount": len(independent),
+                "peerBasis": "人工确认" if confirmed else "同专原始资料",
             }
         return out
 

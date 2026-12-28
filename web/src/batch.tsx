@@ -58,6 +58,7 @@ type View = {
   };
 };
 type Preview = {
+  policy: { name: string };
   request_id: string;
   total: number;
   pending: number;
@@ -405,7 +406,7 @@ export function Batch({
                   onChange={() => change({ fields: checked(params.fields, k) })}
                 />{" "}
                 {fields[k]}
-                {k === "discNumber" ? "（可选，单独勾选可主动查询）" : ""}
+                {k === "discNumber" ? "（设为可选时，单独勾选可主动查询）" : ""}
               </label>
             ))}
           </div>
@@ -456,8 +457,8 @@ export function Batch({
           {preview && (
             <div className="lib-task">
               <strong>
-                范围 {preview.total} 首　待查询 {preview.pending} 首　跳过{" "}
-                {preview.total - preview.pending} 首
+                {preview.policy.name}　范围 {preview.total} 首　待查询{" "}
+                {preview.pending} 首　跳过 {preview.total - preview.pending} 首
               </strong>
               <p>
                 {Object.entries(preview.counts)

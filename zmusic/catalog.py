@@ -222,7 +222,7 @@ def _put(db, scope, sid, source, value, identity=None, seen=None):
 def _check(db):
     if (
         db.execute("PRAGMA user_version").fetchone()[0]
-        not in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
+        not in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)
         or db.execute("PRAGMA integrity_check").fetchone()[0] != "ok"
         or db.execute("PRAGMA foreign_key_check").fetchone()
     ):
@@ -238,6 +238,8 @@ def _check(db):
         "failures",
     ):
         db.execute(f"SELECT 1 FROM {name} LIMIT 1")
+    if db.execute("PRAGMA user_version").fetchone()[0] >= 16:
+        db.execute("SELECT scope,levels FROM field_policies LIMIT 1")
     if db.execute("PRAGMA user_version").fetchone()[0] >= 15:
         db.execute("SELECT batch,track,counters FROM fill_stats LIMIT 1")
     if db.execute("PRAGMA user_version").fetchone()[0] >= 14:
@@ -312,7 +314,7 @@ class Catalog:
                 db.row_factory = sqlite3.Row
                 db.execute("PRAGMA foreign_keys=ON")
                 version = db.execute("PRAGMA user_version").fetchone()[0]
-                if version in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14):
+                if version in (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15):
                     self.maintain(db, "backup", "")
                 if version == 0:
                     db.executescript(SCHEMA)
@@ -384,7 +386,12 @@ class Catalog:
                     from .fill_stats import MIGRATION as upgrade_stats
 
                     db.executescript(upgrade_stats)
-                elif version != 15:
+                    version = 15
+                if version == 15:
+                    from .field_policy import MIGRATION as upgrade_policy
+
+                    db.executescript(upgrade_policy)
+                elif version != 16:
                     raise Failure(409, "invalid_library")
                 if not self.started:
                     db.execute("UPDATE trials SET state='中断' WHERE state='运行中'")

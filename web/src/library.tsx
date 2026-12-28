@@ -1,3 +1,4 @@
+import { FieldPolicy } from "./field-policy";
 import { Completeness, type Coverage } from "./completeness";
 import { useState, useEffect, useRef } from "react";
 import { BrowserList, Preferences, type Prefs } from "./workspace";
@@ -80,6 +81,7 @@ type Overview = {
   bound: string;
   metrics: number[];
   completeness?: Coverage;
+  policyPresets?: Record<string, Record<string, string>>;
   lastEffectiveScan: number | null;
   recent?: {
     id: number;
@@ -811,6 +813,19 @@ export function Library({
             ))}
           </section>
           <Completeness data={data.completeness} labels={fields} />
+          {scope &&
+            data.scope === scope &&
+            data.policyPresets &&
+            data.completeness && (
+              <FieldPolicy
+                key={scope + JSON.stringify(data.completeness.levels)}
+                scope={scope}
+                levels={data.completeness.levels}
+                presets={data.policyPresets}
+                labels={fields}
+                refresh={() => refresh()}
+              />
+            )}
           {data.recent ? (
             <button
               className="lib-entry"

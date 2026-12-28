@@ -195,7 +195,7 @@ export function Forecast({
               组。来源可能重叠。
             </p>
             <p>
-              仅缺可选碟号跳过 {s.optionalOnly || 0} 首　排除受保护或已有值{" "}
+              仅缺可选字段跳过 {s.optionalOnly || 0} 首　排除受保护或已有值{" "}
               {s.excludedFields || 0} 项，其中整首跳过 {s.protected || 0}{" "}
               首　身份重复跳过 {s.duplicate || 0} 首{"　"}
               人工判错跳过 {s.rejected || 0} 首。

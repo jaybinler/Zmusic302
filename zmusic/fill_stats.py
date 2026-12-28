@@ -16,7 +16,7 @@ PRAGMA user_version=15;
 COMMIT;
 """
 context = ContextVar("fill_stats", default=None)
-COUNTERS = {"hits", "misses", "failed", "cooling", "candidates", "calls"}
+COUNTERS = {"coverHits","hits", "misses", "failed", "cooling", "candidates", "calls"}
 
 
 class ResponseCache:
@@ -109,6 +109,7 @@ def export(report, batch):
     data = {
         k: report[k]
         for k in (
+            "policy",
             "completeness",
             "diagnostics",
             "activity",

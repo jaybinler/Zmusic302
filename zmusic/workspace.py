@@ -307,6 +307,7 @@ def overview(db, scope, indexed=False):
         ).fetchone()[0],
         aliases=dict(db.execute("SELECT scope,alias FROM library_preferences")),
         metrics=[count, albums, gaps, pending],
+        policyPresets=field_policy.PRESETS,
         completeness=field_policy.completeness(db, scope),
         recent=dict(recent) if recent else None,
     )

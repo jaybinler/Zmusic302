@@ -562,7 +562,9 @@ def _version_metrics(item, stats):
     for k in reasons.keys() & rescore.RESOURCE:
         cause = reasons[k]
         reason = (
-            "标签待核对"
+            cause
+            if cause in ("纯音乐", "暂无歌词")
+            else "标签待核对"
             if diag.get("labelReview")
             else "可授权补取"
             if k in diag.get("resourcePending", [])

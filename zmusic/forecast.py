@@ -113,13 +113,17 @@ def collect(db, scope):
     counts = Counter(identities.values())
     album_trials = {}
     credits = {}
-    policy = {"multiAlbums": field_policy.multi_albums(db, scope)}
+    policy = {
+        "multiAlbums": field_policy.multi_albums(db, scope),
+        "levels": field_policy.current(db, scope),
+    }
     for song in summary["songs"]:
         snap = enrichment.snapshot(db, scope, song["sid"])
         tid, local = snap["track"], snap["local"]
         identity = identities[tid]
         protected = (
-            set(local["manual"])
+            field_policy.ignored(policy)
+            | set(local["manual"])
             | set(snap["locked"])
             | batch_store.ignored_fields(db, tid, snap["version"])
         )
@@ -303,7 +307,7 @@ def evaluate(samples, albums, stats):
             ),
         )
     return dict(
-        version="0.4.22",
+        version="0.4.24",
         writes=0,
         stats=stats,
         fields=fields,

@@ -98,6 +98,7 @@ def _options(db, cmd):
     if not cmd.fields or not set(cmd.fields) <= set(matching.FIELDS):
         raise Failure(400, "invalid_input")
     return {
+        "levels": field_policy.current(db, cmd.scope),
         "sources": enabled,
         "fields": sorted(set(cmd.fields)),
         "auto": cmd.auto,
@@ -126,7 +127,10 @@ def ignored_fields(db, track, version):
 def _targets(db, cmd, t, opt, snap, record, dispatch):
     """只接受仍缺失的目标字段，并在自动派发时关联同版本的在途工作。"""
     local = snap["local"]
-    targets = opt["fields"]
+    excluded = field_policy.ignored(opt)
+    targets = [k for k in opt["fields"] if k not in excluded]
+    if not targets:
+        return [], "按策略忽略"
     reason = ""
     if record is not None:
         targets = [k for k in targets if k in record["gaps"]]
@@ -242,9 +246,11 @@ def plan(db, cmd, dispatch=None):
             db, cmd, t, opt, snap, frozen.get(t["sid"]), bool(dispatch)
         )
         if fields and set(fields) <= field_policy.passive(local, opt):
-            reason = "仅缺可选碟号"
+            reason = "仅缺可选碟号" if fields == ["discNumber"] else "仅缺可选字段"
             fields = []
         sig = digest(snap["version"], opt["sources"], fields, cmd.auto, opt["mode"])
+        if opt.get("levels", field_policy.LEVELS) != field_policy.LEVELS:
+            sig = digest(sig, opt["levels"])
         if opt.get("albumSearch"):
             sig = digest(sig, "albumSearch")
         if not fields and not reason:
@@ -304,6 +310,7 @@ def plan(db, cmd, dispatch=None):
             "total": len(items) + len(unseen),
             "skipped": dict(Counter(skipped.values())),
             "pending": pending,
+            "policy": field_policy.describe(opt["levels"]),
             "counts": counts,
             "sources": opt["sources"],
         }
@@ -657,6 +664,8 @@ def finish(db, cmd, item, rows, fields, status, reason):
                 opt["auto"],
                 opt.get("mode", "strict"),
             )
+            if opt.get("levels", field_policy.LEVELS) != field_policy.LEVELS:
+                sig = digest(sig, opt["levels"])
             if opt.get("albumSearch"):
                 sig = digest(sig, "albumSearch")
             db.executemany(

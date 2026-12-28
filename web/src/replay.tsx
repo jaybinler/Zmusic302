@@ -99,6 +99,9 @@ function Diagnosis({
   return (
     <>
       <h4>本批曲目当前资料（含跳过项）</h4>
+      <p>
+        批次字段策略　{data.policy.name}　完整率按该批次的规则和当前曲库计算。
+      </p>
       <Completeness data={data.completeness} labels={labels} />
       <h4>有效目标　排除跳过项</h4>
       <p>
@@ -208,6 +211,8 @@ function Diagnosis({
   );
 }
 type Preview = Summary & {
+  policy: { name: string };
+  ignoredOnly?: number;
   optionalOnly?: number;
   before: Counts;
   forecast: Counts;
@@ -448,7 +453,7 @@ export function Replay({
         <>
           <h3>重评已有候选</h3>
           <p>
-            保留联网选项关闭即可离线重新分类。只处理未决记录，可靠候选会写入新批次。普通碟号缺失不再单独复核，可回退子批次恢复原待办。
+            保留联网选项关闭即可离线重新分类。只处理未决记录，可靠候选会写入新批次。按当前资料库的字段策略重新分类，可回退子批次恢复原待办。
           </p>
           {series && series.batches.length > 1 && (
             <label>
@@ -571,6 +576,8 @@ export function Replay({
                     : "按标识补取仅在执行时进行，每首最多选一个已启用的国内来源，不重新搜索。"}
               </p>
               <p>
+                当前策略　{preview.policy.name}
+                <br />
                 重评前　
                 {Object.entries(preview.before || {})
                   .map(([k, n]) => k + " " + n + " 首")
@@ -581,10 +588,15 @@ export function Replay({
                   .map(([k, n]) => k + " " + n + " 首")
                   .join("　")}
               </p>
+              {!!preview.ignoredOnly && (
+                <p>
+                  其中 {preview.ignoredOnly} 首仅余忽略字段，结束待办且不写入。
+                </p>
+              )}
               {!!preview.optionalOnly && (
                 <p>
                   其中 {preview.optionalOnly}{" "}
-                  首只剩可选碟号，按成功结束。下方统计只计实际写入，不把空碟号算作已采纳。
+                  首只剩可选字段，按成功结束。未写入的字段不算作已采纳。
                 </p>
               )}
               <Numbers data={preview} labels={fields} forecast />
