@@ -7,7 +7,15 @@ from typing import Literal
 
 from pydantic import Field
 
-from . import album_match, diagnosis, enrichment, matching, replay, rescore
+from . import (
+    field_policy,
+    album_match,
+    diagnosis,
+    enrichment,
+    matching,
+    replay,
+    rescore,
+)
 from . import batch_store as data
 from .online import Request, requests_made
 from .settings import Failure, Model
@@ -215,7 +223,7 @@ class Batches:
 
         def missing():
             accepted, _ = rescore.decide(local, rows, targets, mode)
-            return set(targets) - set(accepted)
+            return set(targets) - set(accepted) - field_policy.passive(local, opt)
 
         if not targets:
             return rows, errors
@@ -308,6 +316,10 @@ class Batches:
                 if opt["auto"]
                 else dict.fromkeys(targets, "仅生成候选")
             )
+            if opt["auto"]:
+                active = field_policy.unresolved(local, opt, reasons)
+                item["passive"] = reasons.keys() - active.keys()
+                reasons = active
             relevant = diagnosis.relevant(errors, reasons, prefs)
             item["retry"] = [
                 s for s, code in relevant.items() if code in diagnosis.TRANSIENT
@@ -315,7 +327,10 @@ class Batches:
             if not opt["auto"]:
                 fields = {}
             notes = [f"{s} · {code}" for s, code in errors.items()]
-            if not rows and not fields:
+            if opt["auto"] and not reasons and set(targets) - fields.keys():
+                status = "成功"
+                notes.append("仅余可选碟号")
+            elif not rows and not fields:
                 status = "失败" if errors else "待复核"
                 if not errors:
                     notes.append("没有匹配候选")
@@ -326,7 +341,7 @@ class Batches:
                     notes.append("仅生成候选")
             else:
                 status = "成功"
-            if status == "待复核" and mode != "strict":
+            if status == "待复核" and (mode != "strict" or opt.get("reclassify")):
                 item["route"] = rescore.route(rows, reasons, relevant, opt["auto"])
             if fields:
                 notes.insert(0, "已补 " + "、".join(rescore.LABELS[k] for k in fields))

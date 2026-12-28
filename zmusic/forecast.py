@@ -8,6 +8,7 @@ from . import (
     batch_store,
     enrichment,
     evidence,
+    field_policy,
     identifiers,
     matching,
     recognition,
@@ -112,6 +113,7 @@ def collect(db, scope):
     counts = Counter(identities.values())
     album_trials = {}
     credits = {}
+    policy = {"multiAlbums": field_policy.multi_albums(db, scope)}
     for song in summary["songs"]:
         snap = enrichment.snapshot(db, scope, song["sid"])
         tid, local = snap["track"], snap["local"]
@@ -129,6 +131,9 @@ def collect(db, scope):
             and not local.get(k)
             and k not in protected
         ]
+        if targets and set(targets) <= field_policy.passive(local, policy):
+            stats["optionalOnly"] += 1
+            continue
         stats["excludedFields"] += len(song["missing"]) - len(targets)
         if not targets:
             stats["protected"] += 1
@@ -298,7 +303,7 @@ def evaluate(samples, albums, stats):
             ),
         )
     return dict(
-        version="0.4.20",
+        version="0.4.21",
         writes=0,
         stats=stats,
         fields=fields,

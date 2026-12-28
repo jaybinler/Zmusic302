@@ -5,7 +5,7 @@ import re
 import time
 from collections import Counter
 
-from . import diagnosis, matching, rescore, rules, series
+from . import field_policy, diagnosis, matching, rescore, rules, series
 from . import enrichment as store
 from .fill import ITEMS
 from .online import Request
@@ -217,6 +217,8 @@ def plan(db, cmd, dispatch=None):
             mode=dispatch.get("mode", "strict"),
             dispatch=True,
         )
+    opt["multiAlbums"] = field_policy.multi_albums(db, cmd.scope)
+    opt["discRequest"] = not dispatch and opt["fields"] == ["discNumber"]
     chosen = set(cmd.ids)
     items = []
     counts = Counter()
@@ -239,6 +241,9 @@ def plan(db, cmd, dispatch=None):
         fields, reason = _targets(
             db, cmd, t, opt, snap, frozen.get(t["sid"]), bool(dispatch)
         )
+        if fields and set(fields) <= field_policy.passive(local, opt):
+            reason = "仅缺可选碟号"
+            fields = []
         sig = digest(snap["version"], opt["sources"], fields, cmd.auto, opt["mode"])
         if opt.get("albumSearch"):
             sig = digest(sig, "albumSearch")
@@ -423,7 +428,9 @@ def view(db, cmd):
             r[0]
             for r in db.execute("SELECT scan FROM scan_links WHERE batch=?", (bid,))
         ],
-        "options": json.loads(job["options"]),
+        "options": {
+            k: v for k, v in json.loads(job["options"]).items() if k != "multiAlbums"
+        },
         "more": len(rows) > 30,
         "items": [
             dict(dict(r), fields=json.loads(r["fields"]), reason=explain(r["reason"]))
@@ -613,10 +620,10 @@ def finish(db, cmd, item, rows, fields, status, reason):
             (bid, tid),
         )
         return
-    if status == "待复核" and not rows:
+    if status in ("待复核", "成功") and not rows:
         if store.snapshot(db, cmd.scope, cmd.sid)["version"] != version:
             raise Failure(409, "selection_changed")
-    if rows or fields or opt.get("parent") and status == "待复核":
+    if rows or fields or opt.get("parent") and status in ("待复核", "成功"):
         if opt.get("parent") and not _still_pending(db, opt["parent"], item):
             db.execute(
                 "UPDATE batch_items SET state='跳过',reason='原记录已复核' WHERE batch=? AND track=?",
@@ -657,6 +664,8 @@ def finish(db, cmd, item, rows, fields, status, reason):
                 ((snap["current"][k], bid) for k in fields),
             )
     remaining = [k for k in json.loads(item["fields"]) if k not in fields]
+    if status == "待复核":
+        remaining = [k for k in remaining if k not in item.get("passive", ())]
     parent = opt.get("parent") if status in ("成功", "待复核") else None
     if not parent and status in ("成功", "待复核") and opt["auto"]:
         prior = db.execute(
@@ -677,6 +686,10 @@ def finish(db, cmd, item, rows, fields, status, reason):
             db, tid, item["version"]
         )
         extra = [k for k in json.loads(previous[0]) if k not in excluded]
+        if extra:
+            extra = [
+                k for k in extra if k not in field_policy.passive(snap["local"], opt)
+            ]
         if extra:
             remaining.extend(extra)
             route = status = "待复核"

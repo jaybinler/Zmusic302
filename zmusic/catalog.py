@@ -74,6 +74,12 @@ def clean(song):
     from .identifiers import extract
 
     data.update(extract(song))
+    path = str(song.get("path") or "").replace(chr(92), "/")
+    if path and not any(x in path for x in ("://", "?", "=")):
+        from .field_policy import marker
+
+        if hint := marker("/".join(path.split("/")[-2:])):
+            data["discHint"] = hint
     return data
 
 

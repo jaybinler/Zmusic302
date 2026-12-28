@@ -97,9 +97,12 @@ def assess(local, row):
             and b
             and (abs(a - b) <= DURATION_TOLERANCE if k == "duration" else a == b)
         )
+        if k == "discNumber" and b and local.get("discHint") and local["discHint"] != b:
+            if "碟号不一致" not in conflicts:
+                conflicts.append("碟号不一致")
         if w:
             points[LABELS[k]] = w if ok else 0
-        if a and b and not ok:
+        if a and b and not ok and LABELS[k] + "不一致" not in conflicts:
             conflicts.append(LABELS[k] + "不一致")
         elif w and not ok:
             conflicts.append(LABELS[k] + "证据不足")
@@ -148,8 +151,7 @@ def assess(local, row):
         and not row.get("edition")
         and not row.get("coverError")
         and not row.get("lyricError")
-        and not local.get("multi")
-        and (not row.get("discNumber") or bool(local.get("discNumber"))),
+        and not local.get("multi"),
     )
 
 

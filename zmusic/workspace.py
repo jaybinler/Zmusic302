@@ -4,7 +4,7 @@ import json
 import time
 import unicodedata
 
-from . import enrichment, matching
+from . import enrichment, matching, field_policy
 from .fill import ITEMS
 from .settings import Failure
 from .storage import digest
@@ -307,6 +307,7 @@ def overview(db, scope, indexed=False):
         ).fetchone()[0],
         aliases=dict(db.execute("SELECT scope,alias FROM library_preferences")),
         metrics=[count, albums, gaps, pending],
+        completeness=field_policy.completeness(db, scope),
         recent=dict(recent) if recent else None,
     )
 
@@ -435,6 +436,7 @@ def query(db, cmd):
         WHERE t.scope=? AND b.scope=t.scope AND t.review=0 AND i.route=? AND (?=0 OR i.batch=?)
         AND instr(lower(i.title||t.sid||coalesce(json_extract(t.summary,'$.artist'),'')),lower(?))
         AND (?='' OR EXISTS(SELECT 1 FROM json_each(CASE WHEN i.state='已复核' THEN i.fields ELSE coalesce(i.remaining,i.fields) END) WHERE value=?))
+        AND NOT EXISTS (SELECT 1 FROM json_each(?) wanted WHERE wanted.value NOT IN (SELECT value FROM json_each(CASE WHEN i.state='已复核' THEN i.fields ELSE coalesce(i.remaining,i.fields) END)))
         AND ((?='' AND ?=0) OR EXISTS(SELECT 1 FROM json_each(i.candidates) WHERE
             (?='' OR json_extract(value,'$.source')=?) AND coalesce(json_extract(value,'$.score'),0)>=?))
         AND (?='' OR instr(i.reason,?))) WHERE position=1""",
@@ -446,6 +448,7 @@ def query(db, cmd):
                 cmd.q,
                 cmd.missing,
                 cmd.missing,
+                json.dumps(cmd.required_fields),
                 cmd.source,
                 cmd.score,
                 cmd.source,

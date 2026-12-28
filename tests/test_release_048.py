@@ -39,7 +39,9 @@ def decide(*rows, mode="smart", local=LOCAL):
 
 
 def test_field_independence():
-    assert not decide(ROW, mode="strict")
+    # v0.4.21 缺少本地碟号时，严格模式仍要求碟轨交叉佐证，其他字段独立采纳。
+    assert set(decide(ROW, mode="strict")) == {"year", "albumArtist"}
+    assert not decide(ROW, mode="strict", local=dict(LOCAL,discNumber="1"))
     assert set(decide(ROW)) == set(LOCAL["missing"])
     assert set(decide(ROW, dict(ROW, source="netease", year="2012"))) == {
         "discNumber",

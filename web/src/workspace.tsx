@@ -126,6 +126,7 @@ type Props = {
       score?: number;
       completed?: boolean;
       queue?: string;
+      required_fields?: string[];
     }
   >;
 };
@@ -169,7 +170,8 @@ function FillStatus({
           <strong>自动补全　{note}</strong>
           {task.auto && (
             <small>
-              {page.targetFields.map((k) => fields[k] || k).join("、")}{"　"}
+              {page.targetFields.map((k) => fields[k] || k).join("、")}
+              {"　"}
               {task.sources.map((k) => sourceNames[k] || k).join("、")}
             </small>
           )}
@@ -361,6 +363,7 @@ function List({
           stage: prior.stage,
           source: prior.source,
           missing: prior.missing,
+          required_fields: prior.required_fields || [],
         }
       : {
           score: 0,
@@ -372,6 +375,7 @@ function List({
           stage: "",
           source: "",
           missing: "",
+          required_fields: [] as string[],
         },
   );
   const remember = () =>
@@ -551,6 +555,31 @@ function List({
                 </option>
               ))}
             </select>
+            <details>
+              <summary>
+                同时缺少
+                {filters.required_fields.length
+                  ? " · " +
+                    filters.required_fields.map((k) => fields[k]).join("、")
+                  : ""}
+              </summary>
+              {keys.map((k) => (
+                <label key={k}>
+                  <input
+                    type="checkbox"
+                    checked={filters.required_fields.includes(k)}
+                    onChange={(e) =>
+                      change({
+                        required_fields: e.target.checked
+                          ? [...filters.required_fields, k]
+                          : filters.required_fields.filter((x) => x !== k),
+                      })
+                    }
+                  />
+                  {fields[k]}
+                </label>
+              ))}
+            </details>
             <select
               aria-label="待处理原因"
               value={filters.stage}
@@ -643,7 +672,8 @@ function List({
           {page.task && (
             <>
               <p>
-                {when(page.task.started)}　{kinds[page.task.kind]}{"　"}
+                {when(page.task.started)}　{kinds[page.task.kind]}
+                {"　"}
                 {page.task.status}　已处理 {page.task.done} 首
               </p>
               <div className="lib-bar">
@@ -781,14 +811,16 @@ function List({
               <details className="task-more">
                 <summary>扫描参数、读取量与导出</summary>
                 <p>
-                  {page.task.scopeName || "范围未记录"}{"　"}
+                  {page.task.scopeName || "范围未记录"}
+                  {"　"}
                   {page.task.auto
                     ? "自动补全　" +
                       page.task.sources
                         .map((k) => sourceNames[k] || k)
                         .join("、")
                     : "未开启自动补全"}{" "}
-                 {"　"}读取 {size(page.task.bytes)}{"　"}
+                  {"　"}读取 {size(page.task.bytes)}
+                  {"　"}
                   {elapsed(page.task.started, page.task.ended)}
                 </p>
                 <Progress rows={page.task.progress} />
@@ -973,7 +1005,8 @@ function List({
                         {kinds[r.kind] || r.kind} #{r.id}
                       </strong>
                       <span>
-                        {when(r.started)}　{r.origin}{"　"}
+                        {when(r.started)}　{r.origin}
+                        {"　"}
                         {elapsed(r.started, r.ended)}　已处理 {r.done}
                         {r.planned ? " / " + r.planned : ""} 首
                         <small>

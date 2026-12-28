@@ -11,6 +11,7 @@ from . import (
     domestic,
     enrichment,
     evidence,
+    field_policy,
     matching,
     providers,
     rescore,
@@ -141,7 +142,11 @@ def report(db, cmd):
                 if problem.startswith("已补 "):
                     continue
                 result["reasons"][problem or "原批次未记录具体原因"] += 1
+    from .workspace import sync
+
+    sync(db, cmd.scope)
     result.update(
+        completeness=field_policy.completeness(db, cmd.scope, cmd.batch),
         diagnostics=diagnosis.summarize(db, cmd.batch),
         sources=sources,
         evidence=evidence,
@@ -204,6 +209,12 @@ def plan(db, cmd, *, retry=None):
         "fields": sorted(set(cmd.fields)),
         "delay": (opts["delay"] or 2) if enabled or search else 0,
     }
+    opt["multiAlbums"] = field_policy.multi_albums(db, cmd.scope)
+    opt["discRequest"] = bool(
+        cmd.search and not retry and opt["fields"] == ["discNumber"]
+    )
+    opt["reclassify"] = not (search or enabled or retry)
+    before = Counter()
     if retry:
         opt.update(search=retry[1], automaticRetry=True, retryOf=cmd.batch)
     result = _summary()
@@ -244,6 +255,9 @@ def plan(db, cmd, *, retry=None):
             skipped["无可补缺项或已保护"] += 1
             continue
         local = snap["local"]
+        if retry and set(targets) <= field_policy.passive(local, opt):
+            continue
+        before[i["route"]] += 1
         candidates = evidence.apply(json.loads(i["candidates"]), credits)
         encoded = (
             json.dumps(candidates, ensure_ascii=False) if credits else i["candidates"]
@@ -254,14 +268,25 @@ def plan(db, cmd, *, retry=None):
             local, rows, [k for k in targets if k not in reuse], cmd.mode
         )
         accepted.update(reuse)
+        reasons = field_policy.unresolved(local, opt, reasons)
+        extra = (
+            set(json.loads(i["remaining"] or i["fields"]))
+            - set(targets)
+            - ignored
+            - field_policy.passive(local, opt)
+        )
         forecast[
-            "成功"
+            "待复核"
+            if extra
+            else "成功"
             if not reasons
             else rescore.route(rows, reasons, {}, True)
-            if cmd.mode != "strict"
+            if cmd.mode != "strict" or opt["reclassify"]
             else "待复核"
         ] += 1
         _count(result, targets, accepted)
+        if set(targets) - accepted.keys() and not reasons and not extra:
+            result["optionalOnly"] = result.get("optionalOnly", 0) + 1
         result["reasons"].update(set(reasons.values()))
         for k, reason in reasons.items():
             result["fields"][k][
@@ -269,9 +294,9 @@ def plan(db, cmd, *, retry=None):
                 if reason in ("无候选", "无字段候选", "资源正文未缓存")
                 else "复核"
             ] += 1
-        if (search and len(accepted) < len(targets)) or rescore.detail_target(
-            local, rows, set(targets) - set(accepted), enabled
-        ):
+        if (
+            search and set(reasons) - field_policy.passive(local, opt)
+        ) or rescore.detail_target(local, rows, set(targets) - set(accepted), enabled):
             lookups += 1
         if accepted and len(samples) < 30:
             samples.append(
@@ -316,6 +341,7 @@ def plan(db, cmd, *, retry=None):
             skipped=skipped,
             lookups=lookups,
             forecast=forecast,
+            before=before,
             samples=samples,
         )
     if retry and not items:

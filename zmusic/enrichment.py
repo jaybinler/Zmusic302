@@ -212,6 +212,18 @@ def snapshot(db, scope, sid):
         locks,
         events[0]["id"] if events else None,
     )
+    # 派生提示不改变旧库版本指纹，不写入用户标签。
+    from .field_policy import marker
+
+    folder = db.execute("SELECT label FROM track_dirs WHERE track=?", (tid,)).fetchone()
+    hints = {
+        marker(base.get("album", "")),
+        marker(base.get("title", "")),
+        marker(folder[0] if folder else ""),
+        base.get("discHint", ""),
+    } - {""}
+    if hints:
+        base["discHint"] = next(iter(hints)) if len(hints) == 1 else "冲突"
     return {
         "needs": needs,
         "track": tid,

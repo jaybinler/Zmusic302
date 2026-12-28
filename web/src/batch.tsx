@@ -405,6 +405,7 @@ export function Batch({
                   onChange={() => change({ fields: checked(params.fields, k) })}
                 />{" "}
                 {fields[k]}
+                {k === "discNumber" ? "（可选，单独勾选可主动查询）" : ""}
               </label>
             ))}
           </div>
@@ -469,7 +470,8 @@ export function Batch({
                   .join("　")}
               </p>
               <p>
-                {preview.sources.map(name).join("、")}{"　"}
+                {preview.sources.map(name).join("、")}
+                {"　"}
                 {params.auto
                   ? "仅自动写入高置信度缺失字段"
                   : "只生成候选，复核后再保存"}
@@ -513,7 +515,8 @@ export function Batch({
             <>
               <div className="lib-bar">
                 <span>
-                  {when(job.stamp)} {job.ended && "至 " + when(job.ended)}{"　"}
+                  {when(job.stamp)} {job.ended && "至 " + when(job.ended)}
+                  {"　"}
                   {view.options.retryOf
                     ? "失败重试"
                     : view.options.parent
@@ -535,7 +538,10 @@ export function Batch({
                   去复核 {counts["待复核"] || 0} 首
                 </Button>
                 {closed && (
-                  <Button variant="ghost" onClick={() => open("validation", job.id)}>
+                  <Button
+                    variant="ghost"
+                    onClick={() => open("validation", job.id)}
+                  >
                     查看验证
                   </Button>
                 )}
@@ -597,13 +603,13 @@ export function Batch({
                   : view.options.auto
                     ? "高置信度自动补缺"
                     : "仅生成候选"}{" "}
-               {"　"}
+                {"　"}
                 {view.options.mode === "smart"
                   ? "智能"
                   : view.options.mode === "relaxed"
                     ? "宽松"
                     : "严格"}{" "}
-               {"　"}
+                {"　"}
                 {(view.options.automaticRetry
                   ? view.options.search || []
                   : view.options.sources

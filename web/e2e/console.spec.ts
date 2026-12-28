@@ -186,6 +186,8 @@ runpy.run_module("zmusic", run_name="__main__")`,
       timeout: 10000,
     });
     await page.getByRole("button", { name: "资料库", exact: true }).click();
+    await expect(page.getByText(/核心字段完整率/).first()).toBeVisible();
+    await expect(page.getByText(/全部字段完整率/).first()).toBeVisible();
     await page.getByRole("button", { name: "补全本曲" }).click();
     await expect(page.getByLabel("在线检索词")).toHaveValue(/测试单曲/);
     await expect(page.getByText("逐字段核对")).toBeVisible();
@@ -242,7 +244,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
     const downloaded = page.waitForEvent("download");
     await page.getByRole("button", { name: "导出汇总" }).click();
     expect((await downloaded).suggestedFilename()).toBe(
-      "library-forecast-0.4.20.json",
+      "library-forecast-0.4.21.json",
     );
     await page.screenshot({
       path: info.outputPath("forecast.png"),

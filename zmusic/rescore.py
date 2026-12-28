@@ -122,11 +122,6 @@ def _recording(local, row):
             c.startswith("核对版本") or c in ("碟号不一致", "轨号不一致", "专辑不一致")
             for c in row["conflicts"]
         )
-        and (
-            not row.get("discNumber")
-            or local.get("discNumber")
-            or rules.number("discNumber", row["discNumber"]) == "1"
-        )
     )
 
 
@@ -341,12 +336,6 @@ def detail_target(local, rows, remaining, enabled):
             or row.get("loaded") is not False
         ):
             continue
-        if (
-            row.get("discNumber")
-            and not local.get("discNumber")
-            and rules.number("discNumber", row["discNumber"]) != "1"
-        ):
-            continue
         if not row["points"]["曲名"] or not row["points"]["歌手"] or row.get("edition"):
             continue
         if any(
@@ -381,16 +370,7 @@ def recording_match(row):
 def aligned(local, row):
     """匹配同一录音，允许相同版本标记，拒绝未知发行说明及已知矛盾。"""
     p = row["points"]
-    if (
-        not p["曲名"]
-        or not p["版本"]
-        or (
-            local.get("multi")
-            and local.get("discNumber")
-            and ("碟号不一致" in row["conflicts"] or not row.get("discNumber"))
-        )
-        or row.get("edition")
-    ):
+    if not p["曲名"] or not p["版本"] or row.get("edition"):
         return False
     if not (p["歌手"] if local.get("artist") else p["专辑"] and row.get("artist")):
         return False

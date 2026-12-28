@@ -1,3 +1,4 @@
+import { Completeness, type Coverage } from "./completeness";
 import { useState, useEffect, useRef } from "react";
 import { BrowserList, Preferences, type Prefs } from "./workspace";
 import { Albums } from "./reports";
@@ -78,6 +79,7 @@ type Overview = {
   aliases: Record<string, string>;
   bound: string;
   metrics: number[];
+  completeness?: Coverage;
   lastEffectiveScan: number | null;
   recent?: {
     id: number;
@@ -808,6 +810,7 @@ export function Library({
               </div>
             ))}
           </section>
+          <Completeness data={data.completeness} labels={fields} />
           {data.recent ? (
             <button
               className="lib-entry"

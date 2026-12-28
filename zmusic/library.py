@@ -120,6 +120,7 @@ class Command(MusicAuth):
     sid: str = Field(default="", max_length=256)
     change: Literal["", "新增", "变化", "未变化", "重新核实"] = ""
     missing: str = ""
+    required_fields: list[str] = Field(default_factory=list, max_length=9)
     review: bool = False
     page: int = Field(default=0, ge=0, le=1000000)
     name: str = Field(default="", max_length=128)

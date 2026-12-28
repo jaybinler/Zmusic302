@@ -1,3 +1,4 @@
+import { Completeness, type Coverage } from "./completeness";
 import { displayNote } from "./api";
 import { useEffect, useState, useRef } from "react";
 import { api } from "./api";
@@ -13,6 +14,7 @@ type Summary = {
   reasons: Counts;
 };
 type Report = Summary & {
+  completeness?: Coverage;
   diagnostics: {
     legacy: number;
     scheduled: number;
@@ -90,6 +92,7 @@ function Diagnosis({
       .join("　");
   const stats = {
     batch,
+    completeness: data.completeness,
     diagnostics: d,
     activity,
     routes,
@@ -100,6 +103,8 @@ function Diagnosis({
   };
   return (
     <>
+      <h4>本批曲目当前资料（含跳过项）</h4>
+      <Completeness data={data.completeness} labels={labels} />
       <h4>有效目标　排除跳过项</h4>
       <p>
         至少写入一项{" "}
@@ -108,7 +113,7 @@ function Diagnosis({
             (effective.outcomes["部分补全"] || 0),
           Object.values(effective.outcomes).reduce((a, b) => a + b, 0),
         )}{" "}
-       {"　"}字段写入率{" "}
+        {"　"}字段写入率{" "}
         {rate(
           entries.reduce((n, v) => n + (v["采纳"] || 0), 0),
           entries.reduce((n, v) => n + v["目标"], 0),
@@ -163,7 +168,8 @@ function Diagnosis({
           ]),
         ).map((k) => (
           <p key={k}>
-            <strong>{name(k)}</strong>　{d.sourceCalls[k] ?? 0} 次已记录调用{"　"}
+            <strong>{name(k)}</strong>　{d.sourceCalls[k] ?? 0} 次已记录调用
+            {"　"}
             {detail(d.sourceErrors[k] || {}) || "无已记录异常"}
           </p>
         ))}
@@ -187,7 +193,8 @@ function Diagnosis({
           <summary>抽查已写入记录　前 30 首</summary>
           {data.samples.map((s, i) => (
             <p key={i}>
-              {s.title}{"　"}
+              {s.title}
+              {"　"}
               {s.values
                 .map(
                   (v) =>
@@ -207,6 +214,8 @@ function Diagnosis({
   );
 }
 type Preview = Summary & {
+  optionalOnly?: number;
+  before: Counts;
   forecast: Counts;
   pending: number;
   lookups: number;
@@ -404,6 +413,8 @@ export function Replay({
         token: preview.token,
       });
       onStart(r.batch);
+    } catch (e) {
+      setError(String(e));
     } finally {
       setBusy(false);
     }
@@ -414,7 +425,8 @@ export function Replay({
       {report && (
         <details>
           <summary>
-            查看本批次写入统计　全部补全 {report.outcomes["全部补全"] || 0}{"　"}
+            查看本批次写入统计　全部补全 {report.outcomes["全部补全"] || 0}
+            {"　"}
             部分补全 {report.outcomes["部分补全"] || 0}　未补全{" "}
             {report.outcomes["未补全"] || 0}
           </summary>
@@ -432,6 +444,9 @@ export function Replay({
       {(count > 0 || total > 0) && (
         <>
           <h3>重评已有候选</h3>
+          <p>
+            保留联网选项关闭即可离线重新分类。只处理未决记录，可靠候选会写入新批次。普通碟号缺失不再单独复核，可回退子批次恢复原待办。
+          </p>
           {series && series.batches.length > 1 && (
             <label>
               <input
@@ -444,7 +459,8 @@ export function Replay({
             </label>
           )}
           <p>
-            来源批次 #{batch}{"　"}
+            来源批次 #{batch}
+            {"　"}
             {ids.length
               ? "已勾选 " + ids.length
               : "全部未决 " + (linked ? total : count)}{" "}
@@ -545,16 +561,29 @@ export function Replay({
               ))}
               <p>
                 以下预估仅使用已存候选。旧版未缓存待复核封面和国内来源歌词正文。
-                {search
-                  ? "执行时仅对未解决项重新搜索。"
-                  : "按标识补取仅在执行时进行，每首最多选一个已启用的国内来源，不重新搜索。"}
+                {!search && !resources
+                  ? "执行时不联网。"
+                  : search
+                    ? "执行时仅对未解决项重新搜索。"
+                    : "按标识补取仅在执行时进行，每首最多选一个已启用的国内来源，不重新搜索。"}
               </p>
               <p>
+                重评前　
+                {Object.entries(preview.before || {})
+                  .map(([k, n]) => k + " " + n + " 首")
+                  .join("　")}
+                <br />
                 预计离线结果{"　"}
                 {Object.entries(preview.forecast)
                   .map(([k, n]) => k + " " + n + " 首")
                   .join("　")}
               </p>
+              {!!preview.optionalOnly && (
+                <p>
+                  其中 {preview.optionalOnly}{" "}
+                  首只剩可选碟号，按成功结束。下方统计只计实际写入，不把空碟号算作已采纳。
+                </p>
+              )}
               <Numbers data={preview} labels={fields} forecast />
               {!!preview.samples.length && (
                 <details>
