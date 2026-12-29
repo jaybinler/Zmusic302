@@ -1,6 +1,12 @@
 import { test, expect } from "@playwright/test";
 import { execFileSync, spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import {
+  mkdtempSync,
+  readFileSync,
+  writeFileSync,
+  rmSync,
+  readdirSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -63,6 +69,7 @@ test("初始化、双端口隔离、配置、移动端与会话", async ({
       .replace("18025", String(player))
       .replace("18026", String(admin)),
   );
+  const copies = mkdtempSync(join(dir, "copies-"));
   const server = spawn(
     process.env.TEST_PYTHON || "python",
     [
@@ -89,7 +96,16 @@ providers.fetch = sample
 runpy.run_module("zmusic", run_name="__main__")`,
       config,
     ],
-    { cwd: "..", env: { ...process.env, ZMUSIC_DATA: dir }, stdio: "inherit" },
+    {
+      cwd: "..",
+      env: {
+        ...process.env,
+        ZMUSIC_DATA: dir,
+        ZMUSIC_COPY_ROOT: copies,
+        ZMUSIC_SOURCE_ROOT: "",
+      },
+      stdio: "inherit",
+    },
   );
   const url = "http://127.0.0.1:" + admin;
   const errors: string[] = [];
@@ -264,7 +280,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
     const downloaded = page.waitForEvent("download");
     await page.getByRole("button", { name: "导出汇总" }).click();
     expect((await downloaded).suggestedFilename()).toBe(
-      "library-forecast-0.4.30.json",
+      "library-forecast-0.4.31.json",
     );
     await page.screenshot({
       path: info.outputPath("forecast.png"),
@@ -390,6 +406,9 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await button("全库评估").click();
     await expect(page.locator(".trial")).toBeHidden();
     await button("原文件整理").click();
+    await button("检测副本目录").click();
+    await expect(page.getByText(/副本目录检测通过/)).toBeVisible();
+    expect(readdirSync(copies)).toEqual([]);
     await button("开始只读预览").click();
     await expect(page.getByText(/当前仅预览/)).toBeVisible();
     await expect(page.getByLabel("整理状态")).toBeVisible();
@@ -399,6 +418,51 @@ runpy.run_module("zmusic", run_name="__main__")`,
     ).toBeVisible();
     await page.getByRole("button", { name: /未挂载原曲目录/ }).click();
     await button("清除原因筛选").click();
+    // 模拟独立歌曲失败、公共故障及重试，真实目录自检仍用上面的临时挂载。
+    const copyAttempts: number[] = [];
+    await page.route("**/api/writeback", async (route) => {
+      const body = route.request().postDataJSON();
+      if (body.action === "probe") return route.continue();
+      if (body.action === "scan")
+        return route.fulfill({
+          json: {
+            session: "test",
+            enabled: true,
+            mounted: true,
+            more: false,
+            indexed: 4,
+            skipped: 0,
+            sources: [],
+            rows: [101, 102, 103, 104].map((id) => ({
+              id,
+              title: "样本" + id,
+              path: id + ".flac",
+              changes: [],
+              bytes: 100,
+              status: "可生成副本",
+              token: "test",
+            })),
+          },
+        });
+      copyAttempts.push(body.track);
+      if (copyAttempts.length === 1 || copyAttempts.length === 3)
+        return route.fulfill({
+          status: 409,
+          json: {
+            error: copyAttempts.length === 1 ? "标签回读失败" : "创建临时目录失败",
+            problem: { stop: copyAttempts.length === 3 },
+          },
+        });
+      return route.fulfill({ json: { folder: "verified-" + body.track } });
+    });
+    await button("重新扫描").click();
+    await page.getByRole("button", { name: /生成本页高可信副本/ }).click();
+    await expect(page.getByText(/成功 1 · 失败 2 · 跳过 1/)).toBeVisible();
+    expect(copyAttempts).toEqual([101, 102, 103]);
+    await button("重试全部失败歌曲").click();
+    await expect(page.getByText(/成功 2 · 失败 0 · 跳过 0/)).toBeVisible();
+    expect(copyAttempts).toEqual([101, 102, 103, 101, 103]);
+    await page.unroute("**/api/writeback");
     await button("样本验证").click();
     await expect(page.locator(".trial-item input").first()).not.toBeChecked();
     await expect(page.getByLabel("验证结果筛选")).toHaveValue("未核对");

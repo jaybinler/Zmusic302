@@ -240,6 +240,15 @@ export const messages: Record<string, string> = {
 export function headers() {
   return { Authorization: "Bearer " + (sessionStorage.token || "") };
 }
+/** 仅允许明确标记为单曲问题的错误继续批量处理。 */
+export class CopyFailure extends Error {
+  readonly stopBatch: boolean;
+  constructor(message: string, stopBatch: boolean) {
+    super(message);
+    this.stopBatch = stopBatch;
+  }
+}
+
 /** 统一错误处理，禁止把请求正文写入 URL。 */
 export async function api<T = any>(
   path: string,
@@ -254,6 +263,8 @@ export async function api<T = any>(
   });
   const d = await r.json();
   if (!r.ok) {
+    if (path === "writeback" && d.problem)
+      throw new CopyFailure(d.error, d.problem.stop !== false);
     if (d.error === "login_required")
       window.dispatchEvent(new Event("expired"));
     if (

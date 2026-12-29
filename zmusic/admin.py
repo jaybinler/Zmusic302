@@ -23,6 +23,7 @@ from .cloud import validate
 from .credentials import MusicAuth
 from .diagnostics import benchmark, diagnose
 from .library import Command, Library
+from .copy_check import CopyError
 from . import metadata_overlay, overlay_store, writeback
 from .online import Online
 from .online import Request as OnlineRequest
@@ -188,6 +189,8 @@ def admin_app(runtime, static=None):
 
     @app.exception_handler(Failure)
     async def failure(request, exc):
+        if isinstance(exc, CopyError):
+            return JSONResponse({"error": exc.code, "problem": exc.detail}, exc.status)
         if exc.code.startswith("acoustid_") and getattr(exc, "retry_after", 0):
             return JSONResponse(
                 {"error": exc.code, "retryAfter": exc.retry_after}, exc.status

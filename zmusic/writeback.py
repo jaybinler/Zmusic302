@@ -14,23 +14,14 @@ from pathlib import Path
 from typing import Literal
 
 import httpx
-from mutagen import MutagenError
 from pydantic import Field
 
 from . import copy_tags, overlay_store, source_match, write_plan
+from .copy_check import MEDIA_ERRORS, CopyError, ensure_space, probe, step
 from .settings import Failure, Model
 from .storage import digest
 
 PAGE = 20
-MEDIA_ERRORS = (
-    OSError,
-    ValueError,
-    MutagenError,
-    EOFError,
-    TypeError,
-    LookupError,
-    OverflowError,
-)
 
 
 class Diagnose(Model):
@@ -45,9 +36,10 @@ class Diagnose(Model):
 class Request(Model):
     """只接受资料库分区、游标和已有预览标识，不接受客户端路径或标签。"""
 
-    action: Literal["scan", "page", "copy"]
+    action: Literal["scan", "page", "copy", "probe"]
     scope: str = Field(pattern=r"^[a-f0-9]{64}$")
     session: str = Field(default="", max_length=48)
+    required: int = Field(default=0, ge=0, le=2**63 - 1)
     after: int = Field(default=0, ge=0, le=2**63 - 1)
     track: int = Field(default=0, ge=0, le=2**63 - 1)
     token: str = Field(default="", max_length=64)
@@ -202,33 +194,50 @@ def _preview(info, index, root, session):
 
 
 def _stage(source, out, values, required, recheck):
-    if shutil.disk_usage(out).free < required:
-        raise Failure(409, "副本目录空间不足")
-    with tempfile.TemporaryDirectory(dir=out, prefix=".work-") as temp:
+    ensure_space(out, required)
+    with step("创建临时目录", shared=True):
+        work = tempfile.TemporaryDirectory(dir=out, prefix=".work-")
+    with step("清理临时目录", shared=True), work as temp:
         folder = Path(temp)
         target = folder / source.name
-        with source.open("rb") as src, target.open("xb") as dst:
-            shutil.copyfileobj(src, dst, 1024**2)
-        with source.open("rb") as src, target.open("rb") as dst:
-            if (
-                hashlib.file_digest(src, "sha256").digest()
-                != hashlib.file_digest(dst, "sha256").digest()
-            ):
-                raise ValueError
-        copy_tags.write_copy(target, values)
+        with step("打开原曲", source=True):
+            reader = source.open("rb")
+        with reader, step("复制原曲至副本"), target.open("xb") as dst:
+            shutil.copyfileobj(reader, dst, 1024**2)
+        with step("校验原曲", source=True), source.open("rb") as src:
+            original = hashlib.file_digest(src, "sha256").digest()
+        with step("校验文件复制"), target.open("rb") as dst:
+            if original != hashlib.file_digest(dst, "sha256").digest():
+                raise CopyError(
+                    "校验文件复制",
+                    "副本与原曲内容不一致",
+                    "请核对原曲是否发生变化及存储状态",
+                    shared=False,
+                )
+        with step("处理副本标签"):
+            copy_tags.write_copy(target, values)
         if "lyrics" in values:
-            data = values["lyrics"].encode()
-            side = target.with_suffix(".lrc")
-            side.write_bytes(data)
-            if side.read_bytes() != data:
-                raise ValueError
+            with step("写入独立歌词"):
+                data = values["lyrics"].encode()
+                side = target.with_suffix(".lrc")
+                side.write_bytes(data)
+            with step("校验独立歌词"):
+                if side.read_bytes() != data:
+                    raise CopyError(
+                        "校验独立歌词",
+                        "回读内容不一致",
+                        "请核对副本存储状态",
+                        shared=False,
+                    )
         recheck()
-        # 移出临时目录前先建立独占结果目录，避免替换现有文件。
-        final = Path(tempfile.mkdtemp(dir=out, prefix="verified-"))
+        with step("创建副本结果目录", shared=True):
+            final = Path(tempfile.mkdtemp(dir=out, prefix="verified-"))
         try:
-            folder.rename(final / "music")
-        except Exception:
-            final.rmdir()
+            with step("重命名并发布副本", shared=True):
+                folder.rename(final / "music")
+        except CopyError:
+            with step("清理结果目录", shared=True):
+                final.rmdir()
             raise
         return {"folder": final.name + "/music", "verified": True}
 
@@ -305,8 +314,10 @@ class Service:
         try:
             if self.library.restoring:
                 raise Failure(409, "busy")
-            root = _root("ZMUSIC_SOURCE_ROOT")
-            out = _root("ZMUSIC_COPY_ROOT")
+            with step("检查原曲挂载", shared=True, source=True):
+                root = _root("ZMUSIC_SOURCE_ROOT")
+            with step("检查副本挂载", shared=True):
+                out = _root("ZMUSIC_COPY_ROOT")
             if (
                 root
                 and out
@@ -317,6 +328,8 @@ class Service:
                 )
             ):
                 raise Failure(409, "原曲与副本目录必须分开")
+            if cmd.action == "probe":
+                return probe(out, cmd.required)
             if cmd.action == "scan":
                 self.index = source_match.Index(root, self._rules(), cmd.scope)
                 self.completed.clear()
@@ -334,7 +347,19 @@ class Service:
                     items, _ = _snapshot(db, cmd.scope, 0, cmd.track, self.index)
                     if not items or self.library.restoring:
                         raise Failure(409, "selection_changed")
-                    row, values = _preview(items[0], self.index, root, self.session)
+                    with step("重新核对原曲", source=True):
+                        row, values = _preview(items[0], self.index, root, self.session)
+                    if row.get("reason") and row.get("status") in (
+                        "文件异常，请复核",
+                        "读取失败",
+                        "文件已变化",
+                    ):
+                        raise CopyError(
+                            "重新核对原曲",
+                            row["reason"],
+                            "请检查原曲并重新扫描",
+                            shared=False,
+                        )
                     if row.get("token") != cmd.token:
                         raise Failure(409, "selection_changed")
                     return row, values
@@ -377,7 +402,11 @@ class Service:
             }
         except Failure:
             raise
-        except (*MEDIA_ERRORS, sqlite3.Error):
-            raise Failure(409, "文件操作失败，请检查挂载权限、格式及校验结果") from None
+        except sqlite3.Error:
+            raise Failure(409, "读取资料库失败，请检查数据库状态后重试") from None
+        except MEDIA_ERRORS as exc:
+            raise Failure(
+                409, f"整理任务失败 · {type(exc).__name__}，请重新扫描"
+            ) from None
         finally:
             self.guard.release()

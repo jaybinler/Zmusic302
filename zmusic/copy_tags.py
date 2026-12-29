@@ -10,6 +10,8 @@ from mutagen.mp3 import MP3
 from mutagen.mp4 import MP4, MP4Cover, MP4FreeForm
 from PIL import Image
 
+from .copy_check import CopyError, step
+
 # 字段 → ID3、Vorbis Comment、iTunes atom
 TAGS = {
     "title": ("TIT2", "title", "©nam"),
@@ -117,11 +119,46 @@ def _cover(song, uri):
 
 def write_copy(path, changes):
     """只更新指定字段，回读核对所有映射字段和压缩音频区。调用者必须提供副本。"""
-    before = audio_hash(path)
-    expected, conflicts = read(path)
-    if conflicts.intersection(changes):
-        raise ValueError
-    song = _load(path)
+    with step("读取副本音频区"):
+        before = audio_hash(path)
+    with step("读取副本原标签"):
+        expected, conflicts = read(path)
+        if conflicts.intersection(changes):
+            raise CopyError(
+                "读取副本原标签",
+                "字段存在多个值",
+                "请核对多值标签后重新预览",
+                shared=False,
+            )
+        song = _load(path)
+    with step("写入标签及封面"):
+        _save(song, path, changes, expected)
+    with step("回读标签"):
+        actual, remaining = read(path)
+        if (actual, remaining) != (expected, conflicts):
+            fields = {
+                k
+                for k in actual.keys() | expected.keys()
+                if actual.get(k) != expected.get(k)
+            }
+            fields.update(remaining ^ conflicts)
+            raise CopyError(
+                "回读标签",
+                "字段不一致 · " + ", ".join(sorted(fields)),
+                "请检查该格式的多值、编码和标签兼容性",
+                shared=False,
+            )
+    with step("校验音频区"):
+        if audio_hash(path) != before:
+            raise CopyError(
+                "校验音频区",
+                "写入前后音频摘要不一致",
+                "已阻止发布该副本，请检查文件格式",
+                shared=False,
+            )
+
+
+def _save(song, path, changes, expected):
     for key, value in changes.items():
         if key == "coverArt":
             _cover(song, value)
@@ -156,8 +193,6 @@ def write_copy(path, changes):
         )
     else:
         song.save()
-    if read(path) != (expected, conflicts) or audio_hash(path) != before:
-        raise ValueError
 
 
 def _regions(stream, size, suffix):

@@ -1,5 +1,5 @@
 import { useRef, useState, useEffect } from "react";
-import { api } from "./api";
+import { api, CopyFailure } from "./api";
 import { Button } from "./ui";
 
 type Change = {
@@ -48,6 +48,53 @@ const names: Record<string, string> = {
 };
 const size = (bytes: number) => (bytes / 1048576).toFixed(1) + " MiB";
 
+type Probe = {
+  ok: boolean;
+  uid: number | null;
+  gid: number | null;
+  owner?: number;
+  group?: number;
+  mode?: string;
+  free?: number;
+  readonly?: boolean;
+  mounted?: boolean | null;
+  path?: string;
+  steps: string[];
+  problem?: { stage: string; reason: string; hint: string };
+};
+function ProbeResult({ result: p }: { result: Probe }) {
+  return (
+    <div className="write-change" role={p.ok ? "status" : "alert"}>
+      <strong>
+        {p.ok ? "副本目录检测通过" : "副本目录检测失败"}　{p.path}
+      </strong>
+      <p>
+        运行 UID {p.uid ?? "—"} / GID {p.gid ?? "—"}　目录属主 {p.owner ?? "—"}:
+        {p.group ?? "—"}　权限 {p.mode ?? "—"}
+      </p>
+      <p>
+        {p.mounted == null
+          ? "挂载状态未知"
+          : p.mounted
+            ? "独立挂载"
+            : "未检测到独立挂载"}{" "}
+        · {p.readonly == null ? "卷状态未知" : p.readonly ? "只读卷" : "可写卷"}{" "}
+        · 可用空间 {p.free === undefined ? "未知" : size(p.free)}
+      </p>
+      {p.steps.length > 0 && <small>已通过　{p.steps.join(" · ")}</small>}
+      {p.problem && (
+        <p>
+          <strong>
+            {p.problem.stage}失败 · {p.problem.reason}
+          </strong>
+          <br />
+          {p.problem.hint}
+        </p>
+      )}
+    </div>
+  );
+}
+
 /** 分页读取当前分区，仅把已预览的高可信曲目交给副本写入器。 */
 export function Writeback({ scope, saved }: { scope: string; saved: string }) {
   const [reason, choose] = useState("");
@@ -70,6 +117,15 @@ export function Writeback({ scope, saved }: { scope: string; saved: string }) {
   const [filter, select] = useState("");
   const [page, go] = useState(0);
   const [done, save] = useState<Record<number, string>>({});
+  const [probe, setProbe] = useState<Probe>();
+  const [errors, setErrors] = useState<Record<number, string>>({});
+  const [batch, setBatch] = useState<{
+    total: number;
+    ok: number;
+    failed: number;
+    skipped: number;
+    current?: string;
+  }>();
   const stop = useRef(false);
   useEffect(
     () => () => {
@@ -84,6 +140,9 @@ export function Writeback({ scope, saved }: { scope: string; saved: string }) {
     let cursor = resume ? records.at(-1)?.id : 0,
       key = resume ? session?.session : "";
     if (!resume) {
+      setErrors({});
+      setBatch(undefined);
+      setProbe(undefined);
       choose("");
       record({});
       setRecords([]);
@@ -112,25 +171,60 @@ export function Writeback({ scope, saved }: { scope: string; saved: string }) {
       setBusy("");
     }
   }
-  async function copy(rows: Row[]) {
+  async function copy(rows: Row[] = []) {
     stop.current = false;
     setError("");
-    setBusy("生成并校验中");
+    setProbe(undefined);
+    setBusy("检测副本目录中");
+    const progress = { total: rows.length, ok: 0, failed: 0, skipped: 0 };
+    if (rows.length) setBatch({ ...progress });
     try {
+      const check = await api<Probe>("writeback", {
+        action: "probe",
+        scope,
+        required: rows.reduce((sum, r) => sum + r.bytes, 0),
+      });
+      setProbe(check);
+      if (!check.ok || !rows.length) return;
+      setBusy("生成并校验中");
       for (const row of rows) {
         if (stop.current) break;
-        const result = await api<{ folder: string }>("writeback", {
-          action: "copy",
-          scope,
-          session: session?.session,
-          track: row.id,
-          token: row.token,
-        });
-        save((prev) => ({ ...prev, [row.id]: result.folder }));
+        setBatch({ ...progress, current: "#" + row.id + " " + row.title });
+        try {
+          const result = await api<{ folder: string }>("writeback", {
+            action: "copy",
+            scope,
+            session: session?.session,
+            track: row.id,
+            token: row.token,
+          });
+          save((prev) => ({ ...prev, [row.id]: result.folder }));
+          setErrors((prev) => {
+            const next = { ...prev };
+            delete next[row.id];
+            return next;
+          });
+          progress.ok++;
+        } catch (e) {
+          progress.failed++;
+          setErrors((prev) => ({
+            ...prev,
+            [row.id]: e instanceof Error ? e.message : String(e),
+          }));
+          if (!(e instanceof CopyFailure) || e.stopBatch) {
+            setError("本次任务已停止，请检查失败记录并重新检测副本目录。");
+            break;
+          }
+        }
       }
     } catch (e) {
       setError(String(e));
     } finally {
+      if (rows.length)
+        setBatch({
+          ...progress,
+          skipped: rows.length - progress.ok - progress.failed,
+        });
       setBusy("");
     }
   }
@@ -162,6 +256,7 @@ export function Writeback({ scope, saved }: { scope: string; saved: string }) {
   );
   const slice = visible.slice(page * 20, page * 20 + 20);
   const ready = slice.filter((r) => r.token && !done[r.id]);
+  const failed = records.filter((r) => errors[r.id] && !done[r.id]);
   return (
     <section className="validation-forecast writeback">
       <h3>原文件整理 · 副本试写</h3>
@@ -172,6 +267,9 @@ export function Writeback({ scope, saved }: { scope: string; saved: string }) {
       <div className="lib-bar">
         <Button disabled={!!busy} onClick={() => void scan()}>
           {session ? "重新扫描" : "开始只读预览"}
+        </Button>
+        <Button variant="outline" disabled={!!busy} onClick={() => void copy()}>
+          检测副本目录
         </Button>
         {!busy && session?.more && (
           <Button variant="outline" onClick={() => void scan(true)}>
@@ -195,6 +293,42 @@ export function Writeback({ scope, saved }: { scope: string; saved: string }) {
         )}
       </div>
       {error && <p role="alert">{error}</p>}
+      <small>
+        检测会在副本目录创建、写入、重命名并删除临时测试文件，不修改原曲或目录权限。
+      </small>
+      {probe && <ProbeResult result={probe} />}
+      {batch && (
+        <p role="status">
+          本次 {batch.total} 首 · 成功 {batch.ok} · 失败 {batch.failed} · 跳过{" "}
+          {batch.skipped} · 剩余{" "}
+          {batch.total - batch.ok - batch.failed - batch.skipped}　
+          {batch.current}
+        </p>
+      )}
+      {!!failed.length && (
+        <div className="write-change">
+          <strong>本次预览的失败记录（{failed.length} 首）</strong>
+          <Button
+            disabled={!!busy}
+            variant="outline"
+            onClick={() => void copy(failed)}
+          >
+            重试全部失败歌曲
+          </Button>
+          {failed.map((r) => (
+            <p key={r.id}>
+              #{r.id}　{r.title} · {errors[r.id]}{" "}
+              <Button
+                variant="ghost"
+                disabled={!!busy}
+                onClick={() => void copy([r])}
+              >
+                重试 #{r.id}
+              </Button>
+            </p>
+          ))}
+        </div>
+      )}
       {session && (
         <>
           <p>
@@ -312,7 +446,8 @@ export function Writeback({ scope, saved }: { scope: string; saved: string }) {
           {slice.map((r) => (
             <details key={r.id}>
               <summary>
-                #{r.id}　{r.title} · {done[r.id] ? "已校验" : r.status} ·{" "}
+                #{r.id}　{r.title} ·{" "}
+                {done[r.id] ? "已校验" : errors[r.id] ? "试写失败" : r.status} ·{" "}
                 {r.changes.length} 项标签 · {r.names?.length || 0} 项名称建议
               </summary>
               {r.path && (
