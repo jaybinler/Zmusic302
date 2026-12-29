@@ -1,5 +1,5 @@
 import { useRef, useState, useEffect } from "react";
-import { api, CopyFailure } from "./api";
+import { api, CopyFailure, type TagComparison } from "./api";
 import { Button } from "./ui";
 
 type Change = {
@@ -62,6 +62,28 @@ type Probe = {
   steps: string[];
   problem?: { stage: string; reason: string; hint: string };
 };
+function Comparison({ data }: { data: TagComparison }) {
+  return (
+    <div className="write-change">
+      <strong>
+        写入前 {data.before} · 写入后 {data.after}
+      </strong>
+      {data.fields.map((f) => (
+        <p key={f.field}>
+          {names[f.field] ?? f.field} · {f.planned ? "计划修改" : "未计划修改"}
+          {f.conflict ? " · 多值冲突" : ""} · 原值 {f.original} · 预期{" "}
+          {f.expected} · 回读 {f.actual}
+        </p>
+      ))}
+      {data.dateBefore && (
+        <p>
+          原日期帧 {data.dateBefore} → {data.dateAfter}
+        </p>
+      )}
+    </div>
+  );
+}
+
 function ProbeResult({ result: p }: { result: Probe }) {
   return (
     <div className="write-change" role={p.ok ? "status" : "alert"}>
@@ -118,7 +140,9 @@ export function Writeback({ scope, saved }: { scope: string; saved: string }) {
   const [page, go] = useState(0);
   const [done, save] = useState<Record<number, string>>({});
   const [probe, setProbe] = useState<Probe>();
-  const [errors, setErrors] = useState<Record<number, string>>({});
+  const [errors, setErrors] = useState<
+    Record<number, { message: string; comparison?: TagComparison }>
+  >({});
   const [batch, setBatch] = useState<{
     total: number;
     ok: number;
@@ -209,7 +233,10 @@ export function Writeback({ scope, saved }: { scope: string; saved: string }) {
           progress.failed++;
           setErrors((prev) => ({
             ...prev,
-            [row.id]: e instanceof Error ? e.message : String(e),
+            [row.id]: {
+              message: e instanceof Error ? e.message : String(e),
+              comparison: e instanceof CopyFailure ? e.comparison : undefined,
+            },
           }));
           if (!(e instanceof CopyFailure) || e.stopBatch) {
             setError("本次任务已停止，请检查失败记录并重新检测副本目录。");
@@ -316,8 +343,8 @@ export function Writeback({ scope, saved }: { scope: string; saved: string }) {
             重试全部失败歌曲
           </Button>
           {failed.map((r) => (
-            <p key={r.id}>
-              #{r.id}　{r.title} · {errors[r.id]}{" "}
+            <div key={r.id}>
+              #{r.id}　{r.title} · {errors[r.id].message}{" "}
               <Button
                 variant="ghost"
                 disabled={!!busy}
@@ -325,7 +352,10 @@ export function Writeback({ scope, saved }: { scope: string; saved: string }) {
               >
                 重试 #{r.id}
               </Button>
-            </p>
+              {errors[r.id].comparison && (
+                <Comparison data={errors[r.id].comparison!} />
+              )}
+            </div>
           ))}
         </div>
       )}

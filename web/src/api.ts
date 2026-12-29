@@ -240,11 +240,29 @@ export const messages: Record<string, string> = {
 export function headers() {
   return { Authorization: "Bearer " + (sessionStorage.token || "") };
 }
+/** 管理端展示受限的字段摘要，不携带歌词或图片正文。 */
+export type TagComparison = {
+  before: string;
+  after: string;
+  dateBefore?: string;
+  dateAfter?: string;
+  fields: {
+    field: string;
+    planned: boolean;
+    conflict: boolean;
+    original: string;
+    expected: string;
+    actual: string;
+  }[];
+};
+
 /** 仅允许明确标记为单曲问题的错误继续批量处理。 */
 export class CopyFailure extends Error {
   readonly stopBatch: boolean;
-  constructor(message: string, stopBatch: boolean) {
+  readonly comparison?: TagComparison;
+  constructor(message: string, stopBatch: boolean, comparison?: TagComparison) {
     super(message);
+    this.comparison = comparison;
     this.stopBatch = stopBatch;
   }
 }
@@ -264,7 +282,11 @@ export async function api<T = any>(
   const d = await r.json();
   if (!r.ok) {
     if (path === "writeback" && d.problem)
-      throw new CopyFailure(d.error, d.problem.stop !== false);
+      throw new CopyFailure(
+        d.error,
+        d.problem.stop !== false,
+        d.problem.comparison,
+      );
     if (d.error === "login_required")
       window.dispatchEvent(new Event("expired"));
     if (

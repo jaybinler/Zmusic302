@@ -280,7 +280,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
     const downloaded = page.waitForEvent("download");
     await page.getByRole("button", { name: "导出汇总" }).click();
     expect((await downloaded).suggestedFilename()).toBe(
-      "library-forecast-0.4.31.json",
+      "library-forecast-0.4.32.json",
     );
     await page.screenshot({
       path: info.outputPath("forecast.png"),
@@ -449,8 +449,29 @@ runpy.run_module("zmusic", run_name="__main__")`,
         return route.fulfill({
           status: 409,
           json: {
-            error: copyAttempts.length === 1 ? "标签回读失败" : "创建临时目录失败",
-            problem: { stop: copyAttempts.length === 3 },
+            error:
+              copyAttempts.length === 1 ? "标签回读失败" : "创建临时目录失败",
+            problem: {
+              stop: copyAttempts.length === 3,
+              comparison:
+                copyAttempts.length === 1
+                  ? {
+                      before: "ID3v2.3",
+                      after: "ID3v2.3",
+                      dateBefore: "TYER=2007",
+                      dateAfter: "无日期帧",
+                      fields: [
+                        {
+                          field: "year",
+                          planned: false,
+                          original: "2007",
+                          expected: "2007",
+                          actual: "缺失",
+                        },
+                      ],
+                    }
+                  : undefined,
+            },
           },
         });
       return route.fulfill({ json: { folder: "verified-" + body.track } });
@@ -459,9 +480,14 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await page.getByRole("button", { name: /生成本页高可信副本/ }).click();
     await expect(page.getByText(/成功 1 · 失败 2 · 跳过 1/)).toBeVisible();
     expect(copyAttempts).toEqual([101, 102, 103]);
+    await expect(
+      page.getByText(/未计划修改.*原值 2007.*预期 2007.*回读 缺失/),
+    ).toBeVisible();
+    await expect(page.getByText(/TYER=2007/)).toBeVisible();
     await button("重试全部失败歌曲").click();
     await expect(page.getByText(/成功 2 · 失败 0 · 跳过 0/)).toBeVisible();
     expect(copyAttempts).toEqual([101, 102, 103, 101, 103]);
+    await expect(page.getByText(/TYER=2007/)).toHaveCount(0);
     await page.unroute("**/api/writeback");
     await button("样本验证").click();
     await expect(page.locator(".trial-item input").first()).not.toBeChecked();

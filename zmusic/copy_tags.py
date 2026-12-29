@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import io
+import re
 
 from mutagen import id3
 from mutagen.flac import FLAC, Picture
@@ -10,6 +11,7 @@ from mutagen.mp3 import MP3
 from mutagen.mp4 import MP4, MP4Cover, MP4FreeForm
 from PIL import Image
 
+from . import id3_dates
 from .copy_check import CopyError, step
 
 # 字段 → ID3、Vorbis Comment、iTunes atom
@@ -117,36 +119,124 @@ def _cover(song, uri):
         )
 
 
+def _summary(key, value):
+    if value is None:
+        return "缺失"
+    if not value.strip():
+        return "空"
+    if key == "year" and re.fullmatch(r"[0-9T:/ .-]{1,32}", value):
+        return value
+    return f"{len(value)} 字符 · 摘要 {hashlib.sha256(value.encode('utf8', errors='replace')).hexdigest()[:10]}"
+
+
+def _mismatch(
+    path, fields, changes, original, expected, actual, prior, current, conflicts
+):
+    blocked = actual is None
+    reason = "字段不一致"
+    if blocked:
+        reason = "字段存在多个值" if fields & conflicts else "年份覆盖风险"
+    error = CopyError(
+        "写入前检查" if blocked else "回读标签",
+        reason + " · " + ", ".join(sorted(fields)),
+        "请复核完整日期、异常年份或冲突的 ID3 标签"
+        if prior and "year" in fields
+        else "请检查该格式的多值、编码和标签兼容性",
+        shared=False,
+    )
+    kind = path.suffix[1:].upper()
+    error.detail["comparison"] = {
+        "before": prior.version if prior else kind,
+        "after": "未写入" if blocked else current.version if current else kind,
+        "fields": [
+            {
+                "field": key,
+                "planned": key in changes,
+                "conflict": key in conflicts,
+                "original": _summary(key, original.get(key)),
+                "expected": _summary(key, expected.get(key)),
+                "actual": "未写入" if blocked else _summary(key, actual.get(key)),
+            }
+            for key in sorted(fields)
+        ],
+    }
+    if prior and "year" in fields:
+        error.detail["comparison"].update(
+            dateBefore=prior.describe(),
+            dateAfter=current.describe() if current else "未写入",
+        )
+    return error
+
+
 def write_copy(path, changes):
     """只更新指定字段，回读核对所有映射字段和压缩音频区。调用者必须提供副本。"""
     with step("读取副本音频区"):
         before = audio_hash(path)
     with step("读取副本原标签"):
         expected, conflicts = read(path)
-        if conflicts.intersection(changes):
-            raise CopyError(
-                "读取副本原标签",
-                "字段存在多个值",
-                "请核对多值标签后重新预览",
-                shared=False,
-            )
         song = _load(path)
+        original = expected.copy()
+        prior = id3_dates.inspect(path, song) if isinstance(song, MP3) else None
+        blocked = conflicts.intersection(changes)
+        if (
+            prior
+            and "year" in changes
+            and (
+                not prior.can_replace()
+                or not re.fullmatch(r"[1-9][0-9]{3}", changes["year"])
+            )
+        ):
+            blocked.add("year")
+        if blocked:
+            raise _mismatch(
+                path,
+                blocked,
+                changes,
+                original,
+                original | changes,
+                None,
+                prior,
+                None,
+                conflicts,
+            )
+        if prior and prior.version == "ID3v1":
+            song.tags.delall("TDRC")
     with step("写入标签及封面"):
         _save(song, path, changes, expected)
+        if prior:
+            prior.restore_legacy(path, changes)
     with step("回读标签"):
         actual, remaining = read(path)
-        if (actual, remaining) != (expected, conflicts):
-            fields = {
-                k
-                for k in actual.keys() | expected.keys()
-                if actual.get(k) != expected.get(k)
-            }
-            fields.update(remaining ^ conflicts)
-            raise CopyError(
-                "回读标签",
-                "字段不一致 · " + ", ".join(sorted(fields)),
-                "请检查该格式的多值、编码和标签兼容性",
-                shared=False,
+        current = id3_dates.inspect(path) if prior else None
+        fields = {
+            k
+            for k in actual.keys() | expected.keys()
+            if actual.get(k) != expected.get(k)
+        }
+        if prior:
+            if "year" in changes:
+                if not current.matches(changes["year"], bool(prior.legacy)):
+                    fields.add("year")
+            elif prior.protected() != current.protected():
+                fields.add("year")
+            elif (
+                prior.protected() == ((), b"")
+                and not expected.get("year", "").strip()
+                and not actual.get("year", "").strip()
+            ):
+                fields.discard("year")
+        fields.update(remaining ^ conflicts)
+        if fields:
+            raise _mismatch(
+                path,
+                fields,
+                changes,
+                original,
+                expected,
+                actual,
+                prior,
+                current,
+                conflicts | remaining,
             )
     with step("校验音频区"):
         if audio_hash(path) != before:
@@ -167,6 +257,9 @@ def _save(song, path, changes, expected):
         expected[key] = value
         frame, comment, atom = TAGS[key]
         if isinstance(song, MP3):
+            if key == "year":
+                id3_dates.set_year(song.tags, value)
+                continue
             if key == "lyrics":
                 prior = song.tags.getall("USLT")
                 entry = id3.USLT(
