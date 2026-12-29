@@ -174,9 +174,10 @@ class Store:
         clause = conditions.get(kind, "1")
         rows = self.db.execute(
             f"""SELECT * FROM events WHERE {clause} AND ts>=?
-            AND (?=0 OR status=?) AND (instr(rid,?) OR instr(code,?) OR instr(route,?) OR instr(song,?) OR (? AND instr(title,?)))
+            AND (?=0 OR status=?) AND (instr(rid,?) OR instr(code,?) OR instr(route,?) OR instr(song,?) OR (? AND instr(title,?))
+            OR instr(CASE WHEN json_valid(trace) THEN json_extract(trace,'$.artKey') END,?))
             ORDER BY seq DESC LIMIT 50 OFFSET ?""",
-            (since, status, status, *([query] * 4), titles, query, offset),
+            (since, status, status, *([query] * 4), titles, query, query, offset),
         )
         result = list(map(dict, rows))
         for item in result:
@@ -197,6 +198,11 @@ class Store:
         hourly = self.db.execute(
             """SELECT ts/3600 AS hour, count(*) AS total, sum(status=302) AS ok,
             sum(ms) AS duration, sum(hit) AS hits, count(hit) AS attempts,
+            sum(code='busy') AS busy,
+            coalesce(sum(CASE WHEN json_valid(trace) THEN json_extract(trace,'$.duplicateRange') END),0) AS duplicates,
+            coalesce(sum(CASE WHEN json_valid(trace) THEN json_extract(trace,'$.joined') END),0) AS joined,
+            coalesce(max(CASE WHEN json_valid(trace) THEN json_extract(trace,'$.active') END),0) AS peak,
+            coalesce(max(CASE WHEN json_valid(trace) THEN json_extract(trace,'$.queued') END),0) AS queuePeak,
             coalesce(sum(CASE WHEN json_valid(trace) THEN json_extract(trace,'$.dirHits') END),0) AS dirHits,
             coalesce(sum(CASE WHEN json_valid(trace) THEN json_extract(trace,'$.dirQueries') END),0) AS dirQueries FROM events
             WHERE ts>=? AND media=1 GROUP BY hour ORDER BY hour""",

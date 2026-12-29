@@ -11,14 +11,15 @@ from PIL import Image
 
 from . import overlay_store as store
 from .settings import Failure
+from .storage import digest
 
 PREFIX = "zm1-"
 _decoders = BoundedSemaphore(2)
-ID = re.compile(r"zm1-([0-9a-f]{1,16})-[0-9a-f]{32}")
+ID = re.compile(r"zm1-([0-9a-f]{1,16})-([0-9a-f]{32})")
 
 
-def resolve(db, scope, opts, key):
-    """仅在请求账号下解析有效引用，拒绝撤销、替换和跨库引用。"""
+def resolve(db, scope, opts, key, historical=False):
+    """旧引用仅用于核实所属曲目，读取本地图片必须匹配当前版本。"""
     m = ID.fullmatch(key)
     if not m or not opts["coverArt"]:
         return None
@@ -32,6 +33,14 @@ def resolve(db, scope, opts, key):
         t = store.tracks(db, scope, [row[0]]).get(row[0])
         if t and t.values.get("coverArt") and t.art_id(scope) == key:
             return t
+        if t and historical:
+            for (ref,) in db.execute(
+                """SELECT resource FROM online_events WHERE track=? AND field='coverArt'
+                AND resource IS NOT NULL ORDER BY id DESC LIMIT 64""",
+                (tid,),
+            ):
+                if digest(scope, t.sid, t.identity, ref)[:32] == m[2]:
+                    return t
     return None
 
 

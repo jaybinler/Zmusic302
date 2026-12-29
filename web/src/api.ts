@@ -19,7 +19,12 @@ export type Config = {
   log_titles: boolean;
   check_enabled: boolean;
   check_minutes: number;
-  playback: { cdn_hosts: string[] };
+  playback: {
+    cdn_hosts: string[];
+    concurrency: number;
+    queue_size: number;
+    queue_timeout_ms: number;
+  };
   mappings: Mapping[];
 };
 export type Snapshot = {
@@ -40,6 +45,14 @@ export type Entry = {
     method: string;
     authMode?: "password" | "encoded" | "token" | "missing" | "invalid";
     upstreamStatus?: number;
+    active?: number;
+    queued?: number;
+    duplicateRange?: boolean;
+    busyReason?: "full" | "timeout" | "duplicates" | "signing";
+    artKey?: string;
+    artFallback?: string;
+    providerStatus?: Partial<Record<"auth" | "find" | "sign", number>>;
+    signRetry?: number;
     ranged: boolean;
     joined?: boolean;
     track?: {
@@ -82,6 +95,11 @@ export type Stats = {
     attempts: number;
     dirHits: number;
     dirQueries: number;
+    peak: number;
+    queuePeak: number;
+    busy: number;
+    duplicates: number;
+    joined: number;
     duration: number;
   }[];
   now: number;
@@ -138,7 +156,8 @@ export const messages: Record<string, string> = {
   source_cooling: "来源暂时退避，稍后可重试",
   source_rate: "来源请求限流，请稍后重试",
   source_unavailable: "来源服务暂时不可用，请稍后重试",
-  validation_export_mismatch: "移除敏感信息后验证结果发生变化，无法生成可复现的分析包。请导出脱敏汇总。",
+  validation_export_mismatch:
+    "移除敏感信息后验证结果发生变化，无法生成可复现的分析包。请导出脱敏汇总。",
   no_samples: "当前批次没有仍需补全且未受保护的样本",
   fpcalc_missing: "当前环境缺少 fpcalc，请检查镜像或工具路径",
   source_disabled: "请先启用至少一个检索来源",
@@ -192,6 +211,14 @@ export const messages: Record<string, string> = {
   invalid_auth: "鉴权参数格式异常或方式不受支持",
   unauthorized: "极音乐拒绝鉴权或访问",
   cover_missing: "极音乐未找到封面资源",
+  cover_inactive: "本地封面引用无效或接管已关闭",
+  cover_identity: "歌曲文件身份不一致，已停止封面回退",
+  cover_stale: "本地封面版本已变更，请刷新播放器曲库",
+  cover_unavailable: "本地封面内容缺失",
+  cover_corrupt: "本地封面无法解码",
+  cover_database: "封面资料库读取失败",
+  cover_error: "封面接管异常",
+  provider_response: "取链服务返回异常状态",
   busy: "请求繁忙",
   upstream_error: "请检查网络和上游响应",
   missing_auth: "请填写媒体库账号、密码和查询内容",

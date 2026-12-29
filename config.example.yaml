@@ -14,6 +14,9 @@ mappings:
     mount_115_dir: /zspace/extdev/EXAMPLE_DISK/音乐
     remote_115_dir: /音乐
 playback:
+  concurrency: 4
+  queue_size: 8
+  queue_timeout_ms: 3000
   verify_size: true
   forward_user_agent: true
   allow_nas_proxy: false

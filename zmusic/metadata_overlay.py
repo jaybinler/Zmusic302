@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import sqlite3
 import time
 from collections import Counter, OrderedDict
 
@@ -72,16 +73,26 @@ def _same(t, song):
     return bool(song.get("path") and song.get("size") and t.matches(song))
 
 
-async def _cover(client, cfg, params, read, counts):
+async def _cover(client, cfg, params, read, counts, details):
     from .gateway import AUTH, _metadata
 
     key = params["id"]
-    t = await read(covers.resolve, key)
+    trace = details["trace"]
+    t = await read(covers.resolve, key, True)
     if not t:
-        raise Failure(404, "cover_missing")
+        raise Failure(404, "cover_inactive")
+    details["song"] = digest(t.sid)[:12]
     raw = await authorized(client, cfg, params, t.sid)
     if not _same(t, raw):
-        raise Failure(404, "cover_missing")
+        raise Failure(404, "cover_identity")
+    if cfg.log_titles and raw.get("title"):
+        details["title"] = str(raw["title"])[:256]
+    reason = (
+        "cover_stale"
+        if not t.values.get("coverArt")
+        or t.art_id(digest(cfg.server.upstream, params["u"])) != key
+        else "cover_unavailable"
+    )
     value = await read(covers.fetch, key)
     if value:
         try:
@@ -90,12 +101,14 @@ async def _cover(client, cfg, params, read, counts):
             return result
         except (OSError, ValueError, SyntaxError, KeyError):
             counts["errors"] += 1
+            reason = "cover_corrupt"
+    trace["artFallback"] = reason
     if raw.get("coverArt") and not str(raw["coverArt"]).startswith(covers.PREFIX):
         q = {k: params[k] for k in (*AUTH, "size", "f") if k in params}
         q["id"] = raw["coverArt"]
         counts["fallbacks"] += 1
-        return await _metadata(client, cfg, "getCoverArt.view", q)
-    raise Failure(404, "cover_missing")
+        return await _metadata(client, cfg, "getCoverArt.view", q, trace)
+    raise Failure(404, reason)
 
 
 async def _lyrics(client, cfg, params, read, counts, name, doc):
@@ -126,7 +139,7 @@ async def _lyrics(client, cfg, params, read, counts, name, doc):
     return result
 
 
-async def apply(client, cfg, library, name, params, response):
+async def apply(client, cfg, library, name, params, response, details=None):
     """仅处理已授权响应或专用资源请求，数据库异常时不阻断常规元数据。"""
     from .gateway import _auth_mode
 
@@ -167,7 +180,9 @@ async def apply(client, cfg, library, name, params, response):
             else cfg.server.timeout_seconds
         ):
             if virtual:
-                result = await _cover(client, cfg, params, read, counts)
+                result = await _cover(
+                    client, cfg, params, read, counts, details or {"trace": {}}
+                )
             else:
                 doc = Document(response or _empty(params, name))
                 if not doc.ok:
@@ -204,6 +219,12 @@ async def apply(client, cfg, library, name, params, response):
         counts["errors"] += 1
         counts["fallbacks"] += 1
         LOG.warning("overlay route=%s reason=%s", name, type(exc).__name__)
+        if virtual:
+            if isinstance(exc, sqlite3.Error):
+                raise Failure(503, "cover_database") from None
+            if isinstance(exc, TimeoutError):
+                raise Failure(504, "timeout") from None
+            raise Failure(502, "cover_error") from None
         return response
     finally:
         counts["micros"] += round((time.monotonic() - start) * 1e6)

@@ -68,6 +68,7 @@ const phases: Record<string, string> = {
   sign: "签发",
   cdn: "CDN 校验",
   join: "合并等待",
+  signQueue: "取链排队",
 };
 const authModes = {
   password: "密码",
@@ -93,10 +94,35 @@ function Trace({ entry: e }: { entry: Entry }) {
       <summary>
         {t.client}　{t.ranged ? "Range" : "普通"}
         {t.joined && "　并发合并"}
+        {t.duplicateRange && "　同曲重复"}
       </summary>
       <small>到达 {clock(t.start)}</small>
       <small>完成 {clock(t.end)}</small>
       {e.song && <small>曲目标识 {e.song}</small>}
+      {t.artKey && <small>封面标识 {t.artKey}</small>}
+      {t.artFallback && (
+        <small>
+          本地封面检查　{messages[t.artFallback] || t.artFallback}
+          {t.upstreamStatus != null && "，已尝试上游封面"}
+        </small>
+      )}
+      {t.active != null && (
+        <small>
+          处理中 {t.active}　排队 {t.queued || 0}
+        </small>
+      )}
+      {t.providerStatus?.auth != null && (
+        <small>授权服务 HTTP {t.providerStatus.auth}</small>
+      )}
+      {t.providerStatus?.find != null && (
+        <small>115 文件定位 HTTP {t.providerStatus.find}</small>
+      )}
+      {t.providerStatus?.sign != null && (
+        <small>
+          115 签发 HTTP {t.signRetry && `${t.signRetry}，重试后 `}
+          {t.providerStatus.sign}
+        </small>
+      )}
       {t.cover && (
         <>
           <small>
@@ -235,6 +261,18 @@ function Table({
                 {e.media && e.code === "missing_auth"
                   ? "播放或下载请求缺少必要鉴权参数"
                   : messages[e.code] || e.code}
+                {e.trace?.busyReason && (
+                  <small>
+                    {
+                      {
+                        full: "队列已满",
+                        timeout: "排队超时",
+                        duplicates: "同曲重复请求过多",
+                        signing: "取链排队超时",
+                      }[e.trace.busyReason]
+                    }
+                  </small>
+                )}
                 {e.trace?.authMode && (
                   <small>鉴权方式　{authModes[e.trace.authMode]}</small>
                 )}
@@ -383,7 +421,7 @@ export function Logs({
             </select>
           </label>
           <label>
-            请求编号、接口、曲目或错误码
+            请求编号、接口、曲目、封面标识或错误码
             <input value={query} onChange={(e) => Q(e.target.value)} />
           </label>
           <label>
@@ -630,7 +668,8 @@ export function Alerts({ stats }: { stats: Stats }) {
             )
             .map(([, v]) => v)
             .join("、")}{" "}
-         {"　"}{messages[code] || code}。{guidance[code] || "检查服务配置后复检"}{" "}
+          {"　"}
+          {messages[code] || code}。{guidance[code] || "检查服务配置后复检"}{" "}
           <a href="#connections">服务连接 ↗</a>
         </div>
       ))}
@@ -711,7 +750,15 @@ export function Dashboard({
       </div>
       <Panel title="最近直链请求" action={<a href="#logs">全部记录 ↗</a>}>
         <p>
-          仅关联最近 50 条记录中相隔不超过 15 分钟的同曲上报。请求和上报均无法确认实际播放。
+          近 {stats.hours} 小时　处理并发峰值{" "}
+          {Math.max(0, ...stats.hourly.map((h) => h.peak || 0))}　排队峰值{" "}
+          {Math.max(0, ...stats.hourly.map((h) => h.queuePeak || 0))}　繁忙拒绝{" "}
+          {sum("busy")} 次　重复 Range {sum("duplicates")} 次　合并取链{" "}
+          {sum("joined")} 次
+        </p>
+        <p>
+          仅关联最近 50 条记录中相隔不超过 15
+          分钟的同曲上报。请求和上报均无法确认实际播放。
         </p>
         <Table rows={rows} />
       </Panel>

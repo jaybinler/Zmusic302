@@ -704,7 +704,28 @@ export function Manage({ page, snap, stats, update, refresh }: Props) {
                 (v, n) => (v.server.timeout_seconds = n),
               )}
               {number("日志保留（天）", c.log_days, (v, n) => (v.log_days = n))}
+              {number(
+                "播放并发数",
+                c.playback.concurrency,
+                (v, n) => (v.playback.concurrency = n),
+              )}
+              {number(
+                "播放排队上限",
+                c.playback.queue_size,
+                (v, n) => (v.playback.queue_size = n),
+              )}
+              {number(
+                "播放排队超时（毫秒）",
+                c.playback.queue_timeout_ms,
+                (v, n) => (v.playback.queue_timeout_ms = n),
+              )}
             </div>
+            <p>
+              播放与下载共享 1 至 8 个处理位置，可排队 0 至 64 个请求，等待 100
+              至 10000
+              毫秒。扫描时若经常排队超时，建议先延长等待时间。提高并发可能触发
+              115 限流。
+            </p>
             <Toggle
               label="记录曲名、歌手、专辑及文件名"
               on={c.log_titles}

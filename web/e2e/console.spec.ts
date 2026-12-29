@@ -264,7 +264,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
     const downloaded = page.waitForEvent("download");
     await page.getByRole("button", { name: "导出汇总" }).click();
     expect((await downloaded).suggestedFilename()).toBe(
-      "library-forecast-0.4.27.json",
+      "library-forecast-0.4.28.json",
     );
     await page.screenshot({
       path: info.outputPath("forecast.png"),
@@ -941,6 +941,13 @@ runpy.run_module("zmusic", run_name="__main__")`,
       fullPage: true,
     });
     await page.getByRole("link", { name: "系统设置" }).click();
+    await expect(page.getByLabel("播放并发数")).toHaveValue("4");
+    await expect(page.getByLabel("播放排队上限")).toHaveValue("8");
+    await expect(page.getByLabel("播放排队超时（毫秒）")).toHaveValue("3000");
+    await page.getByLabel("播放排队超时（毫秒）").fill("3500");
+    await page.getByRole("button", { name: "保存配置", exact: true }).click();
+    await expect(page.getByText("保存成功", { exact: true })).toBeVisible();
+    expect(readFileSync(config, "utf8")).toContain("queue_timeout_ms: 3500");
     await page.getByLabel("极音乐用户名").fill("test");
     await page.getByLabel("极音乐密码", { exact: true }).fill("fake");
     await page.getByRole("button", { name: "测试连接", exact: true }).click();

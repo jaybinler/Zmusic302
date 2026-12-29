@@ -79,6 +79,11 @@ def env(tmp_path):
         if req.url.params.get("p") == "wrong":
             return httpx.Response(401)
         body = payload.get(name, {})
+        if isinstance(body, bytes):
+            assert req.url.params["id"] == "remote"
+            return httpx.Response(
+                200, content=body, headers={"content-type": "image/jpeg"}
+            )
         if isinstance(body, int):
             return httpx.Response(body)
         if isinstance(body, str):

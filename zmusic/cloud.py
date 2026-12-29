@@ -19,8 +19,27 @@ from .storage import digest
 from .trace import timed
 
 
+SIGN_URL = "https://proapi.115.com/app/chrome/downurl"
+
+
+class _RetrySign(Exception):
+    """仅用于明确的临时签发错误，退出响应上下文后再尝试一次。"""
+
+
 async def _json(client, method, url, **kwargs):
+    try:
+        return await _request_json(client, method, url, True, **kwargs)
+    except _RetrySign:
+        await asyncio.sleep(0.25)
+        return await _request_json(client, method, url, False, **kwargs)
+
+
+async def _request_json(client, method, url, first, **kwargs):
     async with client.stream(method, url, **kwargs) as response:
+        if url == SIGN_URL and response.status_code in (502, 503, 504):
+            if first and "retry-after" not in response.headers:
+                raise _RetrySign
+            raise Failure(502, "provider_response")
         if response.status_code in (401, 403) and url.endswith(
             "/api/115/openapi-cookie"
         ):
@@ -138,7 +157,7 @@ async def _sign(client, row, size, uid):
     resp = await _json(
         client,
         "POST",
-        "https://proapi.115.com/app/chrome/downurl",
+        SIGN_URL,
         data={"data": rsa_encrypt(payload).decode("ascii")},
     )
     if not resp.get("state") or not resp.get("data"):
@@ -237,6 +256,22 @@ async def resolve(
         follow_redirects=False,
         transport=transport,
     )
+    if details is not None:
+        trace = details.setdefault("trace", {})
+
+        async def record_status(response):
+            path = response.request.url.path
+            stage = (
+                "sign"
+                if path == "/app/chrome/downurl"
+                else ("find" if path == "/files" else "auth")
+            )
+            statuses = trace.setdefault("providerStatus", {})
+            if stage == "sign" and statuses.get(stage) in (502, 503, 504):
+                trace["signRetry"] = statuses[stage]
+            statuses[stage] = response.status_code
+
+        opts["event_hooks"] = {"response": [record_status]}
     async with httpx.AsyncClient(**opts) as auth:
         cookie, uid = await _authorize(auth, config.tgtodrive)
     async with httpx.AsyncClient(

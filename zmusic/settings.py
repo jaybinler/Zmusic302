@@ -92,6 +92,9 @@ class Playback(Model):
     allow_nas_proxy: bool = False
     allow_transcode: bool = False
     cdn_hosts: list[str] = Field(default_factory=list)
+    concurrency: int = Field(default=4, ge=1, le=8)
+    queue_size: int = Field(default=8, ge=0, le=64)
+    queue_timeout_ms: int = Field(default=3000, ge=100, le=10000)
 
 
 class Cache(Model):

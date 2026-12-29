@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse, Response
 from starlette.exceptions import HTTPException
 
 from . import cloud
+from .admission import Admission
 from .flights import Flights
 from .settings import Failure
 from .storage import digest
@@ -204,6 +205,8 @@ async def lookup(client, cfg, params, details=None, library=None):
         library.offer(cfg, params["u"], "浏览", song)
     if details is not None:
         details["song"] = digest(str(song["id"]))[:12]
+        if trace is not None and song.get("coverArt"):
+            trace["artKey"] = digest(str(song["coverArt"]))[:12]
         if cfg.log_titles or details.get("diagnostic"):
             details["title"] = str(song.get("title") or "")[:160]
             if "trace" in details:
@@ -218,7 +221,7 @@ async def lookup(client, cfg, params, details=None, library=None):
 
 
 async def _dispatch(
-    request, route, cfg, transport, resolver, runtime, details, flights
+    request, route, cfg, transport, resolver, runtime, details, flights, admission
 ):
     name = route.removesuffix(".view")
     if name not in MEDIA | META:
@@ -228,6 +231,8 @@ async def _dispatch(
         raise Failure(400, "query_limit")
     if name == "getCoverArt":
         details["trace"]["authMode"] = _auth_mode(params)
+        if params.get("id"):
+            details["trace"]["artKey"] = digest(params["id"])[:12]
     async with httpx.AsyncClient(
         timeout=cfg.server.timeout_seconds,
         trust_env=False,
@@ -242,9 +247,11 @@ async def _dispatch(
                 overlay.covers.PREFIX
             )
             if virtual:
-                result = await overlay.apply(client, cfg, library, name, params, None)
+                result = await overlay.apply(
+                    client, cfg, library, name, params, None, details
+                )
                 if result is None:
-                    raise Failure(404, "cover_missing")
+                    raise Failure(404, "cover_inactive")
                 return result
             response = await _metadata(
                 client,
@@ -298,7 +305,11 @@ async def _dispatch(
     key = (id(cfg), params["u"], params["c"], params["id"], path, size, ua)
     url = await flights.run(
         key,
-        lambda: _resolve_checked(cfg, path, size, ua, resolver, runtime, details),
+        lambda: admission.resolve(
+            cfg,
+            details["trace"],
+            lambda: _resolve_checked(cfg, path, size, ua, resolver, runtime, details),
+        ),
         details["trace"],
     )
     if runtime and runtime.cfg is not cfg:
@@ -331,9 +342,8 @@ def create_app(cfg, transport=None, resolver=cloud.resolve, runtime=None):
     app = FastAPI(
         docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False
     )
-    pools = {True: asyncio.Semaphore(4), False: asyncio.Semaphore(16)}
+    admission = Admission()
     flights = Flights()
-    queues = {True: 0, False: 0}
 
     @app.exception_handler(405)
     async def rejected(request: Request, exc: HTTPException):
@@ -373,23 +383,12 @@ def create_app(cfg, transport=None, resolver=cloud.resolve, runtime=None):
         details = describe(request, name, media)
         stages = details["trace"]["stages"]
         label = name if name in MEDIA | META else route_label(route)
-        slots = pools[media]
         try:
             if request.method == "HEAD" and route.removesuffix(".view") not in MEDIA:
                 raise Failure(405, "method")
-            if queues[media] >= (8 if media else 32):
-                raise Failure(503, "busy")
-            queues[media] += 1
-            try:
-                async with asyncio.timeout(1.5):
-                    await slots.acquire()
-            except TimeoutError:
-                raise Failure(503, "busy") from None
-            finally:
-                queues[media] -= 1
-                stages["queue"] = round((time.monotonic() - start) * 1000)
-            try:
-                current = runtime.cfg if runtime else cfg
+            async with admission.enter(request, media, current, details["trace"]):
+                if runtime and current is not runtime.cfg:
+                    raise Failure(409, "config_changed")
                 async with asyncio.timeout(current.server.timeout_seconds):
                     response = await measure(
                         stages,
@@ -402,10 +401,9 @@ def create_app(cfg, transport=None, resolver=cloud.resolve, runtime=None):
                             runtime,
                             details,
                             flights,
+                            admission,
                         ),
                     )
-            finally:
-                slots.release()
         except Failure as exc:
             status, code = exc.status, exc.code
         except (httpx.TimeoutException, TimeoutError):
