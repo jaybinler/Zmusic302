@@ -264,7 +264,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
     const downloaded = page.waitForEvent("download");
     await page.getByRole("button", { name: "导出汇总" }).click();
     expect((await downloaded).suggestedFilename()).toBe(
-      "library-forecast-0.4.29.json",
+      "library-forecast-0.4.30.json",
     );
     await page.screenshot({
       path: info.outputPath("forecast.png"),
@@ -393,6 +393,12 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await button("开始只读预览").click();
     await expect(page.getByText(/当前仅预览/)).toBeVisible();
     await expect(page.getByLabel("整理状态")).toBeVisible();
+    await expect(page.getByText(/匹配诊断 · 未匹配/)).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: /未挂载原曲目录/ }),
+    ).toBeVisible();
+    await page.getByRole("button", { name: /未挂载原曲目录/ }).click();
+    await button("清除原因筛选").click();
     await button("样本验证").click();
     await expect(page.locator(".trial-item input").first()).not.toBeChecked();
     await expect(page.getByLabel("验证结果筛选")).toHaveValue("未核对");

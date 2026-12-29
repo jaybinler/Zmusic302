@@ -11,6 +11,8 @@ type Change = {
   source: string;
 };
 type Row = {
+  origin?: string;
+  reason?: string;
   id: number;
   title: string;
   path?: string;
@@ -21,6 +23,9 @@ type Row = {
   token?: string;
 };
 type Page = {
+  sources: { name: string; prefix: string }[];
+  skipped: number;
+  mounted: boolean;
   indexed: number;
   enabled: boolean;
   session: string;
@@ -44,7 +49,20 @@ const names: Record<string, string> = {
 const size = (bytes: number) => (bytes / 1048576).toFixed(1) + " MiB";
 
 /** 分页读取当前分区，仅把已预览的高可信曲目交给副本写入器。 */
-export function Writeback({ scope }: { scope: string }) {
+export function Writeback({ scope, saved }: { scope: string; saved: string }) {
+  const [reason, choose] = useState("");
+  const [diagnoses, record] = useState<
+    Record<
+      number,
+      {
+        reason: string;
+        relative?: string;
+        origin?: string;
+        expected?: number;
+        actual?: number;
+      }
+    >
+  >({});
   const [records, setRecords] = useState<Row[]>([]);
   const [session, setSession] = useState<Page>();
   const [busy, setBusy] = useState("");
@@ -66,6 +84,8 @@ export function Writeback({ scope }: { scope: string }) {
     let cursor = resume ? records.at(-1)?.id : 0,
       key = resume ? session?.session : "";
     if (!resume) {
+      choose("");
+      record({});
       setRecords([]);
       setSession(undefined);
       go(0);
@@ -114,15 +134,40 @@ export function Writeback({ scope }: { scope: string }) {
       setBusy("");
     }
   }
-  const visible = records.filter((r) => !filter || r.status === filter);
+  async function diagnose(row: Row) {
+    setBusy("正在向极音乐核对单曲");
+    setError("");
+    try {
+      const answer = await api<(typeof diagnoses)[number]>(
+        "writeback/diagnose",
+        { scope, saved, session: session?.session, track: row.id },
+      );
+      record((prev) => ({ ...prev, [row.id]: answer }));
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy("");
+    }
+  }
+  const failures = new Map<string, number>(),
+    hits = new Map<string, number>();
+  for (const row of records) {
+    if (row.reason)
+      failures.set(row.reason, (failures.get(row.reason) || 0) + 1);
+    if (row.path && row.origin)
+      hits.set(row.origin, (hits.get(row.origin) || 0) + 1);
+  }
+  const visible = records.filter(
+    (r) => (!filter || r.status === filter) && (!reason || r.reason === reason),
+  );
   const slice = visible.slice(page * 20, page * 20 + 20);
   const ready = slice.filter((r) => r.token && !done[r.id]);
   return (
     <section className="validation-forecast writeback">
       <h3>原文件整理 · 副本试写</h3>
       <p>
-        扫描仅比对当前分区与只读挂载。未匹配的曲目使用资料库快照。不会访问
-        115、重命名或覆盖原件。
+        自动复用已启用的 NAS 和 115 挂载目录，按路径与文件大小匹配。扫描不请求
+        115，不重命名或覆盖原件。
       </p>
       <div className="lib-bar">
         <Button disabled={!!busy} onClick={() => void scan()}>
@@ -136,14 +181,16 @@ export function Writeback({ scope }: { scope: string }) {
         {busy && (
           <>
             <span role="status">{busy}</span>
-            <Button
-              variant="outline"
-              onClick={() => {
-                stop.current = true;
-              }}
-            >
-              当前操作后停止
-            </Button>
+            {busy !== "正在向极音乐核对单曲" && (
+              <Button
+                variant="outline"
+                onClick={() => {
+                  stop.current = true;
+                }}
+              >
+                当前操作后停止
+              </Button>
+            )}
           </>
         )}
       </div>
@@ -158,8 +205,52 @@ export function Writeback({ scope }: { scope: string }) {
           </p>
           <p>
             预计副本空间 {size(records.reduce((sum, r) => sum + r.bytes, 0))} ·
-            网络下载 0 B
+            跳过异常文件或目录 {session.skipped} 项
           </p>
+          <details open={!!failures.size}>
+            <summary>
+              匹配诊断 · 未匹配 {records.filter((r) => !r.path).length} 首
+            </summary>
+            {session.sources.map((s) => (
+              <p key={s.prefix}>
+                {s.name}　<code>{s.prefix}</code>
+              </p>
+            ))}
+            {!session.sources.length && (
+              <p>没有启用的来源映射，请检查「目录映射」。</p>
+            )}
+            {Array.from(hits, ([name, count]) => (
+              <p key={name}>
+                {name}命中 {count} 首
+              </p>
+            ))}
+            {failures.size > 0 && (
+              <>
+                <p>
+                  点击原因筛选曲目。旧记录只有路径和大小的联合摘要，展开未匹配曲目可单独向极音乐核对。
+                </p>
+                <div className="lib-bar">
+                  {Array.from(failures, ([name, count]) => (
+                    <Button
+                      key={name}
+                      aria-pressed={name === reason}
+                      variant={name === reason ? "primary" : "outline"}
+                      onClick={() => {
+                        choose(name === reason ? "" : name);
+                        select("");
+                        go(0);
+                      }}
+                    >
+                      {name} · {count} 首
+                    </Button>
+                  ))}
+                </div>
+                {!saved && (
+                  <p>单曲核对需要在系统设置中保存当前分区的极音乐账号。</p>
+                )}
+              </>
+            )}
+          </details>
           {!session.enabled && (
             <p>
               当前仅预览。试写需分别配置只读原曲目录 ZMUSIC_SOURCE_ROOT
@@ -167,6 +258,17 @@ export function Writeback({ scope }: { scope: string }) {
             </p>
           )}
           <div className="lib-bar">
+            {reason && (
+              <Button
+                variant="outline"
+                onClick={() => {
+                  choose("");
+                  go(0);
+                }}
+              >
+                清除原因筛选
+              </Button>
+            )}
             <select
               aria-label="整理状态"
               value={filter}
@@ -213,7 +315,41 @@ export function Writeback({ scope }: { scope: string }) {
                 #{r.id}　{r.title} · {done[r.id] ? "已校验" : r.status} ·{" "}
                 {r.changes.length} 项标签 · {r.names?.length || 0} 项名称建议
               </summary>
-              {r.path && <p>{r.path}</p>}
+              {r.path && (
+                <p>
+                  {r.origin} · {r.path}
+                </p>
+              )}
+              {r.reason && (
+                <>
+                  <p>{r.reason}</p>
+                  {saved && session.mounted && (
+                    <Button
+                      disabled={!!busy}
+                      variant="outline"
+                      onClick={() => void diagnose(r)}
+                    >
+                      向极音乐核对单曲路径和大小
+                    </Button>
+                  )}
+                  {diagnoses[r.id] && (
+                    <div role="status">
+                      <strong>{diagnoses[r.id].reason}</strong>
+                      <p>
+                        {diagnoses[r.id].origin} {diagnoses[r.id].relative}
+                      </p>
+                      {diagnoses[r.id].expected !== undefined && (
+                        <p>
+                          极音乐 {diagnoses[r.id].expected} 字节 · 本地{" "}
+                          {diagnoses[r.id].actual === undefined
+                            ? "未找到"
+                            : diagnoses[r.id].actual + " 字节"}
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
               {r.names?.map((n, i) => (
                 <div className="write-change" key={i}>
                   <strong>

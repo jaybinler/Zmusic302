@@ -236,6 +236,11 @@ def admin_app(runtime, static=None):
 
     copies = writeback.Service(library)
 
+    @app.post("/api/writeback/diagnose")
+    async def writeback_diagnose(data: writeback.Diagnose):
+        """按当前分区和保存的账号版本诊断单曲，禁止客户端指定文件路径。"""
+        return await copies.diagnose(data)
+
     @app.post("/api/writeback")
     async def writeback_command(data: writeback.Request):
         """仅限登录管理端，阻塞文件操作在独立工作线程执行。"""

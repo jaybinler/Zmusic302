@@ -1020,6 +1020,7 @@ export function Library({
       {tab === "validation" && (
         <ValidationCenter
           key={scope + ":" + target + ":" + entry}
+          saved={account.state === "ready" ? account.version : ""}
           scope={scope}
           fields={fields}
           seed={entry ? 0 : target}

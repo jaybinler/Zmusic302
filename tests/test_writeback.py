@@ -1,23 +1,46 @@
 """D07 使用临时资料库和合成静音，绝不依赖现场曲库。"""
 
+import asyncio
 import base64
 import io
 import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from mutagen import id3
 from mutagen.mp4 import MP4FreeForm
 from PIL import Image
 
-from zmusic import batch_store, catalog, copy_tags, enrichment, write_plan, writeback
+from zmusic import (
+    batch_store,
+    catalog,
+    copy_tags,
+    enrichment,
+    metadata_overlay,
+    source_match,
+    write_plan,
+    writeback,
+)
 from zmusic.online import Request as Edit
-from zmusic.settings import Failure
+from zmusic.settings import Failure, Mapping
 from zmusic.storage import digest
 
 SCOPE = "a" * 64
+
+
+def make_service(db):
+    mapping = Mapping(
+        name="主音乐库",
+        local_enabled=True,
+        nas_local_dir="/Music",
+        mount_115_dir="/mount/音乐",
+        remote_115_dir="/音乐",
+    )
+    rt = SimpleNamespace(cfg=SimpleNamespace(mappings=[mapping]))
+    return writeback.Service(SimpleNamespace(catalog=db, restoring=False, rt=rt))
 
 
 def silence(path):
@@ -164,7 +187,7 @@ def test_pagination_and_duplicate_identity(tmp_path, monkeypatch):
             catalog._put(conn, SCOPE, str(i), "原曲", {"title": "聽見愛"}, str(i % 20))
 
     db.run(populate)
-    service = writeback.Service(SimpleNamespace(catalog=db, restoring=False))
+    service = make_service(db)
     first = scan(service)
     assert first["more"] and first["rows"][0]["status"] == "身份待核实"
     query = writeback.Request(
@@ -188,11 +211,11 @@ def library(tmp_path, monkeypatch):
     silence(source)
     monkeypatch.setenv("ZMUSIC_SOURCE_ROOT", str(root))
     monkeypatch.setenv("ZMUSIC_COPY_ROOT", str(out))
-    monkeypatch.setenv("ZMUSIC_SOURCE_PREFIX", "/Music")
+    monkeypatch.setenv("ZMUSIC_SOURCE_PREFIX", "/旧前缀")
     db = catalog.Catalog(tmp_path)
     identity = digest("/Music/样本.flac", str(source.stat().st_size))
     db.run(catalog._put, SCOPE, "song", "getSong", {"title": "原名"}, identity)
-    service = writeback.Service(SimpleNamespace(catalog=db, restoring=False))
+    service = make_service(db)
     return service, db, source, out
 
 
@@ -302,6 +325,108 @@ def test_snapshot_only(tmp_path, monkeypatch):
     monkeypatch.delenv("ZMUSIC_COPY_ROOT", raising=False)
     db = catalog.Catalog(tmp_path)
     db.run(catalog._put, SCOPE, "song", "原曲", {"title": "聽見愛"}, "identity")
-    service = writeback.Service(SimpleNamespace(catalog=db, restoring=False))
+    service = make_service(db)
     row = scan(service)["rows"][0]
     assert row["changes"][0]["target"] == "听见爱" and "token" not in row
+
+
+def test_dual_mapping_without_prefix(library, monkeypatch):
+    service, db, source, out = library
+    monkeypatch.delenv("ZMUSIC_SOURCE_PREFIX")
+    local = source.parent / "专辑" / "第二首.flac"
+    local.parent.mkdir()
+    shutil.copyfile(source, local)
+    song = {"path": "/mount/音乐/专辑/第二首.flac", "size": local.stat().st_size}
+    db.run(
+        catalog._put,
+        SCOPE,
+        "remote",
+        "getSong",
+        song,
+        digest(song["path"], str(song["size"])),
+    )
+    edit(db, "title", "本地新名称")
+    report = scan(service)
+    assert report["indexed"] == 2
+    assert [r["origin"] for r in report["rows"]] == [
+        "主音乐库 · NAS 本地",
+        "主音乐库 · 115 挂载",
+    ]
+    assert report["rows"][1]["path"] == "专辑/第二首.flac"
+    mapping = service.library.rt.cfg.mappings[0]
+    mapping.local_enabled = False
+    with pytest.raises(Failure):
+        service.execute(command(report))
+    assert not list(out.iterdir())
+    refreshed = scan(service)
+    assert "path" not in refreshed["rows"][0]
+    assert "115 挂载" in refreshed["rows"][1]["origin"]
+    mapping.enabled = False
+    assert not any(r.get("path") for r in scan(service)["rows"])
+
+
+def test_alias_conflict_and_nested_candidates(library):
+    service, db, source, _ = library
+    key = digest("/mount/音乐/样本.flac", str(source.stat().st_size))
+    db.run(catalog._put, SCOPE, "second", "getSong", {"title": "另一记录"}, key)
+    assert all(
+        "多条曲目" in r["reason"] and "token" not in r for r in scan(service)["rows"]
+    )
+    nested = source.parent / "Music"
+    nested.mkdir()
+    shutil.copyfile(source, nested / source.name)
+    assert "多个本地文件" in scan(service)["rows"][0]["reason"]
+
+
+def test_diagnostics(library, monkeypatch):
+    service, db, source, _ = library
+    origin = "http://example.invalid"
+    scope = digest(origin, "tester")
+    rt = service.library.rt
+    rt.cfg.server = SimpleNamespace(upstream=origin, timeout_seconds=1)
+    rt.vault = SimpleNamespace(read=lambda origin, version: ("tester", "test"))
+    song = {"path": "/mount/音乐/样本.flac", "size": source.stat().st_size + 1}
+    db.run(
+        catalog._put,
+        scope,
+        "song",
+        "getSong",
+        song,
+        digest(song["path"], str(song["size"])),
+    )
+    auth = AsyncMock(return_value=song)
+    monkeypatch.setattr(metadata_overlay, "authorized", auth)
+    report = service.execute(writeback.Request(action="scan", scope=scope))
+    row = report["rows"][0]
+    assert "目录已命中" in row["reason"] and "token" not in row
+    auth.assert_not_called()
+    cmd = writeback.Diagnose(
+        scope=scope, session=report["session"], track=row["id"], saved="a" * 64
+    )
+    answer = asyncio.run(service.diagnose(cmd))
+    assert (
+        answer["reason"] == "文件大小不一致"
+        and answer["actual"] + 1 == answer["expected"]
+    )
+    assert answer["relative"] == "样本.flac" and "/mount/" not in str(answer)
+    auth.assert_awaited_once()
+    rt.vault = SimpleNamespace(read=lambda origin, version: ("other", "test"))
+    with pytest.raises(Failure, match="scope_mismatch"):
+        asyncio.run(service.diagnose(cmd))
+    auth.assert_awaited_once()
+
+
+def test_diagnosis_does_not_guess(library):
+    service, _, source, _ = library
+    index = source_match.Index(source.parent, service._rules(), SCOPE)
+    for path, reason in (
+        ("/Music/不存在.flac", "没有此相对路径"),
+        ("/Music2/样本.flac", "未命中"),
+        ("/Music/../test.mp3", "格式异常"),
+        ("/Music/样本.wav", "不支持"),
+    ):
+        assert reason in index.explain({"path": path, "size": 12}, None)["reason"]
+    assert (
+        "资料库记录不一致"
+        in index.explain({"path": "/Music/样本.flac", "size": 1}, "old")["reason"]
+    )

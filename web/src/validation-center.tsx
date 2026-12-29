@@ -14,6 +14,7 @@ type History = {
 };
 
 export function ValidationCenter({
+  saved,
   scope,
   fields,
   seed,
@@ -22,6 +23,7 @@ export function ValidationCenter({
   leaveInvestigation,
   children,
 }: {
+  saved: string;
   scope: string;
   fields: Record<string, string>;
   seed: number;
@@ -105,7 +107,7 @@ export function ValidationCenter({
       </div>
       <div hidden={view !== "资料调查"}>{visited && children}</div>
       <div hidden={view !== "原文件整理"}>
-        <Writeback key={scope} scope={scope} />
+        <Writeback key={scope + saved} scope={scope} saved={saved} />
       </div>
       <div hidden={view !== "全库评估"}>
         <Forecast scope={scope} fields={fields} />

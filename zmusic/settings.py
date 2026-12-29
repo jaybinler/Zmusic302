@@ -83,6 +83,14 @@ class Mapping(Model):
     mount_115_dir: str | None = None
     remote_115_dir: str
 
+    def sources(self):
+        """列出启用的上游路径和来源类型，播放与原文件整理共用。"""
+        if self.enabled:
+            if self.local_enabled:
+                yield self.nas_local_dir, "NAS 本地"
+            if self.mount_115_dir:
+                yield self.mount_115_dir, "115 挂载"
+
 
 class Playback(Model):
     """安全策略不能通过配置关闭。"""
@@ -126,10 +134,7 @@ class Settings(Model):
                 continue
             if not m.local_enabled and not m.mount_115_dir:
                 raise ValueError("missing_source")
-            sources = [m.nas_local_dir] if m.local_enabled else []
-            if m.mount_115_dir:
-                sources.append(m.mount_115_dir)
-            for source in sources:
+            for source, _ in m.sources():
                 key = parts(source)
                 if roots.setdefault(key, dest) != dest:
                     raise ValueError("mapping_conflict")
