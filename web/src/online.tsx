@@ -22,6 +22,9 @@ type Summary = {
 };
 type View = { sources: Source[]; stats: Summary };
 type Candidate = {
+  genre?: string;
+  composer?: string;
+  lyricist?: string;
   id: string;
   source: string;
   release?: string;
@@ -322,7 +325,7 @@ export function Song({
   complete,
   scope,
   sid,
-  fields,
+  fields: labels,
   sources,
   refresh,
 }: {
@@ -334,6 +337,16 @@ export function Song({
   complete?: (version: string) => Promise<void>;
   refresh: () => Promise<void>;
 }) {
+  const fields: Values = {
+    ...labels,
+    title: "曲名",
+    genre: "流派",
+    composer: "作曲",
+    lyricist: "作词",
+  };
+  const editable = batch
+    ? keys
+    : (["title", ...keys, "genre", "composer", "lyricist"] as const);
   const [review, setReview] = useState<ReviewState>();
   const [showAll, all] = useState(false);
   const [state, D] = useState<State>(),
@@ -804,7 +817,7 @@ export function Song({
               </tr>
             </thead>
             <tbody>
-              {keys
+              {editable
                 .filter(
                   (k) =>
                     !review ||
@@ -820,6 +833,7 @@ export function Song({
                           type="checkbox"
                           aria-label={"采纳" + fields[k]}
                           disabled={
+                            !keys.some((field) => field === k) ||
                             busy ||
                             state.locked.includes(k) ||
                             (!!batch && !review?.remaining.includes(k)) ||

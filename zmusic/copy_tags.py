@@ -1,0 +1,223 @@
+"""仅处理隔离副本。按容器映射标签并独立校验压缩音频数据。"""
+
+import base64
+import hashlib
+import io
+
+from mutagen import id3
+from mutagen.flac import FLAC, Picture
+from mutagen.mp3 import MP3
+from mutagen.mp4 import MP4, MP4Cover, MP4FreeForm
+from PIL import Image
+
+# 字段 → ID3、Vorbis Comment、iTunes atom
+TAGS = {
+    "title": ("TIT2", "title", "©nam"),
+    "artist": ("TPE1", "artist", "©ART"),
+    "album": ("TALB", "album", "©alb"),
+    "albumArtist": ("TPE2", "albumartist", "aART"),
+    "year": ("TDRC", "date", "©day"),
+    "genre": ("TCON", "genre", "©gen"),
+    "composer": ("TCOM", "composer", "©wrt"),
+    "lyricist": ("TEXT", "lyricist", "----:com.apple.iTunes:LYRICIST"),
+    "track": ("TRCK", "tracknumber", "trkn"),
+    "discNumber": ("TPOS", "discnumber", "disk"),
+    "lyrics": ("USLT", "lyrics", "©lyr"),
+}
+FORMATS = {".mp3": MP3, ".flac": FLAC, ".m4a": MP4}
+
+
+def picture(uri):
+    """只接受已验证、大小受限的 JPEG 或 PNG，原样保留图片字节。"""
+    if len(uri) > 12_000_000:
+        raise ValueError
+    head, encoded = uri.split(",", 1)
+    raw = base64.b64decode(encoded, validate=True)
+    with Image.open(io.BytesIO(raw), formats=["JPEG", "PNG"]) as image:
+        mime = Image.MIME[image.format]
+        if head != f"data:{mime};base64" or image.width * image.height > 24_000_000:
+            raise ValueError
+        image.verify()
+    return mime, raw
+
+
+def _images(song):
+    if isinstance(song, MP4):
+        return list(song.tags.get("covr", []))
+    pics = song.pictures if isinstance(song, FLAC) else song.tags.getall("APIC")
+    return [p.data for p in pics if p.type == 3]
+
+
+def _load(path):
+    song = FORMATS[path.suffix.lower()](path)
+    if song.tags is None:
+        song.add_tags()
+    return song
+
+
+def read(path):
+    """返回单值字段和多值冲突，禁止将多个原始署名静默压平。"""
+    song = _load(path)
+    result, conflicts = {}, set()
+    for key, (frame, comment, atom) in TAGS.items():
+        if isinstance(song, MP3):
+            frames = song.tags.getall(frame)
+            if key == "lyrics" and song.tags.getall("SYLT"):
+                conflicts.add(key)
+            values = (
+                [str(f.text) for f in frames]
+                if key == "lyrics"
+                else [str(v) for f in frames for v in f.text]
+            )
+        elif isinstance(song, FLAC):
+            values = song.tags.get(comment, [])
+        else:
+            values = song.tags.get(atom, [])
+            if key in ("track", "discNumber"):
+                values = [
+                    str(n) + (f"/{total}" if total else "") for n, total in values
+                ]
+            if key == "lyricist":
+                values = [v.decode("utf8") for v in values]
+        if len(values) > 1:
+            conflicts.add(key)
+        if values:
+            result[key] = str(values[0])
+    images = _images(song)
+    if len(images) > 1:
+        conflicts.add("coverArt")
+    if images:
+        result["coverArt"] = hashlib.sha256(images[0]).hexdigest()
+    return result, conflicts
+
+
+def _cover(song, uri):
+    mime, data = picture(uri)
+    if isinstance(song, MP4):
+        fmt = MP4Cover.FORMAT_JPEG if mime == "image/jpeg" else MP4Cover.FORMAT_PNG
+        song.tags["covr"] = [MP4Cover(data, imageformat=fmt)]
+    elif isinstance(song, FLAC):
+        keep = [p for p in song.pictures if p.type != 3]
+        song.clear_pictures()
+        for pic in keep:
+            song.add_picture(pic)
+        pic = Picture()
+        pic.data, pic.mime, pic.type = data, mime, 3
+        song.add_picture(pic)
+    else:
+        keep = [p for p in song.tags.getall("APIC") if p.type != 3]
+        desc = "Cover"
+        while any(p.desc == desc for p in keep):
+            desc += " "
+        song.tags.setall(
+            "APIC",
+            [*keep, id3.APIC(encoding=3, mime=mime, type=3, desc=desc, data=data)],
+        )
+
+
+def write_copy(path, changes):
+    """只更新指定字段，回读核对所有映射字段和压缩音频区。调用者必须提供副本。"""
+    before = audio_hash(path)
+    expected, conflicts = read(path)
+    if conflicts.intersection(changes):
+        raise ValueError
+    song = _load(path)
+    for key, value in changes.items():
+        if key == "coverArt":
+            _cover(song, value)
+            expected[key] = hashlib.sha256(picture(value)[1]).hexdigest()
+            continue
+        expected[key] = value
+        frame, comment, atom = TAGS[key]
+        if isinstance(song, MP3):
+            if key == "lyrics":
+                prior = song.tags.getall("USLT")
+                entry = id3.USLT(
+                    encoding=3,
+                    lang=prior[0].lang if prior else "und",
+                    desc=prior[0].desc if prior else "",
+                    text=value,
+                )
+            else:
+                entry = id3.Frames[frame](encoding=3, text=[value])
+            song.tags.setall(frame, [entry])
+        elif isinstance(song, FLAC):
+            song.tags[comment] = [value]
+        elif key in ("track", "discNumber"):
+            n, _, total = value.partition("/")
+            song.tags[atom] = [(int(n), int(total or 0))]
+        elif key == "lyricist":
+            song.tags[atom] = [MP4FreeForm(value.encode("utf8"))]
+        else:
+            song.tags[atom] = [value]
+    if isinstance(song, MP3):
+        song.tags.save(
+            path, v2_version=3 if song.tags.version[1] == 3 else 4, v1=1, v23_sep=None
+        )
+    else:
+        song.save()
+    if read(path) != (expected, conflicts) or audio_hash(path) != before:
+        raise ValueError
+
+
+def _regions(stream, size, suffix):
+    if suffix == ".m4a":
+        while stream.tell() < size:
+            start = stream.tell()
+            length = int.from_bytes(stream.read(4), "big")
+            kind = stream.read(4)
+            if length == 1:
+                length = int.from_bytes(stream.read(8), "big")
+            end = start + length if length else size
+            if end < stream.tell() or end > size:
+                raise ValueError
+            if kind == b"mdat":
+                yield end - stream.tell()
+            stream.seek(end)
+        return
+    if suffix == ".mp3":
+        stream.seek(-128, 2)
+        if stream.read(3) == b"TAG":
+            size -= 128
+        stream.seek(0)
+        if stream.read(3) == b"ID3":
+            stream.seek(6)
+            length = 0
+            for byte in stream.read(4):
+                if byte >= 128:
+                    raise ValueError
+                length = length * 128 + byte
+            stream.seek(10 + length)
+        else:
+            stream.seek(0)
+    else:
+        if stream.read(4) != b"fLaC":
+            raise ValueError
+        while True:
+            header = stream.read(4)
+            if len(header) != 4:
+                raise ValueError
+            stream.seek(int.from_bytes(header[1:], "big"), 1)
+            if header[0] & 128:
+                break
+    yield size - stream.tell()
+
+
+def audio_hash(path):
+    """流式校验 MP3 非 ID3 数据、FLAC 帧或 M4A 所有 mdat，不解码、不转码。"""
+    h = hashlib.sha256()
+    count = 0
+    with path.open("rb") as stream:
+        for remaining in _regions(stream, path.stat().st_size, path.suffix.lower()):
+            if remaining <= 0:
+                raise ValueError
+            count += remaining
+            while remaining:
+                block = stream.read(min(remaining, 1024 * 1024))
+                if not block:
+                    raise ValueError
+                remaining -= len(block)
+                h.update(block)
+    if not count:
+        raise ValueError
+    return h.hexdigest()

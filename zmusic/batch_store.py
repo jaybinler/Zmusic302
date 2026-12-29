@@ -38,13 +38,19 @@ def manual(db, cmd):
     k = cmd.fields[0]
     v = cmd.value.strip()
     if (
-        k not in matching.FIELDS
+        k not in (*matching.FIELDS, *store.MANUAL_TEXT)
         or k == "coverArt"
         or len(v) > (32000 if k == "lyrics" else 512)
         or rules.validity(k, v) != "有效"
         or re.search(r"(?i)://|[\x00-\x08]|(?:token|cookie|password|accesskey)=", v)
     ):
         raise Failure(400, "invalid_input")
+    if k in store.MANUAL_TEXT:
+        if not v.isprintable():
+            raise Failure(400, "invalid_input")
+        return store.commit(
+            db, cmd, {"source": "人工", "id": cmd.sid, "blocked": {}, k: v}, "编辑"
+        )
     local = store.snapshot(db, cmd.scope, cmd.sid)["local"]
     row = matching.assess(local, {"source": "人工", "id": cmd.sid, k: v})
     if k == "lyrics":

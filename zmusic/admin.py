@@ -23,7 +23,7 @@ from .cloud import validate
 from .credentials import MusicAuth
 from .diagnostics import benchmark, diagnose
 from .library import Command, Library
-from . import metadata_overlay, overlay_store
+from . import metadata_overlay, overlay_store, writeback
 from .online import Online
 from .online import Request as OnlineRequest
 from .scheduler import SERVICES, check, schedule
@@ -233,6 +233,13 @@ def admin_app(runtime, static=None):
     async def online_command(data: OnlineRequest):
         """在现有管理登录与来源检查后操作补全资料。"""
         return await online.execute(data)
+
+    copies = writeback.Service(library)
+
+    @app.post("/api/writeback")
+    async def writeback_command(data: writeback.Request):
+        """仅限登录管理端，阻塞文件操作在独立工作线程执行。"""
+        return await asyncio.to_thread(copies.execute, data)
 
     @app.post("/api/library")
     async def library_command(data: Command):

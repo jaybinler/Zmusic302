@@ -117,7 +117,7 @@ class Track:
         )
 
 
-def tracks(db, scope, ids, albums=()):
+def tracks(db, scope, ids, albums=(), *, for_copy=False):
     """以集合查询加载有效事件、锁及仍与原始证据相符的修正。"""
     where = "sid IN (SELECT value FROM json_each(?))"
     args = [scope, json.dumps(list(ids))]
@@ -155,6 +155,8 @@ def tracks(db, scope, ids, albums=()):
         t = rows[tid]
         if prior and prior != digest(t.identity):
             continue
+        if for_copy and k in ("composer", "lyricist", "genre") and decision == "编辑":
+            t.values[k], t.priority[k] = v, 3
         if decision in MANUAL or decision == "自动":
             t.put(k, ref or v, 3 if decision in MANUAL else 1)
     for (
@@ -195,7 +197,11 @@ def tracks(db, scope, ids, albums=()):
             value = None
         elif k in ("coverArt", "lyrics"):
             value = digest(value) if value else None
+        if for_copy and k in ("composer", "lyricist", "genre"):
+            rows[tid].values[k], rows[tid].priority[k] = value, 4
         rows[tid].put(k, value, 4)
+    if for_copy:
+        return {t.sid: t for t in rows.values()}
     missing = [
         t.tid
         for t in rows.values()

@@ -264,7 +264,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
     const downloaded = page.waitForEvent("download");
     await page.getByRole("button", { name: "导出汇总" }).click();
     expect((await downloaded).suggestedFilename()).toBe(
-      "library-forecast-0.4.28.json",
+      "library-forecast-0.4.29.json",
     );
     await page.screenshot({
       path: info.outputPath("forecast.png"),
@@ -304,6 +304,14 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await expect(undoAlbum).toHaveCount(0);
     const button = (name: string) =>
       page.getByRole("button", { name, exact: true });
+    await button("编辑作曲").click();
+    await page.getByLabel("修改作曲").fill("作曲测试");
+    page.once("dialog", (d) => d.accept());
+    await button("保存修改").click();
+    await expect(button("撤销作曲")).toBeVisible();
+    page.once("dialog", (d) => d.accept());
+    await button("撤销作曲").click();
+    await expect(button("撤销作曲")).toHaveCount(0);
     await button("编辑年份").click();
     await page.getByLabel("修改年份").fill("2002");
     page.once("dialog", (d) => d.accept());
@@ -381,6 +389,10 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await page.getByLabel("验证结果筛选").selectOption("未核对");
     await button("全库评估").click();
     await expect(page.locator(".trial")).toBeHidden();
+    await button("原文件整理").click();
+    await button("开始只读预览").click();
+    await expect(page.getByText(/当前仅预览/)).toBeVisible();
+    await expect(page.getByLabel("整理状态")).toBeVisible();
     await button("样本验证").click();
     await expect(page.locator(".trial-item input").first()).not.toBeChecked();
     await expect(page.getByLabel("验证结果筛选")).toHaveValue("未核对");

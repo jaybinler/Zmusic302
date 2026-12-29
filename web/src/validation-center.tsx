@@ -3,6 +3,7 @@ import { ArrowLeft, ChevronRight, Plus } from "lucide-react";
 import { api, when } from "./api";
 import { Button } from "./ui";
 import { Forecast } from "./forecast";
+import { Writeback } from "./writeback";
 import { Validation } from "./validation";
 
 type Task = { id: number; batch: number };
@@ -86,7 +87,7 @@ export function ValidationCenter({
   return (
     <div className="validation-center">
       <div className="validation-switch" role="group" aria-label="验证范围">
-        {["全库评估", "样本验证", "资料调查"].map((name) => (
+        {["全库评估", "样本验证", "资料调查", "原文件整理"].map((name) => (
           <button
             key={name}
             type="button"
@@ -103,6 +104,9 @@ export function ValidationCenter({
         ))}
       </div>
       <div hidden={view !== "资料调查"}>{visited && children}</div>
+      <div hidden={view !== "原文件整理"}>
+        <Writeback key={scope} scope={scope} />
+      </div>
       <div hidden={view !== "全库评估"}>
         <Forecast scope={scope} fields={fields} />
       </div>

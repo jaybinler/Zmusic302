@@ -1705,3 +1705,6 @@ html {
     display: block;
   }
 }
+.writeback { overflow-wrap: anywhere; }
+.writeback summary { cursor: pointer; padding: 8px 0; }
+.write-change { padding: 8px 12px; border-left: 2px solid currentColor; margin: 8px 0; }

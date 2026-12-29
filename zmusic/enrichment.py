@@ -9,6 +9,8 @@ from .matching import FIELDS
 from .settings import Failure
 from .storage import digest
 
+MANUAL_TEXT = ("title", "genre", "composer", "lyricist")
+
 MIGRATION = """
 BEGIN;
 CREATE TABLE IF NOT EXISTS online_sources(source TEXT PRIMARY KEY,enabled INTEGER,timeout INTEGER);
@@ -272,7 +274,11 @@ def commit(db, cmd, row, decision, *, defer_cover=False):
         raise Failure(400, "invalid_input")
     for k in cmd.fields:
         prev = state["current"].get(k)
-        if k not in FIELDS:
+        if k not in FIELDS and not (
+            k in MANUAL_TEXT
+            and not cmd.batch
+            and decision in ("编辑", "锁定", "解锁", "撤销")
+        ):
             raise Failure(400, "invalid_input")
         if k in state["locked"] and decision != "解锁":
             raise Failure(409, "field_locked")
