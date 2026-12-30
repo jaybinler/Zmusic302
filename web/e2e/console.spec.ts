@@ -280,7 +280,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
     const downloaded = page.waitForEvent("download");
     await page.getByRole("button", { name: "导出汇总" }).click();
     expect((await downloaded).suggestedFilename()).toBe(
-      "library-forecast-0.4.33.json",
+      "library-forecast-0.4.34.json",
     );
     await page.screenshot({
       path: info.outputPath("forecast.png"),
@@ -449,6 +449,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
         return route.fulfill({
           json: {
             session: "test",
+            writable: true,
             enabled: true,
             mounted: true,
             more: false,
@@ -510,6 +511,28 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await expect(page.getByText(/成功 2 · 失败 0 · 跳过 0/)).toBeVisible();
     expect(copyAttempts).toEqual([101, 102, 103, 101, 103]);
     await expect(page.getByText(/TYER=2007/)).toHaveCount(0);
+    const submissions: string[] = [];
+    await page.route("**/api/writeback/original", (route) => {
+      const body = route.request().postDataJSON();
+      submissions.push(body.ticket);
+      return route.fulfill({
+        json: {
+          message: body.ticket ? "NAS 已写入" : "115 原件匹配",
+          ticket: "once",
+          backup: "101.flac",
+          remote: "/音乐/101.flac",
+          sha: "a".repeat(40),
+        },
+      });
+    });
+    await page.locator("summary").filter({ hasText: "样本101" }).click();
+    await button("双端预检 · 写入 NAS").first().click();
+    await expect(page.getByText(/将创建首份备份/)).toBeVisible();
+    expect(submissions).toEqual([""]);
+    await button("确认写入 NAS 原件").click();
+    await expect(page.getByText(/NAS 已写入/)).toBeVisible();
+    expect(submissions).toEqual(["", "once"]);
+    await page.unroute("**/api/writeback/original");
     await page.unroute("**/api/writeback");
     await button("样本验证").click();
     await expect(page.locator(".trial-item input").first()).not.toBeChecked();

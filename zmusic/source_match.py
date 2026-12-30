@@ -62,6 +62,8 @@ class Index:
             base = Path(folder)
             safe = []
             for name in dirs:
+                if name.casefold() == "music_bak" or name.startswith(".z302-"):
+                    continue
                 sub = base / name
                 try:
                     if not sub.is_symlink() and sub.resolve(strict=True) == sub:

@@ -22,8 +22,21 @@ type Row = {
   bytes: number;
   status: string;
   token?: string;
+  originalStatus?: string;
+};
+type OriginalCheck = {
+  id: number;
+  action: "write" | "restore";
+  ticket: string;
+  message: string;
+  backup: string;
+  remote: string;
+  sha: string;
+  reuse: boolean;
+  lyrics: boolean;
 };
 type Page = {
+  writable?: boolean;
   sources: { name: string; prefix: string }[];
   skipped: number;
   mounted: boolean;
@@ -120,6 +133,8 @@ function ProbeResult({ result: p }: { result: Probe }) {
 
 /** 分页读取当前分区，仅把已预览的高可信曲目交给副本写入器。 */
 export function Writeback({ scope, saved }: { scope: string; saved: string }) {
+  const [check, setCheck] = useState<OriginalCheck>();
+  const [notice, setNotice] = useState("");
   const [reason, choose] = useState("");
   const [diagnoses, record] = useState<
     Record<
@@ -165,6 +180,7 @@ export function Writeback({ scope, saved }: { scope: string; saved: string }) {
     let cursor = resume ? records.at(-1)?.id : 0,
       key = resume ? session?.session : "";
     if (!resume) {
+      setCheck(undefined);
       setErrors({});
       setBatch(undefined);
       setProbe(undefined);
@@ -256,6 +272,35 @@ export function Writeback({ scope, saved }: { scope: string; saved: string }) {
       setBusy("");
     }
   }
+  async function original(
+    row: Row,
+    action: OriginalCheck["action"],
+    ticket = "",
+  ) {
+    setBusy(ticket ? "正在复核并切换 NAS 原件" : "正在核对 NAS 和 115");
+    setError("");
+    setCheck(undefined);
+    setNotice("");
+    try {
+      const result = await api<OriginalCheck>("writeback/original", {
+        scope,
+        session: session?.session,
+        track: row.id,
+        token: row.token || "",
+        action,
+        ticket,
+      });
+      if (!ticket) setCheck({ ...result, id: row.id, action });
+      else {
+        setNotice(result.message + " · 首份备份 music_bak/" + result.backup);
+        await scan();
+      }
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy("");
+    }
+  }
   async function diagnose(row: Row) {
     setBusy("正在向极音乐核对单曲");
     setError("");
@@ -289,6 +334,12 @@ export function Writeback({ scope, saved }: { scope: string; saved: string }) {
     <section className="validation-forecast writeback">
       <h3>原文件整理 · 副本试写</h3>
       <DriveTrial />
+      <p>
+        {session?.writable
+          ? "单曲写入和恢复只修改 NAS。115 仅预检，尚未启用云端同步。"
+          : "NAS 原件写入默认关闭。需配置 ZMUSIC_WRITE_ROOT 和独立备份挂载后重新扫描。"}
+      </p>
+      {notice && <p role="status">{notice}</p>}
       <p>
         自动复用已启用的 NAS 和 115 挂载目录，按路径与文件大小匹配。扫描不请求
         115，不重命名或覆盖原件。
@@ -540,6 +591,74 @@ export function Writeback({ scope, saved }: { scope: string; saved: string }) {
                   <small>{c.reason}</small>
                 </div>
               ))}
+              {session.writable && r.path && (
+                <>
+                  {r.originalStatus && (
+                    <p>首份备份已登记 · {r.originalStatus}</p>
+                  )}
+                  <div className="lib-bar">
+                    {r.token && (
+                      <Button
+                        disabled={!!busy}
+                        variant="outline"
+                        onClick={() => void original(r, "write")}
+                      >
+                        双端预检 · 写入 NAS
+                      </Button>
+                    )}
+                    {r.originalStatus && (
+                      <Button
+                        disabled={!!busy}
+                        variant="outline"
+                        onClick={() => void original(r, "restore")}
+                      >
+                        双端预检 · 恢复原件
+                      </Button>
+                    )}
+                  </div>
+                  {check?.id === r.id && (
+                    <div className="write-change">
+                      <strong>
+                        {check.message} ·{" "}
+                        {check.reuse ? "已核验首份备份" : "将创建首份备份"}
+                      </strong>
+                      <p>115 {check.remote}</p>
+                      <p>
+                        备份 music_bak/{check.backup} · 当前
+                        {check.lyrics ? "有" : "无"}独立歌词
+                      </p>
+                      <p style={{ overflowWrap: "anywhere" }}>
+                        NAS SHA-1 {check.sha}
+                      </p>
+                      <p>
+                        {check.action === "restore"
+                          ? "恢复首次备份的音频及歌词状态，移除整理时新增的 LRC。"
+                          : "将按上方变更写入 NAS 原件，歌词变更会同步写入同名 LRC。"}
+                        确认有效期 5 分钟。
+                      </p>
+                      <div className="lib-bar">
+                        <Button
+                          disabled={!!busy}
+                          onClick={() =>
+                            void original(r, check.action, check.ticket)
+                          }
+                        >
+                          {check.action === "restore"
+                            ? "确认恢复首次原件"
+                            : "确认写入 NAS 原件"}
+                        </Button>
+                        <Button
+                          disabled={!!busy}
+                          variant="outline"
+                          onClick={() => setCheck(undefined)}
+                        >
+                          取消
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
               {done[r.id] ? (
                 <p>校验通过，副本目录 {done[r.id]}</p>
               ) : (

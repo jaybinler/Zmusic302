@@ -24,7 +24,7 @@ from .credentials import MusicAuth
 from .diagnostics import benchmark, diagnose
 from .library import Command, Library
 from .copy_check import CopyError
-from . import drive_trial, metadata_overlay, overlay_store, writeback
+from . import originals, drive_trial, metadata_overlay, overlay_store, writeback
 from .online import Online
 from .online import Request as OnlineRequest
 from .scheduler import SERVICES, check, schedule
@@ -260,6 +260,13 @@ def admin_app(runtime, static=None):
     async def writeback_diagnose(data: writeback.Diagnose):
         """按当前分区和保存的账号版本诊断单曲，禁止客户端指定文件路径。"""
         return await copies.diagnose(data)
+
+    @app.post("/api/writeback/original")
+    async def write_original(data: originals.Command, request: Request):
+        """管理员预检和确认单曲写入或恢复。"""
+        return await asyncio.to_thread(
+            originals.execute, copies, data, request.state.token
+        )
 
     @app.post("/api/writeback")
     async def writeback_command(data: writeback.Request):

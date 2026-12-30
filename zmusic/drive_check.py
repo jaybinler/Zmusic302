@@ -1,0 +1,128 @@
+"""115 严格只读路径检查。任何分页、授权或身份错误都不能推断为缺失。"""
+
+import re
+
+import httpx
+
+from . import cloud
+from .settings import Failure, parts
+from .storage import digest
+
+BASE = "https://webapi.115.com/files"
+
+
+def require(ok, message):
+    """阻断不确定状态，只返回可公开的原因。"""
+    if not ok:
+        raise Failure(409, message)
+
+
+async def listing(client, parent):
+    """核对父目录、分页总数与独立 ID 后才交付完整列表。"""
+    seen = set()
+    rows = []
+    total = None
+    for _ in range(40):
+        page = await cloud._json(
+            client,
+            "GET",
+            BASE,
+            params={
+                "cid": parent,
+                "offset": len(rows),
+                "limit": 500,
+                "show_dir": 1,
+                "cur": 1,
+                "o": "file_name",
+                "asc": 1,
+                "record_open_time": 0,
+            },
+        )
+        require(page.get("state") is True, "115 授权或列表异常")
+        cid = page["cid"] if "cid" in page else page["path"][-1]["cid"]
+        count = int(page["count"])
+        batch = page["data"]
+        require(
+            int(cid) == parent
+            and int(page["offset"]) == len(rows)
+            and total in (None, count)
+            and isinstance(batch, list),
+            "115 目录或分页变化",
+        )
+        total = count
+        for item in batch:
+            file = "fid" in item
+            key = (file, int(item["fid" if file else "cid"]))
+            require(
+                key[1] > 0
+                and key not in seen
+                and int(item["cid" if file else "pid"]) == parent
+                and isinstance(item["n"], str)
+                and item["n"],
+                "115 目录条目异常",
+            )
+            seen.add(key)
+            rows.append(item)
+        if len(rows) == total:
+            return rows
+        if not batch or len(rows) > total:
+            break
+    raise Failure(409, "115 列表不完整")
+
+
+def unique(rows, name, file=False):
+    """仅接受精确、无重名且类型正确的对象。"""
+    hits = [r for r in rows if r["n"].casefold() == name.casefold()]
+    if not hits:
+        return None
+    require(
+        len(hits) == 1 and hits[0]["n"] == name and ("fid" in hits[0]) == file,
+        "115 同名、大小写或类型冲突",
+    )
+    return hits[0]
+
+
+async def _lookup(client, cache, path):
+    parent = 0
+    segments = parts(path)
+    for pos, name in enumerate(segments):
+        if parent not in cache:
+            cache[parent] = await listing(client, parent)
+        last = pos == len(segments) - 1
+        row = unique(cache[parent], name, last)
+        if not row:
+            return None
+        if last:
+            sha = str(row.get("sha", "")).lower()
+            require(
+                re.fullmatch("[a-f0-9]{40}", sha)
+                and row.get("pc")
+                and int(row["s"]) >= 0,
+                "115 原件证据不足",
+            )
+            return {
+                "id": str(row["fid"]),
+                "pc": row["pc"],
+                "sha": sha,
+                "size": int(row["s"]),
+                "parent": parent,
+            }
+        parent = int(row["cid"])
+
+
+async def inspect(cfg, remote, relative):
+    """读取音频、歌词和对应备份，账号仅保留摘要。"""
+    cache = {}
+    async with httpx.AsyncClient(timeout=12, trust_env=False) as auth:
+        cookie, uid = await cloud._authorize(auth, cfg.tgtodrive)
+    async with httpx.AsyncClient(
+        headers={"Cookie": cookie}, timeout=12, trust_env=False
+    ) as client:
+        result = {"account": digest(uid), "root": remote}
+        for key, path in (("audio", relative), ("lrc", relative.with_suffix(".lrc"))):
+            result[key] = await _lookup(client, cache, remote + "/" + path.as_posix())
+            require(
+                not await _lookup(client, cache, "/music_bak/" + path.as_posix()),
+                "115 备份路径已占用，需人工复核",
+            )
+        return result

@@ -252,6 +252,7 @@ class Service:
         self.completed = {}
         self.session = ""
         self.scope = ""
+        self.pending = None
 
     def _rules(self):
         return source_match.prefixes(self.library.rt.cfg)
@@ -332,6 +333,11 @@ class Service:
                 return probe(out, cmd.required)
             if cmd.action == "scan":
                 self.index = source_match.Index(root, self._rules(), cmd.scope)
+                from .originals import reconnect
+
+                self.session = ""
+                self.pending = None
+                reconnect(self, cmd.scope)
                 self.completed.clear()
                 self.scope = cmd.scope
                 self.session = secrets.token_hex(24)
@@ -374,7 +380,11 @@ class Service:
             rows = []
             for info in items:
                 try:
-                    rows.append(_preview(info, self.index, root, self.session)[0])
+                    row = _preview(info, self.index, root, self.session)[0]
+                    status = self.index.registered.get(digest(cmd.scope, info["sid"]))
+                    if status:
+                        row["originalStatus"] = status
+                    rows.append(row)
                 except (*MEDIA_ERRORS, Failure):
                     rows.append(
                         {
@@ -399,6 +409,7 @@ class Service:
                 ],
                 "mounted": bool(root),
                 "enabled": bool(root and out),
+                "writable": bool(root and os.getenv("ZMUSIC_WRITE_ROOT")),
             }
         except Failure:
             raise
