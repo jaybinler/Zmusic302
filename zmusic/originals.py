@@ -5,13 +5,14 @@ import os
 import secrets
 import sqlite3
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 import httpx
 from pydantic import Field
 
-from . import drive_check, original_store, source_match, writeback
+from . import drive_check, original_diagnostics, original_store, source_match, writeback
 from .copy_check import MEDIA_ERRORS
 from .drive_check import require
 from .settings import Failure, Model, parts
@@ -21,7 +22,7 @@ from .storage import digest
 class Command(Model):
     """仅接受已有扫描中的曲目和一次性确认票据。"""
 
-    action: Literal["write", "restore"]
+    action: Literal["write", "restore", "inspect", "probe"]
     scope: str = Field(pattern=r"^[a-f0-9]{64}$")
     session: str = Field(pattern=r"^[a-f0-9]{48}$")
     track: int = Field(ge=1, le=2**63 - 1)
@@ -114,7 +115,21 @@ def _roots(service):
     return writable, backup
 
 
-def _prepare(service, cmd, *, staged=False):
+@dataclass(frozen=True)
+class _Selection:
+    key: str
+    source: Path
+    backup: Path
+    record: dict | None
+    records: dict
+    info: dict
+    row: dict
+    values: dict
+    stamp: tuple
+    writable: Path
+
+
+def _locate(service, cmd):
     service._validate(cmd)
     writable, base = _roots(service)
     index = service.index
@@ -140,7 +155,7 @@ def _prepare(service, cmd, *, staged=False):
     key = digest(cmd.scope, info["sid"])
     records = original_store.registry(_journal(service))
     record = records.get(key)
-    require(record or cmd.action == "write", "没有可恢复的首次备份")
+
     backup_rel = record["backup"] if record else rel
     parts("/" + backup_rel)
     backup = base / backup_rel
@@ -148,6 +163,21 @@ def _prepare(service, cmd, *, staged=False):
         backup.is_relative_to(base) and backup.suffix == source.suffix,
         "首份备份路径异常",
     )
+    return _Selection(
+        key, source, backup, record, records, info, row, values, stamp, writable
+    )
+
+
+def _prepare(service, cmd, *, staged=False):
+    selected = _locate(service, cmd)
+    key, source, backup = selected.key, selected.source, selected.backup
+    info, row, values = selected.info, selected.row, selected.values
+    record, stamp = selected.record, selected.stamp
+    require(record or cmd.action == "write", "没有可恢复的首次备份")
+    index = service.index
+    rel = row["path"]
+    writable = selected.writable
+    backup_rel = record["backup"] if record else rel
     if record and record["relative"] != rel:
         previous = writable / record["relative"]
         require(
@@ -162,7 +192,7 @@ def _prepare(service, cmd, *, staged=False):
                 r["relative"].casefold() == rel.casefold()
                 or r["backup"].casefold() == backup_rel.casefold()
             )
-            for k, r in records.items()
+            for k, r in selected.records.items()
         ),
         "路径已关联其他曲目",
     )
@@ -245,6 +275,17 @@ def execute(service, cmd, session):
     """无票据只读预检，持票时重新检查并串行执行单曲操作。"""
     require(service.guard.acquire(False), "整理任务进行中")
     try:
+        if cmd.action in ("inspect", "probe"):
+            require(not cmd.ticket, "诊断不接受写入票据")
+            selected = _locate(service, cmd)
+            return original_diagnostics.report(
+                _journal(service),
+                selected.key,
+                selected.source,
+                selected.backup,
+                selected.record,
+                probe=cmd.action == "probe",
+            )
         ticket = service.pending
         service.pending = None
         binding = digest(session, cmd.model_dump(exclude={"ticket"}))

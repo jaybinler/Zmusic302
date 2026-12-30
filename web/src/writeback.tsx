@@ -1,6 +1,7 @@
 import { useRef, useState, useEffect } from "react";
 import { api, CopyFailure, type TagComparison } from "./api";
 import { Button } from "./ui";
+import { NasDiagnostics } from "./nasDiagnostics";
 import { DriveTrial } from "./driveTrial";
 
 type Change = {
@@ -359,7 +360,7 @@ export function Writeback({ scope, saved }: { scope: string; saved: string }) {
         {busy && (
           <>
             <span role="status">{busy}</span>
-            {busy !== "正在向极音乐核对单曲" && (
+            {(batch?.current || busy === "扫描中") && (
               <Button
                 variant="outline"
                 onClick={() => {
@@ -593,6 +594,14 @@ export function Writeback({ scope, saved }: { scope: string; saved: string }) {
               ))}
               {session.writable && r.path && (
                 <>
+                  <NasDiagnostics
+                    key={session.session}
+                    scope={scope}
+                    session={session.session}
+                    track={r.id}
+                    busy={busy}
+                    setBusy={setBusy}
+                  />
                   {r.originalStatus && (
                     <p>首份备份已登记 · {r.originalStatus}</p>
                   )}

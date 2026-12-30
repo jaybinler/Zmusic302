@@ -1708,3 +1708,8 @@ html {
 .writeback { overflow-wrap: anywhere; }
 .writeback summary { cursor: pointer; padding: 8px 0; }
 .write-change { padding: 8px 12px; border-left: 2px solid currentColor; margin: 8px 0; }
+.nas-check dl { margin: 10px 0; }
+.nas-check dl div { padding: 6px 0; border-bottom: 1px solid var(--gray-5); }
+.nas-check dt { font-weight: 600; }
+.nas-check dd { margin: 3px 0; font-size: 0.9em; }
+.nas-check .lib-bar { margin-top: 10px; }

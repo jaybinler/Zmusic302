@@ -280,7 +280,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
     const downloaded = page.waitForEvent("download");
     await page.getByRole("button", { name: "导出汇总" }).click();
     expect((await downloaded).suggestedFilename()).toBe(
-      "library-forecast-0.4.34.1.json",
+      "library-forecast-0.4.34.2.json",
     );
     await page.screenshot({
       path: info.outputPath("forecast.png"),
@@ -514,6 +514,33 @@ runpy.run_module("zmusic", run_name="__main__")`,
     const submissions: string[] = [];
     await page.route("**/api/writeback/original", (route) => {
       const body = route.request().postDataJSON();
+      if (body.action === "inspect" || body.action === "probe") {
+        expect(body.track).toBe(101);
+        return route.fulfill({
+          json: {
+            uid: 10001,
+            gid: 10001,
+            backup: "未登记，路径空闲",
+            latest: null,
+            rows: [
+              {
+                label: "专辑目录",
+                name: "样本专辑",
+                mode: "0775",
+                owner: "0:10001",
+                read: true,
+                write: true,
+                search: true,
+                fs: "zfuse.zfsv3",
+              },
+            ],
+            checks:
+              body.action === "probe"
+                ? [{ label: "专辑目录", ok: true, steps: ["跨目录替换并回读"] }]
+                : [],
+          },
+        });
+      }
       submissions.push(body.ticket);
       return route.fulfill({
         json: {
@@ -526,6 +553,13 @@ runpy.run_module("zmusic", run_name="__main__")`,
       });
     });
     await page.locator("summary").filter({ hasText: "样本101" }).click();
+    await button("查看 NAS 权限").first().click();
+    await expect(page.getByText(/zfuse.zfsv3/)).toBeVisible();
+    await expect(page.getByText(/临时测试通过/)).toHaveCount(0);
+    await button("运行临时文件兼容性测试").click();
+    await expect(page.getByText(/临时测试通过/)).toBeVisible();
+    await button("收起诊断").click();
+    expect(submissions).toEqual([]);
     await button("双端预检 · 写入 NAS").first().click();
     await expect(page.getByText(/将创建首份备份/)).toBeVisible();
     expect(submissions).toEqual([""]);
