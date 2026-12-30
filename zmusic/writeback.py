@@ -18,7 +18,7 @@ from pydantic import Field
 
 from . import copy_tags, overlay_store, source_match, write_plan
 from .copy_check import MEDIA_ERRORS, CopyError, ensure_space, probe, step
-from .settings import Failure, Model
+from .settings import Failure, Model, sync_enabled
 from .storage import digest
 
 PAGE = 20
@@ -132,6 +132,10 @@ def _collect(db, scope, after, tid, index):
 
 def _preview(info, index, root, session):
     row = {
+        "artist": info.get("values", {}).get("artist")
+        or json.loads(info["summary"] or "{}").get("artist", ""),
+        "album": info.get("values", {}).get("album")
+        or json.loads(info["summary"] or "{}").get("album", ""),
         "id": info["id"],
         "title": json.loads(info["summary"] or "{}").get("title") or "未命名",
         "status": "身份待核实",
@@ -249,6 +253,8 @@ class Service:
         self.library = library
         self.guard = threading.Lock()
         self.index = None
+        self.selection = {}
+        self.scan_done = False
         self.completed = {}
         self.session = ""
         self.scope = ""
@@ -338,6 +344,8 @@ class Service:
                 self.session = ""
                 self.pending = None
                 reconnect(self, cmd.scope)
+                self.selection.clear()
+                self.scan_done = False
                 self.completed.clear()
                 self.scope = cmd.scope
                 self.session = secrets.token_hex(24)
@@ -384,8 +392,25 @@ class Service:
                     status = self.index.registered.get(digest(cmd.scope, info["sid"]))
                     if status:
                         row["originalStatus"] = status
+                        row["nasCleared"] = (
+                            digest(cmd.scope, info["sid"]) in self.index.cleared
+                        )
+                    self.selection[row["id"]] = (
+                        info["sid"],
+                        row.get("path"),
+                        row.get("token"),
+                        row["title"],
+                        status,
+                    )
                     rows.append(row)
                 except (*MEDIA_ERRORS, Failure):
+                    self.selection[info["id"]] = (
+                        info["sid"],
+                        None,
+                        None,
+                        "无法读取",
+                        None,
+                    )
                     rows.append(
                         {
                             "id": info["id"],
@@ -396,6 +421,7 @@ class Service:
                             "bytes": 0,
                         }
                     )
+            self.scan_done = not more
             return {
                 "rows": rows,
                 "session": self.session,
@@ -409,7 +435,7 @@ class Service:
                 ],
                 "mounted": bool(root),
                 "enabled": bool(root and out),
-                "cloudSync": os.getenv("ZMUSIC_115_SYNC") == "1",
+                "cloudSync": sync_enabled(self.library.rt.cfg),
                 "writable": bool(root and os.getenv("ZMUSIC_WRITE_ROOT")),
             }
         except Failure:

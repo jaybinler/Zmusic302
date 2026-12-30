@@ -141,6 +141,7 @@ def check(source, backup, record, required, *, action, values):
     extra = 0
     if record:
         require(current == record["current"], "NAS 内容在整理后发生变化，请复核")
+    if record and not record.get("nasCleared"):
         with _phase("核验已登记备份"):
             require(pair(backup) == record["first"], "首次备份缺失或摘要异常")
         size = max(
@@ -293,7 +294,17 @@ def _prepare_event(db, key, source, backup, plan, recheck):
         with _phase("切换前准备"), db:
             db.execute("BEGIN IMMEDIATE")
             recheck()
-            if not state:
+            if state and state.get("nasCleared"):
+                _backup(source, backup, plan["current"])
+                state = {
+                    **state,
+                    "first": plan["current"],
+                    "nasCleared": False,
+                    "resetFirst": True,
+                    "activeTask": plan.get("task"),
+                }
+                _save(db, key, state)
+            elif not state:
                 _backup(source, backup, plan["current"])
                 state = {
                     k: plan[k]
@@ -308,6 +319,8 @@ def _prepare_event(db, key, source, backup, plan, recheck):
                         "prefix",
                     )
                 }
+                if plan.get("task"):
+                    state["activeTask"] = plan["task"]
                 with _phase("登记首次备份"):
                     _save(db, key, state)
             db.execute("UPDATE operations SET status='prepared' WHERE id=?", (event,))
@@ -373,6 +386,8 @@ def execute(path, key, source, backup, plan, values, recheck):
                     "prefix": plan["prefix"],
                     "identity": plan["identity"],
                     "current": result,
+                    "lastTask": plan.get("task"),
+                    "activeTask": plan.get("task"),
                     "status": status,
                 },
             )

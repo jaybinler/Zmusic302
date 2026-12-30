@@ -2,6 +2,7 @@ import { useRef, useState, useEffect } from "react";
 import { api, CopyFailure, type TagComparison } from "./api";
 import { Button } from "./ui";
 import { NasDiagnostics } from "./nasDiagnostics";
+import { WriteQueue } from "./writeQueue";
 import { DriveTrial } from "./driveTrial";
 
 type Change = {
@@ -13,6 +14,8 @@ type Change = {
   source: string;
 };
 type Row = {
+  artist?: string;
+  album?: string;
   origin?: string;
   reason?: string;
   id: number;
@@ -24,6 +27,7 @@ type Row = {
   status: string;
   token?: string;
   originalStatus?: string;
+  nasCleared?: boolean;
 };
 type OriginalCheck = {
   id: number;
@@ -137,6 +141,7 @@ function ProbeResult({ result: p }: { result: Probe }) {
 /** 分页读取当前分区，仅把已预览的高可信曲目交给副本写入器。 */
 export function Writeback({ scope, saved }: { scope: string; saved: string }) {
   const [check, setCheck] = useState<OriginalCheck>();
+  const [checked, setChecked] = useState<number[]>([]);
   const [notice, setNotice] = useState("");
   const [reason, choose] = useState("");
   const [diagnoses, record] = useState<
@@ -190,6 +195,7 @@ export function Writeback({ scope, saved }: { scope: string; saved: string }) {
       choose("");
       record({});
       setRecords([]);
+      setChecked([]);
       setSession(undefined);
       go(0);
       select("");
@@ -349,7 +355,7 @@ export function Writeback({ scope, saved }: { scope: string; saved: string }) {
         {session?.writable
           ? session.cloudSync
             ? "115 正式同步已启用。写入后同步音频和同名歌词，恢复仅修改 NAS。已整理的歌曲可单独同步或重试。"
-            : "仅写入和恢复 NAS。启用 ZMUSIC_115_SYNC=1 后可同步到 115。"
+            : "仅写入和恢复 NAS。可在系统设置中开启 115 正式同步。"
           : "NAS 原件写入默认关闭。需配置 ZMUSIC_WRITE_ROOT 和独立备份挂载后重新扫描。"}
       </p>
       {notice && <p role="status">{notice}</p>}
@@ -425,6 +431,18 @@ export function Writeback({ scope, saved }: { scope: string; saved: string }) {
           ))}
         </div>
       )}
+      <WriteQueue
+        key={scope + (session?.session || "")}
+        scope={scope}
+        session={
+          session?.writable && !session.more ? session.session : undefined
+        }
+        enabled={session?.cloudSync}
+        rows={records}
+        visible={visible}
+        selected={checked}
+        busy={!!busy}
+      />
       {session && (
         <>
           <p>
@@ -542,6 +560,21 @@ export function Writeback({ scope, saved }: { scope: string; saved: string }) {
           {slice.map((r) => (
             <details key={r.id}>
               <summary>
+                {session.writable && r.path && (
+                  <input
+                    type="checkbox"
+                    aria-label={"选择歌曲 " + r.title}
+                    checked={checked.includes(r.id)}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) =>
+                      setChecked(
+                        e.target.checked
+                          ? [...checked, r.id]
+                          : checked.filter((id) => id !== r.id),
+                      )
+                    }
+                  />
+                )}
                 #{r.id}　{r.title} ·{" "}
                 {done[r.id] ? "已校验" : errors[r.id] ? "试写失败" : r.status} ·{" "}
                 {r.changes.length} 项标签 · {r.names?.length || 0} 项名称建议
@@ -615,7 +648,10 @@ export function Writeback({ scope, saved }: { scope: string; saved: string }) {
                     setBusy={setBusy}
                   />
                   {r.originalStatus && (
-                    <p>首份备份已登记 · {r.originalStatus}</p>
+                    <p>
+                      {r.nasCleared ? "NAS 首份备份已清理" : "首份备份已登记"} ·{" "}
+                      {r.originalStatus}
+                    </p>
                   )}
                   <div className="lib-bar">
                     {r.token && (
@@ -637,7 +673,7 @@ export function Writeback({ scope, saved }: { scope: string; saved: string }) {
                         仅同步 / 重试 115
                       </Button>
                     )}
-                    {r.originalStatus && (
+                    {r.originalStatus && !r.nasCleared && (
                       <Button
                         disabled={!!busy}
                         variant="outline"

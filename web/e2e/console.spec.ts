@@ -280,7 +280,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
     const downloaded = page.waitForEvent("download");
     await page.getByRole("button", { name: "导出汇总" }).click();
     expect((await downloaded).suggestedFilename()).toBe(
-      "library-forecast-0.4.35.json",
+      "library-forecast-0.4.36.json",
     );
     await page.screenshot({
       path: info.outputPath("forecast.png"),
@@ -593,6 +593,47 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await expect(page.getByText(/首次移动备份后切换/)).toBeVisible();
     await button("确认仅同步 115").click();
     await expect(page.getByText(/双端已同步/)).toBeVisible();
+    await page.route("**/api/writeback/queue", async (route) => {
+      const body = route.request().postDataJSON();
+      if (body.action === "preview") {
+        expect(body.tracks).toEqual([101]);
+        return route.fulfill({
+          json: {
+            ticket: "queue-confirm",
+            count: 1,
+            skipped: 0,
+            kind: "clean",
+            target: "cloud",
+            sample: ["样本101"],
+          },
+        });
+      }
+      if (body.action === "start") {
+        expect(body.confirm).toBe("清理备份");
+        expect(body.ticket).toBe("queue-confirm");
+        return route.fulfill({
+          json: {
+            id: 35,
+            kind: "clean",
+            target: "cloud",
+            state: "done",
+            counts: { done: 1 },
+            skipped: 0,
+            rows: [],
+          },
+        });
+      }
+      return route.fulfill({ json: {} });
+    });
+    await page.getByLabel("选择歌曲 样本101").check();
+    await page.getByLabel("批量操作", { exact: true }).selectOption("clean");
+    await page.getByLabel("操作端", { exact: true }).selectOption("cloud");
+    await button("预览批次（1 首）").click();
+    await expect(button("确认清理备份")).toBeDisabled();
+    await page.getByLabel(/删除后无法再恢复/).fill("清理备份");
+    await button("确认清理备份").click();
+    await expect(page.getByText(/任务 #35/)).toBeVisible();
+    await page.unroute("**/api/writeback/queue");
     await page.unroute("**/api/writeback/original");
     await page.unroute("**/api/writeback");
     await button("样本验证").click();
@@ -1155,6 +1196,14 @@ runpy.run_module("zmusic", run_name="__main__")`,
       fullPage: true,
     });
     await page.getByRole("link", { name: "系统设置" }).click();
+    const syncSwitch = page.getByLabel("启用 115 正式同步");
+    await expect(syncSwitch).not.toBeChecked();
+    await syncSwitch.check();
+    await button("保存配置").click();
+    await expect(page.getByText("保存成功", { exact: true })).toBeVisible();
+    await page.reload();
+    await expect(syncSwitch).toBeChecked();
+    await syncSwitch.uncheck();
     await expect(page.getByLabel("播放并发数")).toHaveValue("4");
     await expect(page.getByLabel("播放排队上限")).toHaveValue("8");
     await expect(page.getByLabel("播放排队超时（毫秒）")).toHaveValue("3000");

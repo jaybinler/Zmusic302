@@ -16,21 +16,23 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field, ValidationError
 
+from . import drive_trial, metadata_overlay, originals, overlay_store, writeback
 from .auth import Auth
 from .batch import Batches, BatchRequest
 from .cdn import valid_rule
 from .cloud import validate
+from .copy_check import CopyError
 from .credentials import MusicAuth
 from .diagnostics import benchmark, diagnose
 from .library import Command, Library
-from .copy_check import CopyError
-from . import originals, drive_trial, metadata_overlay, overlay_store, writeback
 from .online import Online
 from .online import Request as OnlineRequest
 from .scheduler import SERVICES, check, schedule
 from .settings import Failure, Model, Settings
 from .trials import Trials
 from .validation import Request as TrialRequest
+from .write_queue import Queue as WriteQueue
+from .write_queue import Request as QueueRequest
 
 NETWORKS = tuple(
     ipaddress.ip_network(n)
@@ -120,10 +122,13 @@ def admin_app(runtime, static=None):
         worker = asyncio.create_task(schedule(runtime))
         consumer = asyncio.create_task(library.consume())
         dispatcher = asyncio.create_task(batches.dispatch())
+        writing = asyncio.create_task(queue.dispatch())
         try:
             yield
         finally:
+            queue.stopping = True
             for task in (
+                writing,
                 dispatcher,
                 worker,
                 consumer,
@@ -238,6 +243,13 @@ def admin_app(runtime, static=None):
         return await online.execute(data)
 
     copies = writeback.Service(library)
+    queue = WriteQueue(copies)
+
+    @app.post("/api/writeback/queue")
+    async def write_queue(data: QueueRequest, request: Request):
+        """管理员批量预检、提交和进度控制。"""
+        return await asyncio.to_thread(queue.request, data, request.state.token)
+
     drive_test = drive_trial.Trial()
 
     @app.get("/api/drive-trial/sample")

@@ -22,14 +22,16 @@ from . import (
 )
 from .copy_check import MEDIA_ERRORS
 from .drive_check import require
-from .settings import Failure, Model, parts
+from .settings import Failure, Model, parts, sync_enabled
 from .storage import digest
 
 
 class Command(Model):
     """仅接受已有扫描中的曲目和一次性确认票据。"""
 
-    action: Literal["write", "sync", "restore", "inspect", "probe"]
+    action: Literal[
+        "write", "sync", "restore", "inspect", "probe", "clean", "restore115"
+    ]
     scope: str = Field(pattern=r"^[a-f0-9]{64}$")
     session: str = Field(pattern=r"^[a-f0-9]{48}$")
     track: int = Field(ge=1, le=2**63 - 1)
@@ -44,12 +46,15 @@ def _journal(service):
 def reconnect(service, scope):
     """保留写入导致大小变化之前的本地路径身份，实际执行仍校验完整内容。"""
     service.index.registered = {}
+    service.index.cleared = set()
     if not service.index.root or not os.getenv("ZMUSIC_WRITE_ROOT"):
         return
     index = service.index
     for key, state in original_store.registry(_journal(service)).items():
         if state["scope"] != scope:
             continue
+        if state.get("nasCleared"):
+            index.cleared.add(key)
         index.registered[key] = state.get("status", "已备份")
         file = index.files.get(state["relative"])
         if file and state["identity"] not in file.origins:
@@ -181,12 +186,22 @@ def _prepare(service, cmd, *, staged=False):
     info, row, values = selected.info, selected.row, selected.values
     record, stamp = selected.record, selected.stamp
     require(record or cmd.action == "write", "没有可恢复的首次备份")
-    sync = cmd.action in ("write", "sync") and os.getenv("ZMUSIC_115_SYNC") == "1"
+    sync = cmd.action in ("write", "sync") and sync_enabled(service.library.rt.cfg)
     require(cmd.action != "sync" or sync, "115 正式同步未启用")
     if record:
+        require(
+            not record.get("nasCleared") or cmd.action != "restore",
+            "NAS 首份备份已清理",
+        )
+        require(
+            cmd.action == "restore115" or not record.get("restorePending"),
+            "115 恢复尚未完成，请重试恢复",
+        )
         require(not record.get("switching"), "上次云端切换未完成，需人工核对")
         require(
-            not record.get("staged") or cmd.action == "sync",
+            not record.get("staged")
+            or cmd.action == "sync"
+            or (cmd.action == "restore115" and record.get("restorePending")),
             "有待核验上传，请先单独重试 115",
         )
     index = service.index
@@ -242,7 +257,8 @@ def _prepare(service, cmd, *, staged=False):
             ),
             "云端歌词仍存在，请人工复核",
         )
-    first = record["first"] if record else current
+    has_backup = record and not record.get("nasCleared")
+    first = record["first"] if has_backup else current
     return (
         key,
         source,
@@ -258,8 +274,8 @@ def _prepare(service, cmd, *, staged=False):
             "sizes": {
                 k: p.stat().st_size if p.exists() else None
                 for k, p in (
-                    ("audio", backup if record else source),
-                    ("lrc", (backup if record else source).with_suffix(".lrc")),
+                    ("audio", backup if has_backup else source),
+                    ("lrc", (backup if has_backup else source).with_suffix(".lrc")),
                 )
             },
             "identity": info["identity"],
@@ -294,7 +310,11 @@ def _remote(service, plan):
             cloud == plan["record"]["cloud"], "115 账号、路径或文件已变化，需人工复核"
         )
     for kind in ("audio", "lrc"):
-        if kind in record.get("synced", {}):
+        if (
+            kind in record.get("synced", {})
+            or record.get("nasCleared")
+            or record.get("resetFirst")
+        ):
             continue
         item = cloud[kind]
         require(
@@ -308,10 +328,15 @@ def _remote(service, plan):
     return cloud
 
 
-def execute(service, cmd, session):
+def execute(
+    service, cmd, session, *, task=None, account=None, target="nas", expected=None
+):
     """无票据只读预检，持票时重新检查并串行执行单曲操作。"""
     require(service.guard.acquire(False), "整理任务进行中")
     try:
+        require(
+            task or cmd.action not in ("restore115", "clean"), "仅允许已确认的队列操作"
+        )
         if cmd.action in ("inspect", "probe"):
             require(not cmd.ticket, "诊断不接受写入票据")
             selected = _locate(service, cmd)
@@ -334,7 +359,10 @@ def execute(service, cmd, session):
                 "请重新双端预检",
             )
         key, source, backup, values, plan = _prepare(service, cmd)
+        if expected is not None:
+            require(digest(plan["record"]) == expected, "确认后备份记录已变化")
         cloud = _remote(service, plan)
+        require(not account or account == cloud["account"], "115 账号已变化")
         fingerprint = digest(str(source), str(backup), plan, cloud)
         if not cmd.ticket:
             code = secrets.token_hex(24)
@@ -359,12 +387,25 @@ def execute(service, cmd, session):
             remote = _remote(service, plan) if state else cloud
             _, src, bak, _, fresh = _prepare(service, cmd, staged=state is not None)
             expected = {**plan, "record": state or plan["record"]}
+            if task and "task" in plan:
+                fresh["task"] = task
             fresh["cloud"] = remote
             require(
                 src == source and bak == backup and fresh == expected,
                 "切换前预检证据发生变化",
             )
 
+        if task:
+            plan["task"] = task
+        if cmd.action in ("clean", "restore115"):
+            from . import backup_actions
+
+            recheck()
+            args = (service.library.rt, _journal(service), key, source, backup, plan)
+            if cmd.action == "clean":
+                return {"message": backup_actions.clean(*args, target)}
+            detail = backup_actions.restore(*args)
+            return {"message": detail, "synced": detail.startswith("115 已恢复")}
         if cmd.action == "sync":
             recheck()
             result = {"message": "NAS 已核验", "backup": plan["backup"]}
@@ -374,14 +415,16 @@ def execute(service, cmd, session):
             )
         service.session = ""
         if plan["sync"]:
+            outcome = drive_sync.run(
+                service.library.rt, _journal(service), key, source, backup, plan
+            )
+            result["synced"] = outcome.startswith("双端已同步")
             result["message"] = (
                 result["message"]
                 .removesuffix(" · 115 待同步")
                 .removesuffix(" · 双端一致")
                 + " · "
-                + drive_sync.run(
-                    service.library.rt, _journal(service), key, source, backup, plan
-                )
+                + outcome
             )
         return result
     except Failure:

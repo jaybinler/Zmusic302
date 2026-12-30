@@ -735,6 +735,17 @@ export function Manage({ page, snap, stats, update, refresh }: Props) {
               端口变更需要重启。日志默认只存匿名曲目标识。关闭后隐藏历史曲目信息，不删除旧日志。开启时可展示近期小封面。
             </p>
           </Panel>
+          <Panel title="原文件整理">
+            <Toggle
+              label="启用 115 正式同步"
+              on={c.sync_115}
+              set={(b) => edit((v) => (v.sync_115 = b))}
+            />
+            <p>
+              保存后立即生效。开启后，正式写入 NAS 会同步至
+              115，并允许恢复和清理云端备份。关闭后停止后续云端写入，已开始的切换会先完成或回退。
+            </p>
+          </Panel>
           <Panel title="播放策略">
             <p>
               仅跳转到经过校验的 115 原文件。忽略转码偏好，禁止 NAS

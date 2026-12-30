@@ -112,7 +112,9 @@ class Runtime:
         raw = self.path.read_bytes()
         if revision != self.generation or digest(raw.hex()) != revision:
             raise Failure(409, "config_changed")
-        new = Settings.model_validate(payload)
+        if not isinstance(payload, dict):
+            raise Failure(400, "invalid_input")
+        new = Settings.model_validate({"sync_115": self.cfg.sync_115, **payload})
         if new.tgtodrive.token_file != self.cfg.tgtodrive.token_file:
             raise Failure(400, "immutable_token_path")
         # Do not let a web session redirect administrator credentials to another machine.

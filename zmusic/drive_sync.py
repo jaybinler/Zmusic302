@@ -13,10 +13,10 @@ import httpx
 from . import cloud, drive_check, original_store
 from .drive_check import require
 from .drive_recovery import directory, discard, lookup, reverse, transfer
-from .settings import Failure
+from .settings import Failure, sync_enabled
 from .storage import digest
 
-UA = "ZMusic302/0.4.35"
+UA = "ZMusic302/0.4.36"
 
 
 def preview(plan, remote, values):
@@ -139,6 +139,10 @@ class _Task:
             db.execute("SELECT state FROM originals WHERE key=?", (key,)).fetchone()[0]
         )
         self.plan_size = plan["sizes"]["audio"]
+        if plan["action"] != "clean":
+            self.state["activeTask"] = plan.get("task")
+        self.restoring = plan.get("cloudRestore", False)
+        self.target = dict(self.state["current"])
         self.old = self.state["cloud"]
         require(
             self.old == plan["cloud"] and self.state["relative"] == plan["relative"],
@@ -182,7 +186,10 @@ class _Task:
         require(
             self.cfg is self.rt.cfg
             and original_store.pair(self.source) == self.state["current"]
-            and original_store.pair(self.backup) == self.state["first"],
+            and (
+                self.state.get("nasCleared")
+                or original_store.pair(self.backup) == self.state["first"]
+            ),
             "NAS 或配置在同步中变化",
         )
 
@@ -221,7 +228,7 @@ class _Task:
             item
             and item["parent"] == parent
             and item["size"] == size
-            and item["sha"] == self.state["current"][k]
+            and item["sha"] == self.target[k]
             and (not entry.get("id") or item["id"] == str(entry["id"]))
             and entry.get("item", item) == item,
             "115 临时文件校验失败",
@@ -240,7 +247,7 @@ class _Task:
         self.local()
         await self.verify(self.old, self.backups)
         pending = {}
-        for k, sha in self.state["current"].items():
+        for k, sha in self.target.items():
             if sha != (self.old[k] or {}).get("sha"):
                 require(sha, "禁止自动删除云端歌词")
                 pending[k] = await self.stage(k)
@@ -253,7 +260,9 @@ class _Task:
             require(await lookup(self.client, temp) == item, "临时文件变化")
             self.local()
             if old:
-                if k not in self.synced:
+                if not self.restoring and (
+                    k not in self.synced or k in self.state.get("renew", [])
+                ):
                     saved = self.saved[k]
                     parent = await directory(self.client, saved.parent, True)
                     self.backups[k] = await self.switch(path, saved, old, parent)
@@ -271,7 +280,12 @@ class _Task:
         self.log("115 播放核验中")
         _invalidate(self.rt, self.paths["audio"])
         await _play(
-            self.client, uid, self.cfg, self.paths["audio"], new["audio"], self.source
+            self.client,
+            uid,
+            self.cfg,
+            self.paths["audio"],
+            new["audio"],
+            self.files["audio"] if "audio" in pending or not self.restoring else None,
         )
         await self.verify(new, self.backups)
         self.local()
@@ -279,6 +293,8 @@ class _Task:
         self.state = {
             **prior,
             "cloud": new,
+            "restorePending": False,
+            "renew": [k for k in prior.get("renew", []) if k not in self.backups],
             "previousSizes": sorted(
                 set(prior.get("previousSizes", []))
                 | {
@@ -292,7 +308,7 @@ class _Task:
             "switching": False,
         }
         try:
-            self.log("双端已同步")
+            self.log("115 已恢复" if self.restoring else "双端已同步")
         except Exception:
             self.state = prior
             raise
@@ -340,7 +356,9 @@ class _Task:
                 if not self.state.get("switching"):
                     status += " · 115 待重试"
             else:
-                status = "双端已同步 · 分段验证通过"
+                status = (
+                    "115 已恢复" if self.restoring else "双端已同步"
+                ) + " · 分段验证通过"
                 for name, item in self.cleanup:
                     try:
                         await self.verify(self.state["cloud"], self.backups)
@@ -357,6 +375,7 @@ def run(rt, path, key, source, backup, plan):
         require(not path.is_symlink() and path.is_file(), "登记库异常")
         with closing(sqlite3.connect(path, timeout=2)) as db:
             task = _Task(rt, db, key, source, backup, plan)
+            require(sync_enabled(task.cfg), "115 同步已关闭，NAS 已完成，云端待重试")
             task.log("115 待同步")
             try:
                 return asyncio.run(task.execute())

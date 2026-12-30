@@ -1,5 +1,6 @@
 """启动时一次性验证配置，映射只操作字符串。"""
 
+import os
 import re
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -113,6 +114,11 @@ class Cache(Model):
     cache_signed_urls: bool = False
 
 
+def sync_enabled(cfg):
+    """旧配置继承环境变量，保存后完全以系统设置为准。"""
+    return getattr(cfg, "sync_115", os.getenv("ZMUSIC_115_SYNC") == "1") is True
+
+
 class Settings(Model):
     """从 YAML 加载的完整运行合同。"""
 
@@ -123,6 +129,9 @@ class Settings(Model):
     cache: Cache = Field(default_factory=Cache)
     log_days: int = Field(default=7, ge=1, le=90)
     log_titles: bool = False
+    sync_115: bool = Field(
+        default_factory=lambda: os.getenv("ZMUSIC_115_SYNC") == "1", strict=True
+    )
     check_enabled: bool = False
     check_minutes: int = Field(default=30, ge=5, le=1440)
 
@@ -177,7 +186,10 @@ class Settings(Model):
 def load(path):
     """读取唯一配置文件，不写入默认值。"""
     raw = yaml.safe_load(Path(path).read_text("utf-8-sig"))
-    if isinstance(raw, dict) and isinstance(raw.get("server"), dict):
-        if raw["server"].get("proxy_port") == 18026:
-            raw["server"].setdefault("admin_port", 18027)
+    if (
+        isinstance(raw, dict)
+        and isinstance(raw.get("server"), dict)
+        and raw["server"].get("proxy_port") == 18026
+    ):
+        raw["server"].setdefault("admin_port", 18027)
     return Settings.model_validate(raw)

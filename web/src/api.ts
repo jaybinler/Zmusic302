@@ -17,6 +17,7 @@ export type Config = {
   cache: { file_id_ttl_seconds: number; directory_ttl_seconds: number };
   log_days: number;
   log_titles: boolean;
+  sync_115: boolean;
   check_enabled: boolean;
   check_minutes: number;
   playback: {
