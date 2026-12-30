@@ -59,6 +59,21 @@ def login(rt, panel):
     return data
 
 
+def test_drive_trial_access(panel, rt):
+    from zmusic import drive_trial
+
+    url = "/api/drive-trial"
+    assert panel.get(url + "/sample").status_code == 401
+    assert panel.post(url, json={"action": "check"}).status_code == 401
+    login(rt, panel)
+    assert panel.get(url + "/sample").content == drive_trial.SAMPLE
+    assert panel.post(url, json={"action": "file"}).status_code == 409
+    assert (
+        panel.post(url, json={"action": "folder", "path": "/music"}).status_code == 400
+    )
+    assert panel.post(url, json={"action": "delete"}).status_code == 400
+
+
 def test_copy_directory_api(panel, rt, monkeypatch, tmp_path):
     import errno
 

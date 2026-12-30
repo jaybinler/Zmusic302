@@ -24,7 +24,7 @@ from .credentials import MusicAuth
 from .diagnostics import benchmark, diagnose
 from .library import Command, Library
 from .copy_check import CopyError
-from . import metadata_overlay, overlay_store, writeback
+from . import drive_trial, metadata_overlay, overlay_store, writeback
 from .online import Online
 from .online import Request as OnlineRequest
 from .scheduler import SERVICES, check, schedule
@@ -238,6 +238,23 @@ def admin_app(runtime, static=None):
         return await online.execute(data)
 
     copies = writeback.Service(library)
+    drive_test = drive_trial.Trial()
+
+    @app.get("/api/drive-trial/sample")
+    async def drive_sample():
+        """提供固定的无音乐静音样本，不访问网盘。"""
+        return StreamingResponse(
+            iter([drive_trial.SAMPLE]),
+            media_type="audio/mpeg",
+            headers={
+                "Content-Disposition": f'attachment; filename="{drive_trial.FILE}"'
+            },
+        )
+
+    @app.post("/api/drive-trial")
+    async def drive_trial_command(data: drive_trial.Command, request: Request):
+        """只对登录管理员开放固定目标的云端验证。"""
+        return await drive_test.execute(runtime.cfg, data, request.state.token)
 
     @app.post("/api/writeback/diagnose")
     async def writeback_diagnose(data: writeback.Diagnose):

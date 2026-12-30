@@ -1,6 +1,7 @@
 import { useRef, useState, useEffect } from "react";
 import { api, CopyFailure, type TagComparison } from "./api";
 import { Button } from "./ui";
+import { DriveTrial } from "./driveTrial";
 
 type Change = {
   field: string;
@@ -287,6 +288,7 @@ export function Writeback({ scope, saved }: { scope: string; saved: string }) {
   return (
     <section className="validation-forecast writeback">
       <h3>原文件整理 · 副本试写</h3>
+      <DriveTrial />
       <p>
         自动复用已启用的 NAS 和 115 挂载目录，按路径与文件大小匹配。扫描不请求
         115，不重命名或覆盖原件。

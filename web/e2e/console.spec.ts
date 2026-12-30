@@ -280,7 +280,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
     const downloaded = page.waitForEvent("download");
     await page.getByRole("button", { name: "导出汇总" }).click();
     expect((await downloaded).suggestedFilename()).toBe(
-      "library-forecast-0.4.32.json",
+      "library-forecast-0.4.33.json",
     );
     await page.screenshot({
       path: info.outputPath("forecast.png"),
@@ -406,6 +406,28 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await button("全库评估").click();
     await expect(page.locator(".trial")).toBeHidden();
     await button("原文件整理").click();
+    await page.getByText(/115 云端写入验证/).click();
+    const actions115: string[] = [];
+    await page.route("**/api/drive-trial", async (route) => {
+      const action = route.request().postDataJSON().action;
+      actions115.push(action);
+      await route.fulfill({
+        json:
+          action === "check"
+            ? { ticket: "once", message: "预检通过" }
+            : { renamed: true, restored: true, message: "已验证" },
+      });
+    });
+    await expect(button("验证文件改名")).toBeDisabled();
+    await button("115 只读预检").click();
+    await expect(button("验证文件夹改名")).toBeDisabled();
+    await page.getByLabel(/确认只对上述测试对象/).check();
+    await button("验证文件改名").click();
+    await expect(page.getByText("已改名并恢复")).toBeVisible();
+    await expect(button("验证文件夹改名")).toBeDisabled();
+    expect(actions115).toEqual(["check", "file"]);
+    await page.unroute("**/api/drive-trial");
+    await page.getByText(/115 云端写入验证/).click();
     await button("检测副本目录").click();
     await expect(page.getByText(/副本目录检测通过/)).toBeVisible();
     expect(readdirSync(copies)).toEqual([]);
