@@ -13,7 +13,7 @@ from .settings import Failure
 from .storage import digest
 
 SCHEMA = "1.0"
-ALGORITHM = "0.4.34.2"
+ALGORITHM = "0.4.35"
 
 
 def environment():

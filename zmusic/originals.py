@@ -12,7 +12,14 @@ from typing import Literal
 import httpx
 from pydantic import Field
 
-from . import drive_check, original_diagnostics, original_store, source_match, writeback
+from . import (
+    drive_check,
+    drive_sync,
+    original_diagnostics,
+    original_store,
+    source_match,
+    writeback,
+)
 from .copy_check import MEDIA_ERRORS
 from .drive_check import require
 from .settings import Failure, Model, parts
@@ -22,7 +29,7 @@ from .storage import digest
 class Command(Model):
     """仅接受已有扫描中的曲目和一次性确认票据。"""
 
-    action: Literal["write", "restore", "inspect", "probe"]
+    action: Literal["write", "sync", "restore", "inspect", "probe"]
     scope: str = Field(pattern=r"^[a-f0-9]{64}$")
     session: str = Field(pattern=r"^[a-f0-9]{48}$")
     track: int = Field(ge=1, le=2**63 - 1)
@@ -174,6 +181,14 @@ def _prepare(service, cmd, *, staged=False):
     info, row, values = selected.info, selected.row, selected.values
     record, stamp = selected.record, selected.stamp
     require(record or cmd.action == "write", "没有可恢复的首次备份")
+    sync = cmd.action in ("write", "sync") and os.getenv("ZMUSIC_115_SYNC") == "1"
+    require(cmd.action != "sync" or sync, "115 正式同步未启用")
+    if record:
+        require(not record.get("switching"), "上次云端切换未完成，需人工核对")
+        require(
+            not record.get("staged") or cmd.action == "sync",
+            "有待核验上传，请先单独重试 115",
+        )
     index = service.index
     rel = row["path"]
     writable = selected.writable
@@ -216,6 +231,17 @@ def _prepare(service, cmd, *, staged=False):
             ),
             "多个音频共用同名歌词，需人工复核",
         )
+    if sync:
+        require(not record or record["relative"] == rel, "路径变化，请先复核云端关联")
+        require(
+            not (
+                record
+                and record["cloud"]["lrc"]
+                and not current["lrc"]
+                and "lyrics" not in values
+            ),
+            "云端歌词仍存在，请人工复核",
+        )
     first = record["first"] if record else current
     return (
         key,
@@ -224,6 +250,8 @@ def _prepare(service, cmd, *, staged=False):
         values,
         {
             "scope": cmd.scope,
+            "sync": sync,
+            "checkLyrics": sync and bool(current["lrc"] or "lyrics" in values),
             "action": cmd.action,
             "relative": rel,
             "backup": backup_rel,
@@ -247,10 +275,17 @@ def _prepare(service, cmd, *, staged=False):
 
 
 def _remote(service, plan):
+    record = plan["record"] or {}
+
     async def inspect():
         async with asyncio.timeout(55):
             return await drive_check.inspect(
-                service.library.rt.cfg, plan["remote"], Path(plan["relative"])
+                service.library.rt.cfg,
+                plan["remote"],
+                Path(plan["relative"]),
+                record.get("backups"),
+                Path(plan["backup"]),
+                plan["checkLyrics"],
             )
 
     cloud = asyncio.run(inspect())
@@ -259,6 +294,8 @@ def _remote(service, plan):
             cloud == plan["record"]["cloud"], "115 账号、路径或文件已变化，需人工复核"
         )
     for kind in ("audio", "lrc"):
+        if kind in record.get("synced", {}):
+            continue
         item = cloud[kind]
         require(
             not item
@@ -307,7 +344,10 @@ def execute(service, cmd, session):
                 "backup": plan["backup"],
                 "remote": plan["remote"] + "/" + plan["relative"],
                 "sha": plan["current"]["audio"],
-                "message": "115 原件匹配" if cloud["audio"] else "115 缺失，待补传",
+                "sync": plan["sync"],
+                "message": drive_sync.preview(plan, cloud, values)
+                if plan["sync"]
+                else ("115 原件匹配" if cloud["audio"] else "115 缺失，待补传"),
                 "reuse": bool(plan["record"]),
                 "lyrics": bool(plan["current"]["lrc"]),
                 "status": (plan["record"] or {}).get("status", ""),
@@ -325,10 +365,24 @@ def execute(service, cmd, session):
                 "切换前预检证据发生变化",
             )
 
-        result = original_store.execute(
-            _journal(service), key, source, backup, plan, values, recheck
-        )
+        if cmd.action == "sync":
+            recheck()
+            result = {"message": "NAS 已核验", "backup": plan["backup"]}
+        else:
+            result = original_store.execute(
+                _journal(service), key, source, backup, plan, values, recheck
+            )
         service.session = ""
+        if plan["sync"]:
+            result["message"] = (
+                result["message"]
+                .removesuffix(" · 115 待同步")
+                .removesuffix(" · 双端一致")
+                + " · "
+                + drive_sync.run(
+                    service.library.rt, _journal(service), key, source, backup, plan
+                )
+            )
         return result
     except Failure:
         raise

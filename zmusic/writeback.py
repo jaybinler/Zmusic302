@@ -409,6 +409,7 @@ class Service:
                 ],
                 "mounted": bool(root),
                 "enabled": bool(root and out),
+                "cloudSync": os.getenv("ZMUSIC_115_SYNC") == "1",
                 "writable": bool(root and os.getenv("ZMUSIC_WRITE_ROOT")),
             }
         except Failure:

@@ -6,6 +6,7 @@ import json
 import re
 import socket
 import sqlite3
+from contextlib import closing
 from http.cookies import SimpleCookie
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -17,7 +18,6 @@ from .cdn import approved, valid_host
 from .settings import Failure
 from .storage import digest
 from .trace import timed
-
 
 SIGN_URL = "https://proapi.115.com/app/chrome/downurl"
 
@@ -203,6 +203,51 @@ async def _locate(drive, path, size, store, namespace, ttl, fresh, trace=None):
     return await _find(drive, parent, path[-1], True)
 
 
+def _registered_size(store, path, size, uid, row):
+    # 极音乐重新扫描前可能仍返回旧大小。只认本账号已验证切换的精确对象。
+    if not getattr(store, "path", None):
+        return size
+    journal = store.path.with_name("originals.db")
+    try:
+        if journal.is_symlink() or not journal.is_file():
+            return size
+        with closing(
+            sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True, timeout=0.2)
+        ) as db:
+            for index in range(1, len(path)):
+                rel = "/".join(path[index:])
+                found = db.execute(
+                    "SELECT state FROM originals WHERE relative=?", (rel,)
+                ).fetchone()
+                if not found:
+                    continue
+                state = json.loads(found[0])
+                remote = state["cloud"]
+                audio = remote["audio"]
+                if (
+                    not state.get("switching")
+                    and size in state.get("previousSizes", [])
+                    and remote["account"] == digest(uid)
+                    and remote["root"] == "/" + "/".join(path[:index])
+                    and audio
+                    and state["synced"]["audio"] == audio["sha"] == row["sha"].lower()
+                    and audio["id"] == str(row["fid"])
+                    and audio["pc"] == row["pc"]
+                    and audio["parent"] == int(row["cid"])
+                    and audio["size"] == int(row["s"])
+                ):
+                    return audio["size"]
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, AttributeError):
+        return size
+    return size
+
+
+async def _sign_located(drive, store, path, row, size, uid):
+    if str(row.get("s")) != str(size):
+        size = await asyncio.to_thread(_registered_size, store, path, size, uid, row)
+    return await _sign(drive, row, size, uid)
+
+
 async def _cached_sign(drive, cfg, path, size, uid, store, details, locks):
     ns = digest(
         uid,
@@ -216,7 +261,7 @@ async def _cached_sign(drive, cfg, path, size, uid, store, details, locks):
         cached = store.get(key)
         details["hit"] = int(bool(cached))
         if cached:
-            row = dict(fid=cached["fid"], pc=cached["pc"], n=path[-1], s=size)
+            row = {"fid": cached["fid"], "pc": cached["pc"], "n": path[-1], "s": size}
             try:
                 return await _sign(drive, row, size, uid)
             except Failure as exc:
@@ -233,7 +278,9 @@ async def _cached_sign(drive, cfg, path, size, uid, store, details, locks):
             if cached or not ttl or exc.code not in ("directory_changed", "not_found"):
                 raise
             row = await _locate(drive, path, size, store, ns, ttl, True)
-        url = await _sign(drive, row, size, uid)
+        url = await _sign_located(drive, store, path, row, size, uid)
+        if str(row["s"]) != str(size):
+            return url
         store.put(
             key,
             "file",
@@ -250,12 +297,12 @@ async def resolve(
     config, path, size, ua, transport=None, *, store=None, details=None, locks=None
 ):
     """用本轮授权按目录定位唯一文件，再申请原始客户端的临时地址。"""
-    opts = dict(
-        timeout=config.server.timeout_seconds,
-        trust_env=False,
-        follow_redirects=False,
-        transport=transport,
-    )
+    opts = {
+        "timeout": config.server.timeout_seconds,
+        "trust_env": False,
+        "follow_redirects": False,
+        "transport": transport,
+    }
     if details is not None:
         trace = details.setdefault("trace", {})
 
@@ -285,7 +332,7 @@ async def resolve(
             except sqlite3.Error:
                 raise Failure(503, "cache_error") from None
         row = await _locate(drive, path, size, None, None, 0, True)
-        return await _sign(drive, row, size, uid)
+        return await _sign_located(drive, store, path, row, size, uid)
 
 
 def hostname(url):

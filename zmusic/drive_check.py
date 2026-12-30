@@ -1,6 +1,7 @@
 """115 严格只读路径检查。任何分页、授权或身份错误都不能推断为缺失。"""
 
 import re
+from pathlib import PurePosixPath
 
 import httpx
 
@@ -110,7 +111,39 @@ async def _lookup(client, cache, path):
         parent = int(row["cid"])
 
 
-async def inspect(cfg, remote, relative):
+def check_lyrics(cache, path):
+    """拒绝为共享同名歌词的多个云端音频自动切换 LRC。"""
+    parent = 0
+    for segment in parts(str(path.parent)):
+        row = unique(cache[parent], segment)
+        if not row:
+            return
+        parent = int(row["cid"])
+    for row in cache[parent]:
+        if "fid" not in row or row["n"] == path.name:
+            continue
+        other = PurePosixPath(row["n"])
+        if other.suffix.lower() in {
+            ".mp3",
+            ".flac",
+            ".m4a",
+            ".ogg",
+            ".opus",
+            ".aac",
+            ".wav",
+            ".ape",
+            ".wma",
+            ".alac",
+            ".dsf",
+            ".dff",
+        }:
+            require(
+                other.stem.casefold() != path.stem.casefold(),
+                "115 多个音频共用同名歌词，请复核",
+            )
+
+
+async def inspect(cfg, remote, relative, backups=None, original=None, lyrics=False):
     """读取音频、歌词和对应备份，账号仅保留摘要。"""
     cache = {}
     async with httpx.AsyncClient(timeout=12, trust_env=False) as auth:
@@ -121,8 +154,14 @@ async def inspect(cfg, remote, relative):
         result = {"account": digest(uid), "root": remote}
         for key, path in (("audio", relative), ("lrc", relative.with_suffix(".lrc"))):
             result[key] = await _lookup(client, cache, remote + "/" + path.as_posix())
+            saved = original or relative
+            if key == "lrc":
+                saved = saved.with_suffix(".lrc")
             require(
-                not await _lookup(client, cache, "/music_bak/" + path.as_posix()),
-                "115 备份路径已占用，需人工复核",
+                await _lookup(client, cache, "/music_bak/" + saved.as_posix())
+                == (backups or {}).get(key),
+                "115 备份路径已占用或登记对象变化，需人工复核",
             )
+        if lyrics:
+            check_lyrics(cache, PurePosixPath(remote, relative.as_posix()))
         return result

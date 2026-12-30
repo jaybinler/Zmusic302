@@ -280,7 +280,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
     const downloaded = page.waitForEvent("download");
     await page.getByRole("button", { name: "导出汇总" }).click();
     expect((await downloaded).suggestedFilename()).toBe(
-      "library-forecast-0.4.34.2.json",
+      "library-forecast-0.4.35.json",
     );
     await page.screenshot({
       path: info.outputPath("forecast.png"),
@@ -441,6 +441,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await page.getByRole("button", { name: /未挂载原曲目录/ }).click();
     await button("清除原因筛选").click();
     // 模拟独立歌曲失败、公共故障及重试，真实目录自检仍用上面的临时挂载。
+    let cloudSync = false;
     const copyAttempts: number[] = [];
     await page.route("**/api/writeback", async (route) => {
       const body = route.request().postDataJSON();
@@ -450,6 +451,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
           json: {
             session: "test",
             writable: true,
+            cloudSync,
             enabled: true,
             mounted: true,
             more: false,
@@ -458,6 +460,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
             sources: [],
             rows: [101, 102, 103, 104].map((id) => ({
               id,
+              originalStatus: cloudSync ? "115 待同步" : "",
               title: "样本" + id,
               path: id + ".flac",
               changes: [],
@@ -541,6 +544,23 @@ runpy.run_module("zmusic", run_name="__main__")`,
           },
         });
       }
+      if (cloudSync) {
+        expect(body.action).toBe("sync");
+        return route.fulfill({
+          json: {
+            sync: true,
+            reuse: true,
+            ticket: "cloud-confirm",
+            message:
+              body.ticket === "cloud-confirm"
+                ? "双端已同步"
+                : "首次移动备份后切换",
+            backup: "101.flac",
+            remote: "/音乐/101.flac",
+            sha: "a".repeat(40),
+          },
+        });
+      }
       submissions.push(body.ticket);
       return route.fulfill({
         json: {
@@ -566,6 +586,13 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await button("确认写入 NAS 原件").click();
     await expect(page.getByText(/NAS 已写入/)).toBeVisible();
     expect(submissions).toEqual(["", "once"]);
+    cloudSync = true;
+    await button("重新扫描").click();
+    await page.locator("summary").filter({ hasText: "样本101" }).click();
+    await button("仅同步 / 重试 115").first().click();
+    await expect(page.getByText(/首次移动备份后切换/)).toBeVisible();
+    await button("确认仅同步 115").click();
+    await expect(page.getByText(/双端已同步/)).toBeVisible();
     await page.unroute("**/api/writeback/original");
     await page.unroute("**/api/writeback");
     await button("样本验证").click();

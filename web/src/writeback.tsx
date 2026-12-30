@@ -27,7 +27,8 @@ type Row = {
 };
 type OriginalCheck = {
   id: number;
-  action: "write" | "restore";
+  action: "write" | "restore" | "sync";
+  sync?: boolean;
   ticket: string;
   message: string;
   backup: string;
@@ -38,6 +39,7 @@ type OriginalCheck = {
 };
 type Page = {
   writable?: boolean;
+  cloudSync?: boolean;
   sources: { name: string; prefix: string }[];
   skipped: number;
   mounted: boolean;
@@ -278,7 +280,15 @@ export function Writeback({ scope, saved }: { scope: string; saved: string }) {
     action: OriginalCheck["action"],
     ticket = "",
   ) {
-    setBusy(ticket ? "正在复核并切换 NAS 原件" : "正在核对 NAS 和 115");
+    setBusy(
+      ticket
+        ? action === "sync"
+          ? "正在同步 115 并验证播放"
+          : action === "write" && session?.cloudSync
+            ? "正在写入 NAS 并同步 115"
+            : "正在复核并切换 NAS 原件"
+        : "正在核对 NAS 和 115",
+    );
     setError("");
     setCheck(undefined);
     setNotice("");
@@ -337,7 +347,9 @@ export function Writeback({ scope, saved }: { scope: string; saved: string }) {
       <DriveTrial />
       <p>
         {session?.writable
-          ? "单曲写入和恢复只修改 NAS。115 仅预检，尚未启用云端同步。"
+          ? session.cloudSync
+            ? "115 正式同步已启用。写入后同步音频和同名歌词，恢复仅修改 NAS。已整理的歌曲可单独同步或重试。"
+            : "仅写入和恢复 NAS。启用 ZMUSIC_115_SYNC=1 后可同步到 115。"
           : "NAS 原件写入默认关闭。需配置 ZMUSIC_WRITE_ROOT 和独立备份挂载后重新扫描。"}
       </p>
       {notice && <p role="status">{notice}</p>}
@@ -613,6 +625,16 @@ export function Writeback({ scope, saved }: { scope: string; saved: string }) {
                         onClick={() => void original(r, "write")}
                       >
                         双端预检 · 写入 NAS
+                        {session?.cloudSync ? " 并同步 115" : ""}
+                      </Button>
+                    )}
+                    {r.originalStatus && session?.cloudSync && (
+                      <Button
+                        disabled={!!busy}
+                        variant="outline"
+                        onClick={() => void original(r, "sync")}
+                      >
+                        仅同步 / 重试 115
                       </Button>
                     )}
                     {r.originalStatus && (
@@ -642,7 +664,11 @@ export function Writeback({ scope, saved }: { scope: string; saved: string }) {
                       <p>
                         {check.action === "restore"
                           ? "恢复首次备份的音频及歌词状态，移除整理时新增的 LRC。"
-                          : "将按上方变更写入 NAS 原件，歌词变更会同步写入同名 LRC。"}
+                          : check.action === "sync"
+                            ? "使用已核验的 NAS 文件同步至 115，不修改本地文件。"
+                            : "将按上方变更写入 NAS 原件，歌词变更会同步写入同名 LRC。"}
+                        {check.sync &&
+                          " 将修改正式 115 目录，首次替换的原件保留在 /music_bak，切换期间播放可能中断。"}
                         确认有效期 5 分钟。
                       </p>
                       <div className="lib-bar">
@@ -654,7 +680,11 @@ export function Writeback({ scope, saved }: { scope: string; saved: string }) {
                         >
                           {check.action === "restore"
                             ? "确认恢复首次原件"
-                            : "确认写入 NAS 原件"}
+                            : check.action === "sync"
+                              ? "确认仅同步 115"
+                              : check.sync
+                                ? "确认写入 NAS 并同步 115"
+                                : "确认写入 NAS 原件"}
                         </Button>
                         <Button
                           disabled={!!busy}

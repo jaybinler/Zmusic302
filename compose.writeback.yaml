@@ -2,6 +2,7 @@
 services:
   zmusic302:
     environment:
+      ZMUSIC_115_SYNC: ${ZMUSIC_115_SYNC:-0}
       ZMUSIC_SOURCE_ROOT: /music-source
       ZMUSIC_WRITE_ROOT: /music-write
       ZMUSIC_BACKUP_ROOT: /music_bak
