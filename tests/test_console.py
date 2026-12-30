@@ -74,37 +74,13 @@ def test_drive_trial_access(panel, rt):
     assert panel.post(url, json={"action": "delete"}).status_code == 400
 
 
-def test_copy_directory_api(panel, rt, monkeypatch, tmp_path):
-    import errno
-
-    from zmusic import copy_check, writeback
-
-    out = tmp_path / "copies"
-    out.mkdir()
-    monkeypatch.setenv("ZMUSIC_COPY_ROOT", str(out))
-    monkeypatch.delenv("ZMUSIC_SOURCE_ROOT", raising=False)
+def test_retired_writeback_commands(panel, rt):
     url = "/api/writeback"
     data = {"action": "probe", "scope": "a" * 64}
     assert panel.post(url, json=data).status_code == 401
     login(rt, panel)
-    assert panel.post(url, json={**data, "path": "other"}).status_code == 400
-    assert panel.post(url, json=data).json()["ok"]
-    assert not list(out.iterdir())
-
-    def fail(self, cmd):
-        with copy_check.step("复制副本"):
-            if cmd.track == 1:
-                raise PermissionError(errno.EACCES, "private", "secret-path")
-            raise ValueError("private")
-
-    monkeypatch.setattr(writeback.Service, "execute", fail)
-    for track, stop in ((1, True), (2, False)):
-        response = panel.post(url, json={**data, "action": "copy", "track": track})
-        assert response.status_code == 409
-        assert "private" not in response.text and "secret-path" not in response.text
-        problem = response.json()["problem"]
-        assert problem["stage"] == "复制副本" and problem["stop"] is stop
-        assert problem["errno"] == (errno.EACCES if stop else None)
+    for action in ("copy", "probe"):
+        assert panel.post(url, json={**data, "action": action}).status_code == 400
 
 
 def test_music_account_api(panel, rt, monkeypatch):

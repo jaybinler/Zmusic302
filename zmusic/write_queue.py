@@ -147,6 +147,7 @@ class Queue:
                 "kind": c.kind,
                 "target": target,
                 "sample": [r[1] for r in rows[:5]],
+                "tracks": [r[0] for r in rows],
             }
         finally:
             svc.guard.release()
@@ -170,6 +171,13 @@ class Queue:
         return {
             **{k: job[k] for k in ("id", "kind", "target", "state", "skipped")},
             "counts": counts,
+            "failedTracks": [
+                r[0]
+                for r in db.execute(
+                    "SELECT track FROM entries WHERE job=? AND state='failed' ORDER BY track",
+                    (job["id"],),
+                )
+            ],
             "rows": [dict(r) for r in rows],
             "error": "设置或挂载已变化，请恢复原设置后继续，或取消并重新预览"
             if job["state"] == "paused" and job["settings"] != self._settings()

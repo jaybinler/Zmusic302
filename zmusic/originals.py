@@ -30,7 +30,7 @@ class Command(Model):
     """仅接受已有扫描中的曲目和一次性确认票据。"""
 
     action: Literal[
-        "write", "sync", "restore", "inspect", "probe", "clean", "restore115"
+        "write", "sync", "restore", "inspect", "probe", "clean", "restore115", "check"
     ]
     scope: str = Field(pattern=r"^[a-f0-9]{64}$")
     session: str = Field(pattern=r"^[a-f0-9]{48}$")
@@ -47,12 +47,15 @@ def reconnect(service, scope):
     """保留写入导致大小变化之前的本地路径身份，实际执行仍校验完整内容。"""
     service.index.registered = {}
     service.index.cleared = set()
+    service.index.cloud_backups = set()
     if not service.index.root or not os.getenv("ZMUSIC_WRITE_ROOT"):
         return
     index = service.index
     for key, state in original_store.registry(_journal(service)).items():
         if state["scope"] != scope:
             continue
+        if state.get("backups"):
+            index.cloud_backups.add(key)
         if state.get("nasCleared"):
             index.cleared.add(key)
         index.registered[key] = state.get("status", "已备份")
@@ -185,7 +188,7 @@ def _prepare(service, cmd, *, staged=False):
     key, source, backup = selected.key, selected.source, selected.backup
     info, row, values = selected.info, selected.row, selected.values
     record, stamp = selected.record, selected.stamp
-    require(record or cmd.action == "write", "没有可恢复的首次备份")
+    require(record or cmd.action in ("write", "check"), "没有可恢复的首次备份")
     sync = cmd.action in ("write", "sync") and sync_enabled(service.library.rt.cfg)
     require(cmd.action != "sync" or sync, "115 正式同步未启用")
     if record:
@@ -348,6 +351,16 @@ def execute(
                 selected.record,
                 probe=cmd.action == "probe",
             )
+        if cmd.action == "check":
+            require(not cmd.ticket, "预检不执行写入")
+            actual = cmd.model_copy(update={"action": "write"}) if cmd.token else cmd
+            *_, values, plan = _prepare(service, actual)
+            remote = _remote(service, plan)
+            return {
+                "message": drive_sync.preview(plan, remote, values),
+                "remote": plan["remote"] + "/" + plan["relative"],
+                "backup": plan["backup"],
+            }
         ticket = service.pending
         service.pending = None
         binding = digest(session, cmd.model_dump(exclude={"ticket"}))

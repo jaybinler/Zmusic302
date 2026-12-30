@@ -1,12 +1,12 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { Button } from "./ui";
+import { summary, type Row, type Page } from "./writeSelection";
 
-type Item = { id: number; artist?: string; album?: string; path?: string };
 const kinds = {
-  write: "正式整理",
-  sync: "仅同步 115",
-  restore: "恢复首份原件",
+  write: "正式写入",
+  sync: "同步至 115",
+  restore: "恢复原件",
   clean: "清理备份",
 };
 const targets = { nas: "NAS", cloud: "115", both: "NAS 和 115" };
@@ -16,271 +16,347 @@ const states = {
   cancelled: "已取消",
   done: "已结束",
 };
+export type Kind = keyof typeof kinds;
+type Target = keyof typeof targets;
 type Plan = {
-  kind: keyof typeof kinds;
-  target: keyof typeof targets;
+  kind: Kind;
+  target: Target;
   skipped: number;
   ticket: string;
   count: number;
-  sample: string[];
+  tracks: number[];
 };
-type Job = Plan & {
+type Job = {
+  kind: Kind;
+  target: Target;
+  skipped: number;
   id: number;
   state: keyof typeof states;
   counts: Record<string, number>;
   error?: string;
+  failedTracks: number[];
   rows: { track: number; title: string; detail: string; state: string }[];
 };
-type Props = {
-  scope: string;
-  session?: string;
-  enabled?: boolean;
-  rows: Item[];
-  visible: Item[];
-  selected: number[];
-  busy: boolean;
-};
 
-/** 按本次完整扫描选取曲目，确认票据由后端绑定实际曲目列表及操作。 */
-export function WriteQueue({
-  scope,
-  session,
-  enabled,
-  rows,
-  visible,
-  selected,
-  busy,
-}: Props) {
+/** 独立轮询当前分区的任务，忽略旧请求的迟到响应。 */
+export function useWriteJob(scope: string, visible: boolean) {
   const [job, setJob] = useState<Job>();
-  const [plan, setPlan] = useState<Plan>();
-  const [confirm, setConfirm] = useState("");
-  const [kind, setKind] = useState("write");
-  const [target, setTarget] = useState("nas");
-  const [mode, setMode] = useState("checked");
-  const [group, setGroup] = useState("");
   const [error, setError] = useState("");
+  const version = useRef(0);
   const active =
     job?.state === "running" ||
     job?.state === "paused" ||
     !!job?.counts?.working;
-  const call = (action: string, data: object = {}) =>
-    api<Job>("writeback/queue", { action, scope, ...data });
-  useEffect(() => {
-    let stop = false;
-    async function refresh() {
-      try {
-        const latest = await call("status");
-        if (!stop) {
-          setJob(latest);
-          setError(latest.error || "");
-        }
-      } catch (e) {
-        if (!stop) setError(String(e));
+  async function request(action: string, data: object = {}) {
+    const id = ++version.current;
+    try {
+      const result = await api<Job>("writeback/queue", {
+        scope,
+        action,
+        ...data,
+      });
+      if (version.current === id) {
+        setJob(result);
+        setError(result.error || "");
       }
+    } catch (e) {
+      if (version.current === id) setError(String(e));
+      throw e;
     }
-    void refresh();
-    const id = window.setInterval(() => {
-      if (active) void refresh();
-    }, 2200);
+  }
+  useEffect(() => {
+    if (!visible || !scope) return;
+    let stopped = false;
+    let timer: number;
+    async function load() {
+      try {
+        await request("status");
+      } catch {
+        /* request 已记录错误 */
+      }
+      if (!stopped) timer = window.setTimeout(load, active ? 2200 : 15000);
+    }
+    void load();
     return () => {
-      stop = true;
-      window.clearInterval(id);
+      stopped = true;
+      window.clearTimeout(timer);
+      version.current++;
     };
-  }, [scope, active]);
-  const key = (r: Item) =>
-    mode === "artist"
-      ? r.artist
-      : mode === "album"
-        ? r.album
-        : r.path?.split("/").slice(0, -1).join("/") || "/";
-  const grouped = ["artist", "album", "folder"].includes(mode);
-  const groups = grouped
-    ? Array.from(new Set(rows.map(key).filter(Boolean))).sort()
-    : [];
-  const tracks =
-    mode === "checked"
-      ? selected
-      : mode === "filtered"
-        ? visible.map((r) => r.id)
-        : grouped
-          ? rows.filter((r) => group && key(r) === group).map((r) => r.id)
-          : [];
-  const count = mode === "whole" ? rows.length : tracks.length;
-  const control = async (action: string) => {
-    setJob(await call(action, { job: job?.id }));
-    setPlan(undefined);
-  };
+  }, [scope, active, visible]);
+  return { job, error, active, request };
+}
+
+/** 展示跨刷新任务状态，失败记录默认折叠。 */
+export function WriteProgress({
+  queue,
+  filter,
+}: {
+  queue: ReturnType<typeof useWriteJob>;
+  filter: () => void;
+}) {
+  const { job, request, error } = queue;
+  if (!job?.id) return error ? <p role="alert">{error}</p> : null;
+  const c = job.counts,
+    completed = (c.done || 0) + (c.failed || 0) + job.skipped,
+    remaining = (c.pending || 0) + (c.working || 0),
+    total = completed + remaining + (c.cancelled || 0);
+  const control = (action: string) => request(action, { job: job.id });
   return (
-    <div className="write-change">
-      <strong>批量整理与备份</strong>
-      {error && <p role="alert">{error}</p>}
-      {job?.id && (
-        <>
-          <p role="status">
-            任务 #{job.id} · {kinds[job.kind]} · {targets[job.target]} ·{" "}
-            {states[job.state]}　完成 {job.counts.done || 0} · 待处理{" "}
-            {job.counts.pending || 0} · 失败 {job.counts.failed || 0} · 跳过{" "}
-            {job.skipped} · 取消 {job.counts.cancelled || 0}
-          </p>
-          {job.rows.map((r) => (
-            <p key={r.track}>
-              #{r.track} {r.title} ·{" "}
-              {r.state === "working" ? "正在处理" : r.detail}
-            </p>
-          ))}
-          {(job.counts.failed || 0) > 50 && (
-            <small>仅展示前 50 条失败记录</small>
-          )}
-          <div className="lib-bar">
-            {job.state === "running" && (
-              <Button variant="outline" job={() => control("pause")}>
-                暂停队列
-              </Button>
-            )}
-            {job.state === "paused" && (
-              <Button job={() => control("resume")}>继续队列</Button>
-            )}
-            {["running", "paused"].includes(job.state) && (
-              <Button variant="outline" job={() => control("cancel")}>
-                取消剩余任务
-              </Button>
-            )}
-            {job.state === "done" &&
-              job.kind !== "clean" &&
-              !!job.counts.failed && (
-                <Button variant="outline" job={() => control("retry")}>
-                  仅重试失败项
-                </Button>
-              )}
-          </div>
-          {active ? (
-            <small>每次处理一首，暂停或取消在当前曲目结束后生效。</small>
-          ) : (
-            <small>执行后请重新扫描，刷新文件状态。</small>
-          )}
-        </>
-      )}
-      {session && !active && !plan && (
-        <>
-          <div className="lib-bar">
-            <select
-              aria-label="批量范围"
-              value={mode}
-              onChange={(e) => {
-                setMode(e.target.value);
-                setGroup("");
-              }}
-            >
-              <option value="checked">勾选歌曲</option>
-              <option value="filtered">当前筛选结果</option>
-              <option value="whole">整个分区</option>
-              <option value="artist">按歌手</option>
-              <option value="album">按专辑</option>
-              <option value="folder">按目录</option>
-            </select>
-            {grouped && (
-              <select
-                aria-label="选择分组"
-                value={group}
-                onChange={(e) => setGroup(e.target.value)}
-              >
-                <option value="">请选择</option>
-                {groups.map((g) => (
-                  <option key={g} value={g}>
-                    {g}
-                  </option>
-                ))}
-              </select>
-            )}
-            <select
-              aria-label="批量操作"
-              value={kind}
-              onChange={(e) => {
-                setKind(e.target.value);
-                setTarget("nas");
-              }}
-            >
-              {Object.entries(kinds).map(([v, label]) => (
-                <option key={v} value={v} disabled={v === "sync" && !enabled}>
-                  {label}
-                </option>
-              ))}
-            </select>
-            {["clean", "restore"].includes(kind) && (
-              <select
-                aria-label="操作端"
-                value={target}
-                onChange={(e) => setTarget(e.target.value)}
-              >
-                {Object.entries(targets).map(([v, label]) => (
-                  <option key={v} value={v} disabled={v !== "nas" && !enabled}>
-                    {label}
-                  </option>
-                ))}
-              </select>
-            )}
-            <Button
-              variant="outline"
-              disabled={busy || !count}
-              job={async () => {
-                setConfirm("");
-                setPlan(
-                  await call("preview", {
-                    session,
-                    kind,
-                    target,
-                    tracks,
-                    whole: mode === "whole",
-                  }),
-                );
-              }}
-            >
-              预览批次（{count} 首）
+    <section className="wr-progress">
+      <div className="wr-line">
+        <strong>
+          任务 #{job.id} · {kinds[job.kind]} · {targets[job.target]}
+        </strong>
+        <span>{states[job.state]}</span>
+        <div className="wr-line wr-push">
+          {job.state === "running" && (
+            <Button variant="outline" job={() => control("pause")}>
+              暂停
             </Button>
-          </div>
-          <small>
-            正式整理仅处理高可信变更。恢复和清理仅处理所选端已登记的首份备份。双端按顺序执行，部分失败需复核。
-          </small>
-        </>
+          )}
+          {job.state === "paused" && (
+            <Button job={() => control("resume")}>继续</Button>
+          )}
+          {["running", "paused"].includes(job.state) && (
+            <Button variant="outline" job={() => control("cancel")}>
+              取消任务
+            </Button>
+          )}
+          {!!c.failed && (
+            <Button variant="outline" onClick={filter}>
+              筛选失败项
+            </Button>
+          )}
+          {job.state === "done" && job.kind !== "clean" && !!c.failed && (
+            <Button variant="outline" job={() => control("retry")}>
+              重试失败项
+            </Button>
+          )}
+        </div>
+      </div>
+      <progress aria-label="任务进度" value={completed} max={total || 1} />
+      <div className="wr-line wr-counts">
+        <strong>{Math.floor((completed * 100) / (total || 1))}%</strong>
+        <span>完成 {c.done || 0}</span>
+        <span>失败 {c.failed || 0}</span>
+        <span>跳过 {job.skipped}</span>
+        <span>剩余 {remaining}</span>
+        {!!c.cancelled && <span>已取消 {c.cancelled}</span>}
+      </div>
+      {job.rows
+        .filter((r) => r.state === "working")
+        .map((r) => (
+          <p key={r.track}>
+            正在处理 {r.title}，暂停或取消将在本曲结束后生效。
+          </p>
+        ))}
+      {!!c.failed && (
+        <details>
+          <summary>失败记录（{c.failed}）</summary>
+          {job.rows
+            .filter((r) => r.state === "failed")
+            .map((r) => (
+              <p key={r.track}>
+                {r.title} · {r.detail}
+              </p>
+            ))}
+          {c.failed > 50 && (
+            <small>此处最多显示 50 条，筛选可查看全部失败曲目。</small>
+          )}
+        </details>
       )}
-      {session && plan && (
+      {error && <p role="alert">{error}</p>}
+    </section>
+  );
+}
+
+/** 提交只使用当前范围的服务器票据；切换操作端必须重新预览。 */
+export function WriteConfirm({
+  scope,
+  page,
+  rows,
+  whole,
+  kind,
+  close,
+  submit,
+}: {
+  scope: string;
+  page: Page;
+  rows: Row[];
+  whole: boolean;
+  kind: Kind;
+  close: () => void;
+  submit: (ticket: string, confirm: string) => Promise<void>;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [target, setTarget] = useState<Target>("nas");
+  const [plan, setPlan] = useState<Plan>();
+  const [confirm, setConfirm] = useState("");
+  const [waiting, setWaiting] = useState(false);
+  const [error, setError] = useState("");
+  const choose = kind === "restore" || kind === "clean";
+  useEffect(() => {
+    const node = dialog.current!;
+    node.showModal();
+    return () => node.close();
+  }, []);
+  useEffect(() => {
+    let current = true;
+    setPlan(undefined);
+    setConfirm("");
+    setError("");
+    const job = window.setTimeout(async () => {
+      try {
+        const result = await api<Plan>("writeback/queue", {
+          scope,
+          session: page.session,
+          action: "preview",
+          kind,
+          target,
+          whole,
+          tracks: whole ? [] : rows.map((r) => r.id),
+        });
+        if (!current) return;
+        const allowed = new Set(rows.map((r) => r.id));
+        if (
+          !result.count ||
+          result.count !== result.tracks.length ||
+          result.count + result.skipped !== rows.length ||
+          new Set(result.tracks).size !== result.count ||
+          result.tracks.some((id) => !allowed.has(id)) ||
+          result.kind !== kind ||
+          result.target !==
+            (choose
+              ? target
+              : kind === "sync"
+                ? "cloud"
+                : page.cloudSync
+                  ? "both"
+                  : "nas")
+        )
+          throw new Error("操作范围或同步设置变化，请重新扫描");
+        setPlan(result);
+      } catch (e) {
+        if (current) setError(String(e));
+      }
+    }, 120);
+    return () => {
+      current = false;
+      window.clearTimeout(job);
+    };
+  }, [target]);
+  const eligible = new Set(plan?.tracks);
+  const affected = rows.filter((r) => eligible.has(r.id));
+  return (
+    <dialog
+      ref={dialog}
+      className="wr-modal"
+      aria-labelledby="wr-confirm"
+      onCancel={(e) => {
+        e.preventDefault();
+        if (!waiting) close();
+      }}
+    >
+      <h2 id="wr-confirm">{kinds[kind]}</h2>
+      {choose && (
+        <label>
+          操作端{" "}
+          <select
+            aria-label="操作端"
+            value={target}
+            disabled={waiting}
+            onChange={(e) => {
+              setPlan(undefined);
+              setTarget(e.target.value as Target);
+            }}
+          >
+            {Object.entries(targets).map(([v, label]) => (
+              <option
+                key={v}
+                value={v}
+                disabled={v !== "nas" && !page.cloudSync}
+              >
+                {label}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {error ? (
+        <p role="alert">{error}</p>
+      ) : !plan ? (
+        <p>正在核对选择范围…</p>
+      ) : (
         <>
+          <p>{summary(rows)}</p>
+          <strong>
+            将处理 {plan.count} 首 · 跳过 {plan.skipped} 首 ·{" "}
+            {targets[plan.target]}
+          </strong>
+          <details>
+            <summary>查看执行范围</summary>
+            <ol>
+              {rows.map((r) => (
+                <li key={r.id}>
+                  {eligible.has(r.id) ? "处理" : "跳过"} · {r.path || r.title}
+                </li>
+              ))}
+            </ol>
+          </details>
           <p>
-            {kinds[plan.kind]} · {targets[plan.target]} · 将处理 {plan.count}{" "}
-            首，跳过 {plan.skipped} 首。执行时逐曲核验，确认有效期 5 分钟。
+            {kind === "clean"
+              ? "删除后无法恢复所选端的首份版本。"
+              : kind === "restore"
+                ? "用所选端已登记的首份备份替换当前版本。"
+                : kind === "sync"
+                  ? "将已整理的 NAS 文件同步至 115 正式目录。"
+                  : "按确认的资料修改原文件，仅处理高可信变更。"}{" "}
+            执行前逐曲复核，确认有效期 5 分钟。
           </p>
-          <p>
-            {plan.sample.join("、")}
-            {plan.count > 5 ? " 等" : ""}
-          </p>
-          {plan.kind === "clean" && (
+          {kind === "clean" && (
             <label>
-              删除后无法再恢复该首份版本。请输入「清理备份」
+              请输入「清理备份」
               <input
                 value={confirm}
                 onChange={(e) => setConfirm(e.target.value)}
               />
             </label>
           )}
-          <div className="lib-bar">
-            <Button
-              variant={plan.kind === "clean" ? "danger" : "primary"}
-              disabled={
-                busy || (plan.kind === "clean" && confirm !== "清理备份")
-              }
-              job={async () => {
-                setJob(await call("start", { ticket: plan.ticket, confirm }));
-                setPlan(undefined);
-              }}
-            >
-              确认{kinds[plan.kind]}
-            </Button>
-            <Button variant="outline" onClick={() => setPlan(undefined)}>
-              放弃本次预览
-            </Button>
-          </div>
         </>
       )}
-    </div>
+      <div className="wr-line wr-end">
+        <Button variant="outline" disabled={waiting} onClick={close}>
+          取消
+        </Button>
+        <Button
+          variant={kind === "clean" ? "danger" : "primary"}
+          disabled={
+            waiting ||
+            !!error ||
+            !plan ||
+            !affected.length ||
+            (kind === "clean" && confirm !== "清理备份")
+          }
+          job={async () => {
+            setWaiting(true);
+            try {
+              await submit(plan!.ticket, confirm);
+            } catch (e) {
+              setError(String(e));
+              setWaiting(false);
+            }
+          }}
+        >
+          {
+            {
+              write: "确认写入",
+              sync: "确认同步",
+              restore: "确认恢复",
+              clean: "确认清理备份",
+            }[kind]
+          }
+        </Button>
+      </div>
+    </dialog>
   );
 }

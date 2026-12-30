@@ -6,7 +6,6 @@ services:
       ZMUSIC_SOURCE_ROOT: /music-source
       ZMUSIC_WRITE_ROOT: /music-write
       ZMUSIC_BACKUP_ROOT: /music_bak
-      ZMUSIC_COPY_ROOT: /music_bak
     volumes:
       - ${ZMUSIC_NAS_MUSIC:?请指定原曲目录}:/music-source:ro
       - ${ZMUSIC_NAS_MUSIC:?请指定原曲目录}:/music-write:rw

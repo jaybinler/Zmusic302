@@ -107,7 +107,12 @@ export function ValidationCenter({
       </div>
       <div hidden={view !== "资料调查"}>{visited && children}</div>
       <div hidden={view !== "原文件整理"}>
-        <Writeback key={scope + saved} scope={scope} saved={saved} />
+        <Writeback
+          active={view === "原文件整理"}
+          key={scope + saved}
+          scope={scope}
+          saved={saved}
+        />
       </div>
       <div hidden={view !== "全库评估"}>
         <Forecast scope={scope} fields={fields} />

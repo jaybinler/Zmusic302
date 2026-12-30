@@ -1,12 +1,6 @@
 import { test, expect } from "@playwright/test";
 import { execFileSync, spawn } from "node:child_process";
-import {
-  mkdtempSync,
-  readFileSync,
-  writeFileSync,
-  rmSync,
-  readdirSync,
-} from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
@@ -69,7 +63,6 @@ test("初始化、双端口隔离、配置、移动端与会话", async ({
       .replace("18025", String(player))
       .replace("18026", String(admin)),
   );
-  const copies = mkdtempSync(join(dir, "copies-"));
   const server = spawn(
     process.env.TEST_PYTHON || "python",
     [
@@ -101,7 +94,6 @@ runpy.run_module("zmusic", run_name="__main__")`,
       env: {
         ...process.env,
         ZMUSIC_DATA: dir,
-        ZMUSIC_COPY_ROOT: copies,
         ZMUSIC_SOURCE_ROOT: "",
       },
       stdio: "inherit",
@@ -280,7 +272,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
     const downloaded = page.waitForEvent("download");
     await page.getByRole("button", { name: "导出汇总" }).click();
     expect((await downloaded).suggestedFilename()).toBe(
-      "library-forecast-0.4.36.json",
+      "library-forecast-0.4.37.json",
     );
     await page.screenshot({
       path: info.outputPath("forecast.png"),
@@ -406,6 +398,10 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await button("全库评估").click();
     await expect(page.locator(".trial")).toBeHidden();
     await button("原文件整理").click();
+    await page
+      .locator(".wr-info summary")
+      .filter({ hasText: "高级诊断" })
+      .click();
     await page.getByText(/115 云端写入验证/).click();
     const actions115: string[] = [];
     await page.route("**/api/drive-trial", async (route) => {
@@ -428,183 +424,98 @@ runpy.run_module("zmusic", run_name="__main__")`,
     expect(actions115).toEqual(["check", "file"]);
     await page.unroute("**/api/drive-trial");
     await page.getByText(/115 云端写入验证/).click();
-    await button("检测副本目录").click();
-    await expect(page.getByText(/副本目录检测通过/)).toBeVisible();
-    expect(readdirSync(copies)).toEqual([]);
-    await button("开始只读预览").click();
-    await expect(page.getByText(/当前仅预览/)).toBeVisible();
-    await expect(page.getByLabel("整理状态")).toBeVisible();
-    await expect(page.getByText(/匹配诊断 · 未匹配/)).toBeVisible();
+    await page
+      .locator(".wr-info summary")
+      .filter({ hasText: "高级诊断" })
+      .click();
+    const wr = page.locator(".writeback");
     await expect(
-      page.getByRole("button", { name: /未挂载原曲目录/ }),
-    ).toBeVisible();
-    await page.getByRole("button", { name: /未挂载原曲目录/ }).click();
-    await button("清除原因筛选").click();
-    // 模拟独立歌曲失败、公共故障及重试，真实目录自检仍用上面的临时挂载。
-    let cloudSync = false;
-    const copyAttempts: number[] = [];
+      wr.getByText(/副本试写|生成单曲副本|检测副本目录/),
+    ).toHaveCount(0);
+    await button("扫描").click();
+    await expect(wr.getByText(/当前仅预览/)).toBeVisible();
+    await expect(button("正式写入")).toBeDisabled();
     await page.route("**/api/writeback", async (route) => {
       const body = route.request().postDataJSON();
-      if (body.action === "probe") return route.continue();
-      if (body.action === "scan")
-        return route.fulfill({
-          json: {
-            session: "test",
-            writable: true,
-            cloudSync,
-            enabled: true,
-            mounted: true,
-            more: false,
-            indexed: 4,
-            skipped: 0,
-            sources: [],
-            rows: [101, 102, 103, 104].map((id) => ({
-              id,
-              originalStatus: cloudSync ? "115 待同步" : "",
-              title: "样本" + id,
-              path: id + ".flac",
-              changes: [],
-              bytes: 100,
-              status: "可生成副本",
-              token: "test",
-            })),
-          },
-        });
-      copyAttempts.push(body.track);
-      if (copyAttempts.length === 1 || copyAttempts.length === 3)
-        return route.fulfill({
-          status: 409,
-          json: {
-            error:
-              copyAttempts.length === 1 ? "标签回读失败" : "创建临时目录失败",
-            problem: {
-              stop: copyAttempts.length === 3,
-              comparison:
-                copyAttempts.length === 1
-                  ? {
-                      before: "ID3v2.3",
-                      after: "ID3v2.3",
-                      dateBefore: "TYER=2007",
-                      dateAfter: "无日期帧",
-                      fields: [
-                        {
-                          field: "year",
-                          planned: false,
-                          original: "2007",
-                          expected: "2007",
-                          actual: "缺失",
-                        },
-                      ],
-                    }
-                  : undefined,
-            },
-          },
-        });
-      return route.fulfill({ json: { folder: "verified-" + body.track } });
-    });
-    await button("重新扫描").click();
-    await page.getByRole("button", { name: /生成本页高可信副本/ }).click();
-    await expect(page.getByText(/成功 1 · 失败 2 · 跳过 1/)).toBeVisible();
-    expect(copyAttempts).toEqual([101, 102, 103]);
-    await expect(
-      page.getByText(/未计划修改.*原值 2007.*预期 2007.*回读 缺失/),
-    ).toBeVisible();
-    await expect(page.getByText(/TYER=2007/)).toBeVisible();
-    await button("重试全部失败歌曲").click();
-    await expect(page.getByText(/成功 2 · 失败 0 · 跳过 0/)).toBeVisible();
-    expect(copyAttempts).toEqual([101, 102, 103, 101, 103]);
-    await expect(page.getByText(/TYER=2007/)).toHaveCount(0);
-    const submissions: string[] = [];
-    await page.route("**/api/writeback/original", (route) => {
-      const body = route.request().postDataJSON();
-      if (body.action === "inspect" || body.action === "probe") {
-        expect(body.track).toBe(101);
-        return route.fulfill({
-          json: {
-            uid: 10001,
-            gid: 10001,
-            backup: "未登记，路径空闲",
-            latest: null,
-            rows: [
-              {
-                label: "专辑目录",
-                name: "样本专辑",
-                mode: "0775",
-                owner: "0:10001",
-                read: true,
-                write: true,
-                search: true,
-                fs: "zfuse.zfsv3",
-              },
-            ],
-            checks:
-              body.action === "probe"
-                ? [{ label: "专辑目录", ok: true, steps: ["跨目录替换并回读"] }]
-                : [],
-          },
-        });
-      }
-      if (cloudSync) {
-        expect(body.action).toBe("sync");
-        return route.fulfill({
-          json: {
-            sync: true,
-            reuse: true,
-            ticket: "cloud-confirm",
-            message:
-              body.ticket === "cloud-confirm"
-                ? "双端已同步"
-                : "首次移动备份后切换",
-            backup: "101.flac",
-            remote: "/音乐/101.flac",
-            sha: "a".repeat(40),
-          },
-        });
-      }
-      submissions.push(body.ticket);
+      expect(body.action).toBe("scan");
       return route.fulfill({
         json: {
-          message: body.ticket ? "NAS 已写入" : "115 原件匹配",
-          ticket: "once",
-          backup: "101.flac",
-          remote: "/音乐/101.flac",
-          sha: "a".repeat(40),
+          session: "test",
+          writable: true,
+          writeMounted: true,
+          cloudSync: true,
+          backupReady: true,
+          mounted: true,
+          more: false,
+          indexed: 50,
+          skipped: 0,
+          sources: [],
+          rows: Array.from({ length: 51 }, (_, i) => ({
+            id: 101 + i,
+            title:
+              i === 0
+                ? "牛仔很忙"
+                : i === 1
+                  ? "爱的天灵灵"
+                  : "示例歌曲 " + (i + 1),
+            artist: i % 2 ? "王心凌" : "周杰伦",
+            album: i % 2 ? "Magic Cyndi" : "我很忙",
+            size: i === 2 ? undefined : 8500000,
+            path: i === 2 ? undefined : "专辑/" + i + ".mp3",
+            reason: i === 2 ? "路径未命中" : undefined,
+            status: i === 2 ? "待复核" : i % 3 === 1 ? "已同步" : "待整理",
+            originalStatus: i === 0 || i % 3 === 1 ? "双端已同步" : undefined,
+            cloudBackup: i === 0,
+            token: i % 3 === 0 ? "token" : undefined,
+            changes:
+              i % 3 === 0
+                ? [
+                    {
+                      field: "genre",
+                      source: "人工",
+                      old: "",
+                      target: "流行",
+                      review: false,
+                      reason: "确认",
+                    },
+                  ]
+                : [],
+          })),
         },
       });
     });
-    await page.locator("summary").filter({ hasText: "样本101" }).click();
-    await button("查看 NAS 权限").first().click();
-    await expect(page.getByText(/zfuse.zfsv3/)).toBeVisible();
-    await expect(page.getByText(/临时测试通过/)).toHaveCount(0);
-    await button("运行临时文件兼容性测试").click();
-    await expect(page.getByText(/临时测试通过/)).toBeVisible();
-    await button("收起诊断").click();
-    expect(submissions).toEqual([]);
-    await button("双端预检 · 写入 NAS").first().click();
-    await expect(page.getByText(/将创建首份备份/)).toBeVisible();
-    expect(submissions).toEqual([""]);
-    await button("确认写入 NAS 原件").click();
-    await expect(page.getByText(/NAS 已写入/)).toBeVisible();
-    expect(submissions).toEqual(["", "once"]);
-    cloudSync = true;
-    await button("重新扫描").click();
-    await page.locator("summary").filter({ hasText: "样本101" }).click();
-    await button("仅同步 / 重试 115").first().click();
-    await expect(page.getByText(/首次移动备份后切换/)).toBeVisible();
-    await button("确认仅同步 115").click();
-    await expect(page.getByText(/双端已同步/)).toBeVisible();
+    const inspected: number[] = [];
+    await page.route("**/api/writeback/original", async (route) => {
+      const body = route.request().postDataJSON();
+      expect(["inspect", "check", "probe"]).toContain(body.action);
+      inspected.push(body.track);
+      return route.fulfill({
+        json: {
+          message: "原件匹配",
+          remote: "/音乐/曲目",
+          backup: "专辑/曲目",
+          uid: 10001,
+          gid: 10001,
+          rows: [],
+          checks:
+            body.action === "probe"
+              ? [{ label: "专辑目录", ok: true, steps: ["完成"] }]
+              : [],
+        },
+      });
+    });
     await page.route("**/api/writeback/queue", async (route) => {
       const body = route.request().postDataJSON();
       if (body.action === "preview") {
         expect(body.tracks).toEqual([101]);
         return route.fulfill({
           json: {
+            tracks: [101],
             ticket: "queue-confirm",
             count: 1,
             skipped: 0,
-            kind: "clean",
-            target: "cloud",
-            sample: ["样本101"],
+            kind: body.kind,
+            target: body.kind === "write" ? "both" : body.target,
           },
         });
       }
@@ -625,12 +536,58 @@ runpy.run_module("zmusic", run_name="__main__")`,
       }
       return route.fulfill({ json: {} });
     });
-    await page.getByLabel("选择歌曲 样本101").check();
-    await page.getByLabel("批量操作", { exact: true }).selectOption("clean");
+    await button("重新扫描").click();
+    await page.getByLabel("选择歌曲 牛仔很忙").check();
+    await expect(wr.getByText(/已选择 1 个文件，共计 8.5 MB/)).toBeVisible();
+    await button("下一页").click();
+    await button("全选本页").click();
+    await expect(wr.getByText(/已选择 2 个文件，共计 17 MB/)).toBeVisible();
+    await button("首页").click();
+    await page.getByLabel("搜索歌曲、歌手、专辑").fill("牛仔");
+    await expect(wr.getByText("含筛选外 1 首")).toBeVisible();
+    await button("清空选择").click();
+    await button("全选筛选结果").click();
+    await button("清除筛选").click();
+    const missingSize = wr.getByLabel("选择歌曲 示例歌曲 3", { exact: true });
+    await missingSize.check();
+    await expect(wr.getByText(/1 个大小未知/)).toBeVisible();
+    await missingSize.uncheck();
+    await button("检测 NAS 权限").click();
+    await expect(wr.getByText(/运行 UID 10001/)).toBeVisible();
+    await button("兼容性测试").click();
+    await expect(wr.getByText(/临时测试通过/)).toBeVisible();
+    await button("双端预检").click();
+    await expect(wr.getByText(/原件匹配/)).toBeVisible();
+    expect(inspected).toEqual([101, 101, 101]);
+    await button("收起诊断").click();
+    await button("牛仔很忙").click();
+    await expect(wr.locator(".wr-expanded button")).toHaveCount(0);
+    await expect(wr.locator(".wr-expanded")).toContainText("流行");
+    await button("正式写入").click();
+    await expect(button("确认写入")).toBeEnabled();
+    await page.getByRole("dialog").getByText("取消", { exact: true }).click();
+    const wrDesktop = page.viewportSize()!;
+    for (const width of [1280, 360]) {
+      await page.setViewportSize({ width, height: 850 });
+      await wr.evaluate((el) => el.scrollIntoView({ block: "start" }));
+      expect(
+        await wr
+          .locator(".wr-title")
+          .first()
+          .evaluate((el) => el.parentElement!.clientWidth),
+      ).toBeGreaterThan(105);
+      await page.screenshot({
+        path: info.outputPath("write-" + width + ".png"),
+      });
+      expect(
+        await wr.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+      ).toBeTruthy();
+    }
+    await page.setViewportSize(wrDesktop);
+    await button("清理备份").click();
     await page.getByLabel("操作端", { exact: true }).selectOption("cloud");
-    await button("预览批次（1 首）").click();
     await expect(button("确认清理备份")).toBeDisabled();
-    await page.getByLabel(/删除后无法再恢复/).fill("清理备份");
+    await page.getByLabel(/请输入「清理备份」/).fill("清理备份");
     await button("确认清理备份").click();
     await expect(page.getByText(/任务 #35/)).toBeVisible();
     await page.unroute("**/api/writeback/queue");

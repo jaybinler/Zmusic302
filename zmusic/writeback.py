@@ -1,13 +1,10 @@
-"""D07 管理端。路径只来自部署配置与只读扫描，副本始终位于独立目录。"""
+"""D07 管理端。路径只来自部署配置与只读扫描，正式写入由独立流程复核。"""
 
 import asyncio
-import hashlib
 import json
 import os
 import secrets
-import shutil
 import sqlite3
-import tempfile
 import threading
 from contextlib import closing
 from pathlib import Path
@@ -17,7 +14,7 @@ import httpx
 from pydantic import Field
 
 from . import copy_tags, overlay_store, source_match, write_plan
-from .copy_check import MEDIA_ERRORS, CopyError, ensure_space, probe, step
+from .copy_check import MEDIA_ERRORS, step
 from .settings import Failure, Model, sync_enabled
 from .storage import digest
 
@@ -36,13 +33,10 @@ class Diagnose(Model):
 class Request(Model):
     """只接受资料库分区、游标和已有预览标识，不接受客户端路径或标签。"""
 
-    action: Literal["scan", "page", "copy", "probe"]
+    action: Literal["scan", "page"]
     scope: str = Field(pattern=r"^[a-f0-9]{64}$")
     session: str = Field(default="", max_length=48)
-    required: int = Field(default=0, ge=0, le=2**63 - 1)
     after: int = Field(default=0, ge=0, le=2**63 - 1)
-    track: int = Field(default=0, ge=0, le=2**63 - 1)
-    token: str = Field(default="", max_length=64)
 
 
 def _root(name):
@@ -58,6 +52,34 @@ def _root(name):
     ):
         raise Failure(409, "请检查整理目录挂载，必须是独立绝对目录")
     return path
+
+
+def _mounts(root):
+    # 仅报告挂载层面的能力，逐曲 ACL 和备份内容仍由正式预检核验。
+    data = {"writable": False, "backupReady": False, "writeMounted": False}
+    try:
+        writable = _root("ZMUSIC_WRITE_ROOT")
+        if not root or not writable or not writable.samefile(root):
+            return data
+        if hasattr(os, "statvfs") and os.statvfs(writable).f_flag & getattr(
+            os, "ST_RDONLY", 1
+        ):
+            return data
+        data["writeMounted"] = True
+        backup = _root("ZMUSIC_BACKUP_ROOT") or _root("ZMUSIC_COPY_ROOT")
+        if backup and all(
+            not (
+                base.samefile(backup)
+                or base.is_relative_to(backup)
+                or backup.is_relative_to(base)
+            )
+            for base in (root, writable)
+        ):
+            data["writable"] = True
+            data["backupReady"] = os.access(backup, os.W_OK | os.X_OK)
+    except (Failure, OSError, RuntimeError):
+        pass
+    return data
 
 
 def _snapshot(path, scope, after, tid, index):
@@ -188,62 +210,13 @@ def _preview(info, index, root, session):
         row["status"] = "待复核"
     elif values:
         row.update(
-            status="可生成副本",
+            status="待整理",
             bytes=stamp[2]
             + sum(len(v.encode()) for v in values.values()) * 2
             + 1024**2,
             token=digest(session, info, stamp, values),
         )
     return row, values
-
-
-def _stage(source, out, values, required, recheck):
-    ensure_space(out, required)
-    with step("创建临时目录", shared=True):
-        work = tempfile.TemporaryDirectory(dir=out, prefix=".work-")
-    with step("清理临时目录", shared=True), work as temp:
-        folder = Path(temp)
-        target = folder / source.name
-        with step("打开原曲", source=True):
-            reader = source.open("rb")
-        with reader, step("复制原曲至副本"), target.open("xb") as dst:
-            shutil.copyfileobj(reader, dst, 1024**2)
-        with step("校验原曲", source=True), source.open("rb") as src:
-            original = hashlib.file_digest(src, "sha256").digest()
-        with step("校验文件复制"), target.open("rb") as dst:
-            if original != hashlib.file_digest(dst, "sha256").digest():
-                raise CopyError(
-                    "校验文件复制",
-                    "副本与原曲内容不一致",
-                    "请核对原曲是否发生变化及存储状态",
-                    shared=False,
-                )
-        with step("处理副本标签"):
-            copy_tags.write_copy(target, values)
-        if "lyrics" in values:
-            with step("写入独立歌词"):
-                data = values["lyrics"].encode()
-                side = target.with_suffix(".lrc")
-                side.write_bytes(data)
-            with step("校验独立歌词"):
-                if side.read_bytes() != data:
-                    raise CopyError(
-                        "校验独立歌词",
-                        "回读内容不一致",
-                        "请核对副本存储状态",
-                        shared=False,
-                    )
-        recheck()
-        with step("创建副本结果目录", shared=True):
-            final = Path(tempfile.mkdtemp(dir=out, prefix="verified-"))
-        try:
-            with step("重命名并发布副本", shared=True):
-                folder.rename(final / "music")
-        except CopyError:
-            with step("清理结果目录", shared=True):
-                final.rmdir()
-            raise
-        return {"folder": final.name + "/music", "verified": True}
 
 
 class Service:
@@ -255,7 +228,6 @@ class Service:
         self.index = None
         self.selection = {}
         self.scan_done = False
-        self.completed = {}
         self.session = ""
         self.scope = ""
         self.pending = None
@@ -315,7 +287,7 @@ class Service:
             raise Failure(409, "来源配置已变化，请重新扫描")
 
     def execute(self, cmd):
-        """在工作线程生成预览或按预览版本创建单曲副本。"""
+        """在工作线程只读扫描并绑定曲目身份和预览版本。"""
         if not self.guard.acquire(False):
             raise Failure(409, "busy")
         try:
@@ -323,20 +295,8 @@ class Service:
                 raise Failure(409, "busy")
             with step("检查原曲挂载", shared=True, source=True):
                 root = _root("ZMUSIC_SOURCE_ROOT")
-            with step("检查副本挂载", shared=True):
-                out = _root("ZMUSIC_COPY_ROOT")
-            if (
-                root
-                and out
-                and (
-                    root.is_relative_to(out)
-                    or out.is_relative_to(root)
-                    or root.samefile(out)
-                )
-            ):
-                raise Failure(409, "原曲与副本目录必须分开")
-            if cmd.action == "probe":
-                return probe(out, cmd.required)
+            if cmd.action not in ("scan", "page"):
+                raise Failure(400, "invalid_input")
             if cmd.action == "scan":
                 self.index = source_match.Index(root, self._rules(), cmd.scope)
                 from .originals import reconnect
@@ -346,44 +306,11 @@ class Service:
                 reconnect(self, cmd.scope)
                 self.selection.clear()
                 self.scan_done = False
-                self.completed.clear()
                 self.scope = cmd.scope
                 self.session = secrets.token_hex(24)
             else:
                 self._validate(cmd)
             db = self.library.catalog.path
-            if cmd.action == "copy":
-                if not root or not out or not cmd.track or not cmd.token:
-                    raise Failure(409, "需要有效预览及独立副本目录")
-
-                def load():
-                    self._validate(cmd)
-                    items, _ = _snapshot(db, cmd.scope, 0, cmd.track, self.index)
-                    if not items or self.library.restoring:
-                        raise Failure(409, "selection_changed")
-                    with step("重新核对原曲", source=True):
-                        row, values = _preview(items[0], self.index, root, self.session)
-                    if row.get("reason") and row.get("status") in (
-                        "文件异常，请复核",
-                        "读取失败",
-                        "文件已变化",
-                    ):
-                        raise CopyError(
-                            "重新核对原曲",
-                            row["reason"],
-                            "请检查原曲并重新扫描",
-                            shared=False,
-                        )
-                    if row.get("token") != cmd.token:
-                        raise Failure(409, "selection_changed")
-                    return row, values
-
-                row, values = load()
-                if cmd.token not in self.completed:
-                    self.completed[cmd.token] = _stage(
-                        root / row["path"], out, values, row["bytes"], load
-                    )
-                return self.completed[cmd.token]
             items, more = _snapshot(db, cmd.scope, cmd.after, 0, self.index)
             rows = []
             for info in items:
@@ -392,6 +319,15 @@ class Service:
                     status = self.index.registered.get(digest(cmd.scope, info["sid"]))
                     if status:
                         row["originalStatus"] = status
+                        row["cloudBackup"] = (
+                            digest(cmd.scope, info["sid"]) in self.index.cloud_backups
+                        )
+                        if row["status"] == "无变化":
+                            row["status"] = (
+                                "已同步"
+                                if "双端已同步" in status or "双端一致" in status
+                                else "已整理"
+                            )
                         row["nasCleared"] = (
                             digest(cmd.scope, info["sid"]) in self.index.cleared
                         )
@@ -434,9 +370,8 @@ class Service:
                     if prefix not in ("", "/")
                 ],
                 "mounted": bool(root),
-                "enabled": bool(root and out),
+                **_mounts(root),
                 "cloudSync": sync_enabled(self.library.rt.cfg),
-                "writable": bool(root and os.getenv("ZMUSIC_WRITE_ROOT")),
             }
         except Failure:
             raise

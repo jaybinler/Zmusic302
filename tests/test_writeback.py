@@ -236,18 +236,7 @@ def scan(service):
     return service.execute(writeback.Request(action="scan", scope=SCOPE))
 
 
-def command(report):
-    row = report["rows"][0]
-    return writeback.Request(
-        action="copy",
-        scope=SCOPE,
-        session=report["session"],
-        token=row["token"],
-        track=row["id"],
-    )
-
-
-def test_preview_and_copy(library):
+def test_preview_confirmed_fields(library):
     service, db, source, out = library
     original = source.read_bytes()
     for key in ("title", "genre", "composer", "lyricist"):
@@ -278,46 +267,10 @@ def test_preview_and_copy(library):
     report = scan(service)
     assert report["indexed"] == 1 and not list(out.iterdir())
     assert db.path.read_bytes() == before
-    request = command(report)
-    result = service.execute(request)
-    assert service.execute(request) == result
-    copied = out / result["folder"] / source.name
-    assert copied.with_suffix(".lrc").read_text(encoding="utf8") == "[00:00.00]测试"
-    values, _ = copy_tags.read(copied)
-    assert (
-        "artist" not in values
-        and "coverArt" in values
-        and values["genre"] == "人工确认"
-    )
-    assert original == source.read_bytes() and db.path.read_bytes() == before
-    edit(db, "title", "已变化")
-    with pytest.raises(Failure):
-        service.execute(request)
-    assert len(list(out.iterdir())) == 1
-
-
-def test_fail_closed(library, monkeypatch):
-    service, db, source, out = library
-    edit(db, "title", "新资料")
-    request = command(scan(service))
-    with pytest.raises(Failure):
-        service.execute(request.model_copy(update={"scope": "b" * 64}))
-    with monkeypatch.context() as m:
-        m.setattr(shutil, "disk_usage", lambda _: SimpleNamespace(free=1))
-        with pytest.raises(Failure):
-            service.execute(request)
-    with monkeypatch.context() as m:
-        m.setattr(copy_tags, "audio_hash", lambda _: next(hashes))
-        hashes = iter(["before", "corrupt"])
-        with pytest.raises(Failure):
-            service.execute(request)
-    source.write_bytes(b"changed")
-    with pytest.raises(Failure):
-        service.execute(request)
-    assert not list(out.iterdir())
-    monkeypatch.setenv("ZMUSIC_COPY_ROOT", str(source.parent))
-    with pytest.raises(Failure):
-        scan(service)
+    row = report["rows"][0]
+    assert row["status"] == "待整理" and row["size"] == source.stat().st_size
+    assert {"genre", "coverArt", "lyrics"} <= {c["field"] for c in row["changes"]}
+    assert original == source.read_bytes() and not list(out.iterdir())
 
 
 def test_snapshot_only(tmp_path, monkeypatch):
@@ -356,7 +309,9 @@ def test_dual_mapping_without_prefix(library, monkeypatch):
     mapping = service.library.rt.cfg.mappings[0]
     mapping.local_enabled = False
     with pytest.raises(Failure):
-        service.execute(command(report))
+        service.execute(
+            writeback.Request(action="page", scope=SCOPE, session=report["session"])
+        )
     assert not list(out.iterdir())
     refreshed = scan(service)
     assert "path" not in refreshed["rows"][0]

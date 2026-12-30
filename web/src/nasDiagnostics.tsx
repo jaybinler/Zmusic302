@@ -1,7 +1,3 @@
-import { useState } from "react";
-import { api } from "./api";
-import { Button } from "./ui";
-
 type Entry = {
   label: string;
   name: string;
@@ -17,7 +13,7 @@ type Entry = {
   readonly?: boolean;
   free?: number;
 };
-type Result = {
+export type NasResult = {
   uid: number | null;
   gid: number | null;
   backup: string;
@@ -45,105 +41,29 @@ function detail(item: Entry) {
   return fields.join(" · ");
 }
 
-/** 读取当前单曲的 NAS 权限。仅在单独点击测试按钮时创建临时文件。 */
-export function NasDiagnostics({
-  scope,
-  session,
-  track,
-  busy,
-  setBusy,
-}: {
-  scope: string;
-  session: string;
-  track: number;
-  busy: string;
-  setBusy: (label: string) => void;
-}) {
-  const [result, show] = useState<Result>();
-  const [error, fail] = useState("");
-  async function inspect(action: "inspect" | "probe") {
-    setBusy(action === "inspect" ? "正在读取 NAS 权限" : "正在测试临时文件");
-    fail("");
-    try {
-      show(
-        await api<Result>("writeback/original", {
-          action,
-          scope,
-          session,
-          track,
-        }),
-      );
-    } catch (e) {
-      show(undefined);
-      fail(String(e));
-    } finally {
-      setBusy("");
-    }
-  }
+/** 仅展示诊断结果，检查和兼容性测试由顶部操作栏发起。 */
+export function NasDiagnostics({ result }: { result: NasResult }) {
   return (
-    <>
-      <Button
-        variant="outline"
-        disabled={!!busy}
-        onClick={() => void inspect("inspect")}
-      >
-        {result ? "刷新 NAS 权限" : "查看 NAS 权限"}
-      </Button>
-      {error && <p role="alert">{error}</p>}
-      {result && (
-        <div className="write-change nas-check">
-          <strong>
-            运行 UID {result.uid ?? "—"} / GID {result.gid ?? "—"}
-          </strong>
-          <p>
-            首份备份 · {result.backup}
-            {result.latest && " · 上次任务 " + result.latest}
-          </p>
-          <dl>
-            {result.rows.map((item) => (
-              <div key={item.label}>
-                <dt>
-                  {item.label} · {item.name}
-                </dt>
-                <dd>
-                  {detail(item)}
-                  {item.problem && item.owner && (
-                    <strong> · {item.problem}</strong>
-                  )}
-                </dd>
-              </div>
-            ))}
-          </dl>
-          <small>
-            歌词内容不变时只需可读。兼容性测试会在专辑目录和现有备份目录或其上级创建、替换、删除临时文件，可能进入
-            NAS 回收站。不会修改歌曲、备份或权限。
-          </small>
-          <div className="lib-bar">
-            <Button
-              variant="outline"
-              disabled={!!busy}
-              onClick={() => void inspect("probe")}
-            >
-              运行临时文件兼容性测试
-            </Button>
-            <Button
-              variant="outline"
-              disabled={!!busy}
-              onClick={() => show(undefined)}
-            >
-              收起诊断
-            </Button>
+    <div className="nas-check">
+      <p>
+        运行 UID {result.uid ?? "—"} / GID {result.gid ?? "—"} · 首份备份{" "}
+        {result.backup} {result.latest && " · " + result.latest}
+      </p>
+      <dl>
+        {result.rows.map((item) => (
+          <div key={item.label}>
+            <dt>
+              {item.label} · {item.name}
+            </dt>
+            <dd>{detail(item)}</dd>
           </div>
-          {result.checks.map((c) => (
-            <p key={c.label} role={c.ok ? "status" : "alert"}>
-              <strong>
-                {c.label} · {c.ok ? "临时测试通过" : c.error}
-              </strong>{" "}
-              {c.steps.join(" · ")}
-            </p>
-          ))}
-        </div>
-      )}
-    </>
+        ))}
+      </dl>
+      {result.checks.map((c) => (
+        <p key={c.label}>
+          {c.label} · {c.ok ? "临时测试通过" : c.error} {c.steps?.join(" · ")}
+        </p>
+      ))}
+    </div>
   );
 }
