@@ -69,14 +69,23 @@ def _paths(path):
     return {"audio": path, "lrc": path.with_suffix(".lrc")}
 
 
-def check(source, backup, record, required):
+def check(source, backup, record, required, *, action, values):
     """只读检查真实路径、首份备份、写权限与临时空间。"""
     current = pair(source)
     require(current["audio"], "NAS 原件缺失")
-    require(
-        not current["lrc"] or os.access(source.with_suffix(".lrc"), os.W_OK),
-        "NAS 歌词不可写",
-    )
+    # 与 _stage 的 UTF-8 编码和切换时的摘要判断一致。备份只需读取原歌词。
+    target_lrc = current["lrc"]
+    if action == "restore":
+        target_lrc = record["first"]["lrc"]
+    elif "lyrics" in values:
+        target_lrc = hashlib.sha1(
+            values["lyrics"].encode(), usedforsecurity=False
+        ).hexdigest()
+    if current["lrc"] and current["lrc"] != target_lrc:
+        require(
+            os.access(source.with_suffix(".lrc"), os.W_OK),
+            "本次需要替换或移除同名 LRC，但 NAS 歌词不可写",
+        )
     require(backup.resolve() == backup, "备份路径包含链接")
     parent = backup.parent
     while not parent.exists():

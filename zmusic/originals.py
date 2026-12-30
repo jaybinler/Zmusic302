@@ -169,7 +169,12 @@ def _prepare(service, cmd, *, staged=False):
     cfg = service.library.rt.cfg
     prefix, remote = _mapping(cfg, info, rel, stamp, record)
     current = original_store.check(
-        source, backup, record, None if staged else row["bytes"]
+        source,
+        backup,
+        record,
+        None if staged else row["bytes"],
+        action=cmd.action,
+        values=values,
     )
     if current["lrc"] or "lyrics" in values or (record and record["first"]["lrc"]):
         require(

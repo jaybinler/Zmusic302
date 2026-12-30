@@ -1,6 +1,7 @@
 """仅使用临时目录和模拟云端，覆盖 NAS 切换、复用与补偿。"""
 
 import asyncio
+import os
 from unittest.mock import AsyncMock
 
 import pytest
@@ -48,11 +49,24 @@ def _confirm(service, cmd):
     return cmd.model_copy(update={"ticket": result["ticket"]})
 
 
-def test_write_reuse_restore(setup_track):
+def _readonly_lrc(monkeypatch, side):
+    access = os.access
+
+    def permitted(path, mode, **kwargs):
+        if path == side and mode & os.W_OK:
+            return False
+        return access(path, mode, **kwargs)
+
+    monkeypatch.setattr(os, "access", permitted)
+
+
+def test_write_reuse_restore(setup_track, monkeypatch):
     service, db, source, out, _cloud = setup_track
     first = source.read_bytes()
     side = source.with_suffix(".lrc")
     side.write_bytes(b"original")
+    _readonly_lrc(monkeypatch, side)
+    before = side.stat()
     backup = out / source.name
     command = _confirm(service, _cmd(service))
     assert not list(out.iterdir()) and not (out.parent / "originals.db").exists()
@@ -72,6 +86,9 @@ def test_write_reuse_restore(setup_track):
     assert backup.stat().st_mtime_ns == stamp
     originals.execute(service, _confirm(service, _cmd(service, "restore")), "admin")
     assert source.read_bytes() == backup.read_bytes() == first
+    assert side.read_bytes() == b"original"
+    assert side.stat().st_ino == before.st_ino
+    assert side.stat().st_mtime_ns == before.st_mtime_ns
 
 
 @pytest.mark.parametrize(
@@ -112,6 +129,42 @@ def test_refuse_conflict(setup_track, mode, monkeypatch):
     with pytest.raises(Failure):
         originals.execute(service, cmd, "admin")
     assert source.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    "action,values,first,blocked",
+    [
+        ("write", {"lyrics": "原歌词"}, None, False),
+        ("write", {"lyrics": "新歌词"}, None, True),
+        ("restore", {}, "旧歌词", True),
+        ("restore", {}, None, True),
+    ],
+)
+def test_readonly_lrc_changes(setup_track, monkeypatch, action, values, first, blocked):
+    _, _, source, out, _ = setup_track
+    side = source.with_suffix(".lrc")
+    side.write_bytes("原歌词".encode())
+    _readonly_lrc(monkeypatch, side)
+    backup = out / source.name
+    record = None
+    if action == "restore":
+        backup.write_bytes(source.read_bytes())
+        if first:
+            backup.with_suffix(".lrc").write_bytes(first.encode())
+        record = {
+            "first": original_store.pair(backup),
+            "current": original_store.pair(source),
+        }
+    if blocked:
+        with pytest.raises(Failure, match="NAS 歌词不可写"):
+            original_store.check(
+                source, backup, record, 0, action=action, values=values
+            )
+    else:
+        assert original_store.check(
+            source, backup, record, 0, action=action, values=values
+        ) == original_store.pair(source)
+    assert side.read_bytes() == "原歌词".encode()
 
 
 @pytest.mark.parametrize("fail", [True, False])
