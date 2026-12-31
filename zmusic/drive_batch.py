@@ -121,7 +121,9 @@ class _Group:
                 t.local()
                 await t.verify(self.new[t], t.backups, cache)
                 for k, (temp, parent, size) in self.files[t].items():
-                    item = await drive_check._lookup(self.client, cache, str(temp))
+                    item = await drive_check._lookup(
+                        self.client, cache, str(temp), t.staged[k]
+                    )
                     self.files[t][k] = t.confirm_stage(k, temp, parent, size, item)
             except _ERRORS as exc:
                 await self.fail(t, exc)
@@ -144,9 +146,15 @@ class _Group:
                 await t.verify(self.new[t], t.backups, cache)
                 temp, item = self.files[t][k]
                 require(
-                    await drive_check._lookup(self.client, cache, str(temp)) == item,
+                    await drive_check._lookup(self.client, cache, str(temp), item)
+                    == item,
                     "临时文件变化",
                 )
+                if mode != "install":
+                    require(
+                        await drive_check._lookup(self.client, cache, str(path)) == old,
+                        "115 切换前原件变化",
+                    )
                 if mode == "backup":
                     dst = t.saved[k]
                     parent = await drive_recovery.directory(
@@ -259,6 +267,10 @@ class _Group:
             for mode in ("backup", "retire", "install"):
                 await self.change(k, mode)
         await self.finish()
+        for t, track in self.tasks.items():
+            state, msg = self.results[track]
+            if state == "done" and t.state.get("skippedYear"):
+                self.results[track] = (state, msg + " · 部分字段已写入，保留原年份")
 
 
 async def _sync(rt, db, deferred, results, running):

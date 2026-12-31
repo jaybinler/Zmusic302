@@ -392,8 +392,11 @@ export function Library({
   }, [scope, data?.scope, tab, target]);
   const current = useRef(scope);
   current.current = scope;
+  const [writePreview, setWritePreview] = useState(false);
   function open(view: string, id = 0, value = "") {
     if (current.current !== scope) return;
+    setWritePreview(view === "整理预览");
+    if (view === "整理预览") view = "validation";
     focus(id);
     reviewSong("");
     origin(0);
@@ -1030,6 +1033,7 @@ export function Library({
       )}
       {tab === "validation" && (
         <ValidationCenter
+          writePreview={writePreview}
           openJob={(id) => open("writeJob", id)}
           key={scope + ":" + target + ":" + entry}
           saved={account.state === "ready" ? account.version : ""}

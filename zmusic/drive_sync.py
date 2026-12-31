@@ -16,7 +16,7 @@ from .drive_recovery import directory, discard, lookup, reverse, transfer
 from .settings import Failure, sync_enabled
 from .storage import digest
 
-UA = "ZMusic302/0.4.40"
+UA = "ZMusic302/0.4.41"
 
 
 def preview(plan, remote, values):
@@ -130,7 +130,7 @@ def _invalidate(rt, path):
     store = getattr(rt, "store", None)
     if store:
         with closing(sqlite3.connect(store.path, timeout=2)) as db, db:
-            db.execute("DELETE FROM files WHERE path=?", (str(path),))
+            db.execute("DELETE FROM files WHERE path=? COLLATE NOCASE", (str(path),))
 
 
 class _Task:
@@ -147,7 +147,8 @@ class _Task:
         self.target = dict(self.state["current"])
         self.old = self.state["cloud"]
         require(
-            self.old == plan["cloud"] and self.state["relative"] == plan["relative"],
+            self.old == plan["cloud"]
+            and self.state["relative"].casefold() == plan["relative"].casefold(),
             "登记状态变化",
         )
         self.files = original_store._paths(source)
@@ -159,6 +160,12 @@ class _Task:
             k: PurePosixPath("/music_bak", plan["backup"]).with_suffix(p.suffix)
             for k, p in self.files.items()
         }
+        for k, name in self.state.get("cloudNames", {}).items():
+            require(
+                k in self.paths and name.casefold() == self.paths[k].name.casefold(),
+                "115 登记名称变化",
+            )
+            self.paths[k] = self.paths[k].with_name(name)
         self.staged = self.state.setdefault("staged", {})
         self.backups = dict(self.state.get("backups", {}))
         self.synced = dict(self.state.get("synced", {}))
@@ -202,12 +209,19 @@ class _Task:
             cache = {}
         for k, path in self.paths.items():
             require(
-                await drive_check._lookup(self.client, cache, str(path)) == remote[k]
-                and await drive_check._lookup(self.client, cache, str(self.saved[k]))
+                await drive_check._lookup(self.client, cache, str(path), remote[k])
+                == remote[k]
+                and await drive_check._lookup(
+                    self.client, cache, str(self.saved[k]), backups.get(k)
+                )
                 == backups.get(k),
                 "115 原件或备份变化",
             )
 
+            if remote[k] and not self.steps and not self.state.get("switching"):
+                name = cache["spelling", str(path)]
+                self.paths[k] = path.with_name(name)
+                self.state.setdefault("cloudNames", {})[k] = name
         if self.state["current"]["lrc"]:
             drive_check.check_lyrics(cache, self.paths["audio"])
         return cache
@@ -224,7 +238,7 @@ class _Task:
             k, {"name": "z302-new-" + secrets.token_hex(16) + file.suffix}
         )
         temp = path.with_name(entry["name"])
-        item = await drive_check._lookup(self.client, cache, str(temp))
+        item = await drive_check._lookup(self.client, cache, str(temp), entry)
         require(retry or not item, "临时名意外占用")
         if not item:
             require(not entry.get("id"), "已登记的临时文件消失")
@@ -233,7 +247,7 @@ class _Task:
             self.log("115 上传回读 · " + k)
             if not grouped:
                 await asyncio.sleep(0.7)
-                item = await lookup(self.client, temp)
+                item = await lookup(self.client, temp, entry)
         if grouped:
             return temp, parent, size
         return self.confirm_stage(k, temp, parent, size, item)
@@ -283,7 +297,7 @@ class _Task:
             old = new[k]
             cache = await self.verify(new, self.backups)
             require(
-                await drive_check._lookup(self.client, cache, str(temp)) == item,
+                await drive_check._lookup(self.client, cache, str(temp), item) == item,
                 "临时文件变化",
             )
             self.local()

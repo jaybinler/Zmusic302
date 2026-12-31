@@ -59,7 +59,8 @@ def reconnect(service, scope):
         if state.get("nasCleared"):
             index.cleared.add(key)
         index.registered[key] = state.get("status", "已备份")
-        file = index.files.get(state["relative"])
+        hits = index.by_name.get(state["relative"].casefold(), [])
+        file = hits[0] if len(hits) == 1 else None
         if file and state["identity"] not in file.origins:
             prefix = state["prefix"]
             label = dict(index.rules).get(prefix)
@@ -68,19 +69,25 @@ def reconnect(service, scope):
                 index.matches[state["identity"]].append(file)
 
 
-def _mapping(cfg, info, relative, stamp, record):
+def _mapping(cfg, info, relative, stamp, record, aliases=()):
+    require(len(aliases) <= 1, "来源目录大小写映射不唯一")
     candidates = []
     for m in cfg.mappings:
         for prefix, _ in m.sources():
-            if digest(prefix + "/" + relative, str(stamp[2])) == info["identity"] or (
-                record
-                and record["identity"] == info["identity"]
-                and record["prefix"] == prefix
+            if (
+                prefix in aliases
+                or digest(prefix + "/" + relative, str(stamp[2])) == info["identity"]
+                or (
+                    record
+                    and record["identity"] == info["identity"]
+                    and record["prefix"] == prefix
+                )
             ):
                 candidates.append((prefix, m.remote_115_dir))
     if not candidates:
         require(
-            info["identity"]
+            any(p in ("", "/") for p in aliases)
+            or info["identity"]
             in {digest(relative, str(stamp[2])), digest("/" + relative, str(stamp[2]))}
             or record
             and record["prefix"] in ("", "/")
@@ -91,7 +98,10 @@ def _mapping(cfg, info, relative, stamp, record):
             record["prefix"]
             if record
             else (
-                "/" if digest("/" + relative, str(stamp[2])) == info["identity"] else ""
+                "/"
+                if "/" in aliases
+                or digest("/" + relative, str(stamp[2])) == info["identity"]
+                else ""
             )
         )
         candidates = [
@@ -156,9 +166,15 @@ def _locate(service, cmd):
     row, values = writeback._preview(info, index, index.root, cmd.session)
     require(row.get("path"), "缺少可核验的 NAS 原件，请重新扫描")
     if cmd.action == "write":
+        if not values or not row.get("token"):
+            blocked = [c["field"] for c in row["changes"] if c["review"]]
+            reason = (
+                "待复核字段 · " + ", ".join(blocked) if blocked else "当前无可写变更"
+            )
+            raise Failure(409, reason + "，请重新预览")
         require(
-            cmd.token and cmd.token == row.get("token") and values,
-            "标签变更或存在冲突，请重新预览",
+            cmd.token and cmd.token == row["token"],
+            "文件属性、资料或待写标签与原预览不一致，请重新预览",
         )
     else:
         values = {}
@@ -175,7 +191,8 @@ def _locate(service, cmd):
     parts("/" + backup_rel)
     backup = base / backup_rel
     require(
-        backup.is_relative_to(base) and backup.suffix == source.suffix,
+        backup.is_relative_to(base)
+        and backup.suffix.casefold() == source.suffix.casefold(),
         "首份备份路径异常",
     )
     return _Selection(
@@ -215,11 +232,11 @@ def _prepare(service, cmd, *, staged=False, resume=None):
     rel = row["path"]
     writable = selected.writable
     backup_rel = record["backup"] if record else rel
-    if record and record["relative"] != rel:
+    if record and record["relative"].casefold() != rel.casefold():
         previous = writable / record["relative"]
         require(
             not os.path.lexists(previous)
-            and not os.path.lexists(previous.with_suffix(".lrc")),
+            and not os.path.lexists(original_store.sidecar(previous)),
             "旧路径仍有文件，需人工复核",
         )
     require(
@@ -234,7 +251,9 @@ def _prepare(service, cmd, *, staged=False, resume=None):
         "路径已关联其他曲目",
     )
     cfg = service.library.rt.cfg
-    prefix, remote = _mapping(cfg, info, rel, stamp, record)
+    prefix, remote = _mapping(
+        cfg, info, rel, stamp, record, index.aliases.get(info["identity"], ())
+    )
     current = original_store.check(
         source,
         backup,
@@ -254,7 +273,10 @@ def _prepare(service, cmd, *, staged=False, resume=None):
             "多个音频共用同名歌词，需人工复核",
         )
     if sync:
-        require(not record or record["relative"] == rel, "路径变化，请先复核云端关联")
+        require(
+            not record or record["relative"].casefold() == rel.casefold(),
+            "路径变化，请先复核云端关联",
+        )
         require(
             not (
                 record
@@ -274,6 +296,9 @@ def _prepare(service, cmd, *, staged=False, resume=None):
         {
             "scope": cmd.scope,
             "sync": sync,
+            "skippedYear": bool(row.get("skippedYear"))
+            if cmd.action == "write"
+            else bool(cmd.action == "sync" and record and record.get("skippedYear")),
             "checkLyrics": sync and bool(current["lrc"] or "lyrics" in values),
             "action": cmd.action,
             "relative": rel,
@@ -282,7 +307,7 @@ def _prepare(service, cmd, *, staged=False, resume=None):
                 k: p.stat().st_size if p.exists() else None
                 for k, p in (
                     ("audio", backup if has_backup else source),
-                    ("lrc", (backup if has_backup else source).with_suffix(".lrc")),
+                    ("lrc", original_store.sidecar(backup if has_backup else source)),
                 )
             },
             "identity": info["identity"],
@@ -330,6 +355,7 @@ def _remote(service, plan):
                 record.get("backups"),
                 Path(plan["backup"]),
                 plan["checkLyrics"],
+                record.get("cloud"),
             )
 
     try:
@@ -482,6 +508,8 @@ def execute(
                 + " · "
                 + outcome
             )
+        if plan["skippedYear"]:
+            result["message"] += " · 部分字段已写入，保留原年份"
         return result
     except Failure:
         raise

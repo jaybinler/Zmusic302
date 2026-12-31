@@ -78,6 +78,14 @@ def retry(db, job, settings):
     )
 
 
+def _partial(db, job, *, attached=False):
+    table = "wr.entries" if attached else "entries"
+    return db.execute(
+        f"SELECT count(*) FROM {table} WHERE job=? AND state='done' AND detail LIKE '%部分字段已写入%'",
+        (job,),
+    ).fetchone()[0]
+
+
 def progress(db, job):
     """只返回目录批次数和已结束批次数，隐藏真实目录。"""
     total, finished = db.execute(
@@ -91,6 +99,7 @@ def progress(db, job):
         "SELECT requests FROM directory_stats WHERE job=?", (job,)
     ).fetchone()
     return {
+        "partial": _partial(db, job),
         "parts": total,
         "finishedParts": finished,
         "apiRequests": row[0] if row else 0,
@@ -163,7 +172,12 @@ def summary(db, item):
         )
     )
     counts.pop("skipped", None)
-    item.update(target=target, skipped=skipped, counts=counts)
+    item.update(
+        partial=_partial(db, item["id"], attached=True),
+        target=target,
+        skipped=skipped,
+        counts=counts,
+    )
     if (
         item["state"] == "paused"
         and db.execute(

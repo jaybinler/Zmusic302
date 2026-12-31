@@ -39,7 +39,12 @@ function Details({ row: r }: { row: Row }) {
             {c.old || "空"} → {c.target || "空"}
           </span>
           <small>
-            {c.review ? "待复核" : "建议"} · {c.source} · {c.reason}
+            {r.skippedYear && c.field === "year"
+              ? "跳过年份"
+              : c.review
+                ? "待复核"
+                : "建议"}{" "}
+            · {c.source} · {c.reason}
           </small>
         </div>
       ))}
@@ -153,6 +158,7 @@ export function WriteTable({
                 <td>{capacity(r.size)}</td>
                 <td>
                   <span className={"wr-tone " + tone(r)}>{r.status}</span>
+                  {r.skippedYear && <small>保留原年份</small>}
                 </td>
                 <td>{total ? total + " 项" : "—"}</td>
               </tr>

@@ -43,9 +43,9 @@ async def directory(client, path, create=False, *, cache=None):
     return parent
 
 
-async def lookup(client, path):
+async def lookup(client, path, expected=None):
     """始终从根目录重新解析正式路径。"""
-    return await drive_check._lookup(client, {}, str(path))
+    return await drive_check._lookup(client, {}, str(path), expected)
 
 
 async def transfer(client, src, dst, item, parent):
@@ -63,7 +63,10 @@ async def transfer(client, src, dst, item, parent):
         require(parent == item["parent"], "115 父目录变化")
         await _post(client, "batch_rename", {f"files_new_name[{item['id']}]": dst.name})
     else:
-        require(src.name == dst.name and parent != item["parent"], "115 备份路径不匹配")
+        require(
+            src.name.casefold() == dst.name.casefold() and parent != item["parent"],
+            "115 备份路径不匹配",
+        )
         await _post(client, "move", {"pid": parent, "fid[0]": item["id"]})
     expected = {**item, "parent": parent}
     cache = {}
@@ -90,16 +93,20 @@ async def reverse(client, steps):
         require(len(matches) == 1, "回退对象不明确")
         actual = dst.with_name(matches[0]["n"])
         require(
-            actual == dst
+            actual.name.casefold() == dst.name.casefold()
             or re.fullmatch(
                 re.escape(dst.stem) + r" ?\([0-9]+\)" + re.escape(dst.suffix),
                 actual.name,
+                re.IGNORECASE | re.ASCII,
             ),
             "对象被外部改名，停止回退",
         )
         expected = {**item, "parent": parent}
         require(await lookup(client, actual) == expected, "回退对象变化")
-        if actual.name != src.name and actual.parent != src.parent:
+        if (
+            actual.name.casefold() != src.name.casefold()
+            and actual.parent != src.parent
+        ):
             intermediate = src.with_name(actual.name)
             expected = await transfer(
                 client, actual, intermediate, expected, item["parent"]

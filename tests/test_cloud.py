@@ -11,7 +11,7 @@ from zmusic.settings import Failure, load
 
 
 @pytest.mark.parametrize("case,expected", [
-    ("ok", None), ("wrong_size", "file_mismatch"), ("duplicate", "ambiguous"),
+    ("case", None), ("ok", None), ("wrong_size", "file_mismatch"), ("duplicate", "ambiguous"),
     ("redirect", "provider_response"), ("cookie", "cookie_field"),
     ("denied", "authorization_unavailable"), ("wrong_id", "signed_file_mismatch"),
     ("missing", "not_found"), ("moved", "directory_changed"),
@@ -23,7 +23,7 @@ def test_cloud(case, expected, tmp_path, monkeypatch):
     key.write_text("fake-token")
     cfg.tgtodrive.token_file = str(key)
     cookie = "UID=123_A; CID=demo; SEID=fake"
-    name = "示例.mp3"
+    name = "Even If We Did.MP3" if case == "case" else "示例.mp3"
     signed = "https://cdn.example.org/song?sig=test"
     calls = []
 
@@ -64,14 +64,14 @@ def test_cloud(case, expected, tmp_path, monkeypatch):
         # Stub only the server RSA block. Exercise the real reversed-view XOR in rsa_decrypt.
         assert data == b"synthetic"
         records = {"24" if case == "wrong_id" else "23": {
-            "file_name": name, "pick_code": "abc", "file_size": 123, "url": {"url": signed}}}
+            "file_name": name.lower() if case == "case" else name, "pick_code": "abc", "file_size": 123, "url": {"url": signed}}}
         raw = b"not json" if case == "malformed" else json.dumps(records).encode()
         seed = bytes(range(16))
         reversed_payload = p115cipher.xor(raw, p115cipher.RSA_KEY)[::-1]
         return seed + p115cipher.xor(reversed_payload, p115cipher.rsa_gen_key(seed, 12))
 
     monkeypatch.setattr(p115cipher, "rsa_decrypt_with_pubkey", synthetic_block)
-    job = cloud.resolve(cfg, ("音乐", name), 124 if case == "wrong_size" else 123,
+    job = cloud.resolve(cfg, ("音乐", name.upper() if case == "case" else name), 124 if case == "wrong_size" else 123,
                         "Player", httpx.MockTransport(server))
     if expected:
         with pytest.raises(Failure) as err:

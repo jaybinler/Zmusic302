@@ -93,20 +93,30 @@ def _hash(path):
 
 def pair(path):
     """完整读取歌曲与同名歌词，区分缺失与空文件。"""
-    side = path.with_suffix(".lrc")
-    require(
-        not any(
-            p.name.casefold() in (side.name.casefold(), path.name.casefold())
-            and p.name not in (side.name, path.name)
-            for p in path.parent.iterdir()
-        ),
-        "音频或歌词大小写冲突",
-    )
+    side = sidecar(path)
     return {"audio": _hash(path), "lrc": _hash(side)}
 
 
+def sidecar(path):
+    """解析本地真实歌词名，拒绝重复音频、重复歌词或目录占用。"""
+    side = path.with_suffix(".lrc")
+    if not path.parent.exists():
+        return side
+    matches = []
+    for candidate in path.parent.iterdir():
+        if candidate.name.casefold() == path.name.casefold():
+            require(candidate.name == path.name, "NAS 同名音频或大小写冲突")
+        if candidate.name.casefold() == side.name.casefold():
+            require(
+                not candidate.is_symlink() and candidate.is_file(), "独立歌词类型冲突"
+            )
+            matches.append(candidate)
+    require(len(matches) <= 1, "NAS 独立歌词重名，需人工复核")
+    return matches[0] if matches else side
+
+
 def _paths(path):
-    return {"audio": path, "lrc": path.with_suffix(".lrc")}
+    return {"audio": path, "lrc": sidecar(path)}
 
 
 def check(source, backup, record, required, *, action, values):
@@ -124,7 +134,7 @@ def check(source, backup, record, required, *, action, values):
         ).hexdigest()
     if current["lrc"] and current["lrc"] != target_lrc:
         require(
-            os.access(source.with_suffix(".lrc"), os.W_OK),
+            os.access(sidecar(source), os.W_OK),
             "本次需要替换或移除同名 LRC，但 NAS 歌词不可写",
         )
     require(backup.resolve() == backup, "备份路径包含链接")
@@ -260,10 +270,10 @@ def _replace(src, dst, prior, expected):
     require(_hash(src) == expected, "待切换文件缺失或内容变化")
     require(_hash(dst) == prior, "切换时原件发生变化")
     if expected is None:
-        require(dst.suffix == ".lrc" and prior, "仅允许恢复时移除本次新增的歌词")
+        require(dst.suffix.lower() == ".lrc" and prior, "仅允许恢复时移除本次新增的歌词")
         dst.unlink()
     elif prior is None:
-        require(dst.suffix == ".lrc", "禁止创建缺失的正式音频")
+        require(dst.suffix.lower() == ".lrc", "禁止创建缺失的正式音频")
         with _phase("排他创建 LRC，失败时请复核同名文件"):
             _add_lyrics(src, dst, expected)
     else:
@@ -387,6 +397,7 @@ def execute(path, key, source, backup, plan, values, recheck):
                     "identity": plan["identity"],
                     "current": result,
                     "lastTask": plan.get("task"),
+                    "skippedYear": plan.get("skippedYear", False),
                     "activeTask": plan.get("task"),
                     "status": status,
                 },

@@ -48,6 +48,8 @@ class Index:
         self.root = root
         self.rules = rules
         self.files = {}
+        self.by_name = defaultdict(list)
+        self.aliases = {}
         self.matches = defaultdict(list)
         self.folders = set()
         self.skipped = 0
@@ -90,8 +92,40 @@ class Index:
                     self.folders.add(digest(scope, full.rpartition("/")[0]))
                 file = File(path, state, origins)
                 self.files[rel] = file
+                self.by_name[rel.casefold()].append(file)
                 for identity in origins:
                     self.matches[identity].append(file)
+
+    def bind(self, db, scope):
+        """按分区及原身份绑定忽略大小写的联合摘要，旧库无摘要时沿用原索引。"""
+        if (
+            not self.files
+            or not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='track_case_keys'"
+            ).fetchone()
+        ):
+            return
+        keys = defaultdict(list)
+        for identity, folded in db.execute(
+            """SELECT t.identity,k.folded FROM tracks t
+            JOIN track_case_keys k ON k.track=t.id AND k.identity=t.identity WHERE t.scope=?""",
+            (scope,),
+        ):
+            keys[folded].append(identity)
+        if not keys:
+            return
+        for rel, file in self.files.items():
+            for prefix, label in self.rules:
+                full = (prefix.rstrip("/") + "/" if prefix else "") + rel
+                for identity in keys.get(
+                    digest(full.casefold(), str(file.stamp[2])), ()
+                ):
+                    if identity not in file.origins:
+                        self.aliases.setdefault(identity, set()).add(prefix)
+                        file.origins[identity] = label
+                        self.matches[identity].append(file)
+                    elif identity in self.aliases:
+                        self.aliases[identity].add(prefix)
 
     def related(self, identity):
         """包含跨前缀别名，供数据库检查同一文件是否关联多条曲目。"""
@@ -128,10 +162,15 @@ class Index:
             return {"reason": "不支持的文件格式"}
         for prefix, label in self.rules:
             head = prefix.rstrip("/") + "/" if prefix else ""
-            if not path.startswith(head) or (not prefix and path.startswith("/")):
+            if path[: len(head)].casefold() != head.casefold() or (
+                not prefix and path.startswith("/")
+            ):
                 continue
             rel = path[len(head) :]
-            file = self.files.get(rel)
+            hits = self.by_name.get(rel.casefold(), [])
+            if len(hits) > 1:
+                return {"reason": "NAS 存在多个同名文件，需人工复核"}
+            file = hits[0] if hits else None
             if prefix == "/" and not file:
                 return {"reason": "上游路径未命中已启用映射，请核对来源根目录"}
             info = {"origin": label, "relative": rel, "expected": size}

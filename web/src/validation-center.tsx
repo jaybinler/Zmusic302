@@ -14,6 +14,7 @@ type History = {
 };
 
 export function ValidationCenter({
+  writePreview,
   saved,
   scope,
   fields,
@@ -24,6 +25,7 @@ export function ValidationCenter({
   leaveInvestigation,
   children,
 }: {
+  writePreview?: boolean;
   saved: string;
   scope: string;
   fields: Record<string, string>;
@@ -35,7 +37,13 @@ export function ValidationCenter({
   openBatch: (id: number) => void;
 }) {
   const [view, setView] = useState(
-    investigate || !scope ? "资料调查" : seed ? "样本验证" : "全库评估",
+    writePreview
+      ? "原文件整理"
+      : investigate || !scope
+        ? "资料调查"
+        : seed
+          ? "样本验证"
+          : "全库评估",
   );
   const samples = view === "样本验证";
   const [visited, markVisited] = useState(investigate || !scope);

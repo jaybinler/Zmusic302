@@ -110,7 +110,7 @@ def _short(key, value):
 
 
 def plan(old, conflicts, confirmed, locked, evidence):
-    """返回展示差异和仅供服务器使用的写入值。任一字段有歧义时整曲暂停。"""
+    """返回展示差异和仅供服务器使用的写入值。年份风险单独跳过，其他歧义仍暂停整曲。"""
     rows, changes = [], {}
     foreign = any(
         _FOREIGN.search(str(old.get(k, "")))
@@ -171,4 +171,6 @@ def plan(old, conflicts, confirmed, locked, evidence):
                 else "原标签",
             }
         )
-    return rows, {} if any(r["review"] for r in rows) else changes
+    return rows, {} if any(
+        r["review"] and r["field"] != "year" for r in rows
+    ) else changes

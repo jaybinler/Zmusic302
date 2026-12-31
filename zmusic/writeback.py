@@ -13,7 +13,7 @@ from typing import Literal
 import httpx
 from pydantic import Field
 
-from . import copy_tags, overlay_store, source_match, write_plan
+from . import copy_tags, id3_dates, overlay_store, source_match, write_plan
 from .copy_check import MEDIA_ERRORS, step
 from .settings import Failure, Model, sync_enabled
 from .storage import digest
@@ -89,6 +89,9 @@ def _snapshot(path, scope, after, tid, index):
         sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)
     ) as db:
         db.row_factory = sqlite3.Row
+        if not after and not tid and not getattr(index, "bound", False):
+            index.bind(db, scope)
+            index.bound = True
         return _collect(db, scope, after, tid, index)
 
 
@@ -203,12 +206,29 @@ def _preview(info, index, root, session):
     changes, values = write_plan.plan(
         old, multiple, info["values"], info["locked"], info["detail"]
     )
+    if path and path.suffix.lower() == ".mp3" and "year" in values:
+        try:
+            dates = id3_dates.inspect(path)
+            if not dates.can_replace():
+                values.pop("year")
+                for change in changes:
+                    if change["field"] == "year":
+                        change.update(
+                            review=True, reason="保留原日期 · " + dates.describe()
+                        )
+        except (*MEDIA_ERRORS, Failure, RuntimeError):
+            row.update(
+                status="待复核", reason="无法安全核对原始 ID3 日期", changes=changes
+            )
+            return row, {}
     row.update(changes=changes, status="仅名称建议" if row.get("names") else "无变化")
     if not path:
         row["status"] = "仅资料库快照" if old else "缺少原曲快照"
-    elif any(c["review"] for c in changes):
+    elif any(c["review"] for c in changes) and not values:
         row["status"] = "待复核"
     elif values:
+        if any(c["field"] == "year" and c["review"] for c in changes):
+            row["skippedYear"] = True
         row.update(
             status="待整理",
             bytes=stamp[2]

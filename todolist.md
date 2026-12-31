@@ -2,9 +2,16 @@
 
 更新于 2026-12-31 · 历史基线 [v0.3.5 / d6c86fb](https://github.com/jaybinler/Zmusic302/commit/d6c86fbd81a9b316d60abac7a3b9213aa2420bf8) · [后续版本路线](#后续版本路线) · [v0.2.3 开发与验收](#v023-开发与验收) · [部署与回滚说明](README.md)
 
-**当前状态**　v0.4.40 已合并本地 v0.4.39 的冷却及中断恢复改动，待发布及 NAS 生产曲库验收。v0.4.38 已部署，用户反馈批量写入受限。v0.4.37 已[发布镜像](https://github.com/jaybinler/Zmusic302/actions/runs/52707409411)，用户确认《Happy Loving》正式写入和 115 同步成功。v0.4.36 已[发布镜像](https://github.com/jaybinler/Zmusic302/actions/runs/52700448543)。v0.4.35 已[发布镜像](https://github.com/jaybinler/Zmusic302/actions/runs/52674285246)，用户确认《牛仔很忙》首次 115 正式同步通过实机验收。v0.4.34.2 已[发布镜像](https://github.com/jaybinler/Zmusic302/actions/runs/52666618329)，极空间第 5 首《牛仔很忙》单曲写入、重复整理、首次原件恢复及恢复后再次写入均已通过实机验收。v0.4.34.1 修复只读歌词阻断纯标签写入的问题。v0.4.34 已完成本地开发及 115 独立目录移动实测，NAS 单曲实测结果见 v0.4.34.2。v0.4.33 本地调用 NAS TgtoDrive 已通过真实 115 文件及文件夹往返改名验证，待发布。v0.4.32 已[发布镜像](https://github.com/jaybinler/Zmusic302/actions/runs/52481075665)，NAS 已生成第 2 首副本。v0.4.31 已部署到 NAS。v0.4.30 已[发布镜像](https://github.com/jaybinler/Zmusic302/actions/runs/52456221722)。v0.4.29 已[发布镜像](https://github.com/jaybinler/Zmusic302/actions/runs/52440487554)。v0.4.28 已推送。v0.4.27 已推送并收到部署后扫描日志。v0.4.26 已修复原曲乱码阻断封面共享的问题。v0.4.25 已[发布镜像](https://github.com/jaybinler/Zmusic302/actions/runs/52247419060)。v0.4.23 的改动已并入 v0.4.24。v0.4.22、v0.4.21 已通过 GitHub Actions 并发布 GHCR。v0.4.19 已发布，用户验证任务 2 的固定 50 首联合回放为 39/120 项，14 首全部有候选、7 首部分有候选、29 首无候选，写入 0 项。
+**当前状态**　v0.4.41 本地开发，待发布及 NAS 验收。v0.4.40 已部署，用户确认任务 #4 重试 47 首成功 42 首，失败 5 首。v0.4.38 已部署，用户反馈批量写入受限。v0.4.37 已[发布镜像](https://github.com/jaybinler/Zmusic302/actions/runs/52707409411)，用户确认《Happy Loving》正式写入和 115 同步成功。v0.4.36 已[发布镜像](https://github.com/jaybinler/Zmusic302/actions/runs/52700448543)。v0.4.35 已[发布镜像](https://github.com/jaybinler/Zmusic302/actions/runs/52674285246)，用户确认《牛仔很忙》首次 115 正式同步通过实机验收。v0.4.34.2 已[发布镜像](https://github.com/jaybinler/Zmusic302/actions/runs/52666618329)，极空间第 5 首《牛仔很忙》单曲写入、重复整理、首次原件恢复及恢复后再次写入均已通过实机验收。v0.4.34.1 修复只读歌词阻断纯标签写入的问题。v0.4.34 已完成本地开发及 115 独立目录移动实测，NAS 单曲实测结果见 v0.4.34.2。v0.4.33 本地调用 NAS TgtoDrive 已通过真实 115 文件及文件夹往返改名验证，待发布。v0.4.32 已[发布镜像](https://github.com/jaybinler/Zmusic302/actions/runs/52481075665)，NAS 已生成第 2 首副本。v0.4.31 已部署到 NAS。v0.4.30 已[发布镜像](https://github.com/jaybinler/Zmusic302/actions/runs/52456221722)。v0.4.29 已[发布镜像](https://github.com/jaybinler/Zmusic302/actions/runs/52440487554)。v0.4.28 已推送。v0.4.27 已推送并收到部署后扫描日志。v0.4.26 已修复原曲乱码阻断封面共享的问题。v0.4.25 已[发布镜像](https://github.com/jaybinler/Zmusic302/actions/runs/52247419060)。v0.4.23 的改动已并入 v0.4.24。v0.4.22、v0.4.21 已通过 GitHub Actions 并发布 GHCR。v0.4.19 已发布，用户验证任务 2 的固定 50 首联合回放为 39/120 项，14 首全部有候选、7 首部分有候选、29 首无候选，写入 0 项。
 
 **项目定位**　[原文件整理与资料库写回](#原文件整理与资料库写回)以 NAS 本地音乐为整理来源，双端备份原件，将校验后的本地文件同步到 115。支持只读扫描、双端预检和显式启用的 NAS 单曲与批量写入恢复。支持显式启用的 115 单曲正式同步，默认关闭。
+
+## v0.4.41 · 文件大小写匹配与年份保护
+
+- [x] NAS 索引、独立歌词、115 目录、音频、暂存、备份、恢复及播放匹配忽略大小写。保持首份备份、文件身份和内容核验，禁止歧义覆盖。
+- [x] 风险年份独立跳过。预览、确认和任务记录提示部分写入。旧预览失效后提供重新预览入口。
+- [ ] NAS 验收时保留任务 #4 和现场，重试失败项。核对 Adult Crap、Aubrey、Even If We Did 的暂存复用、正式文件名、首份备份及分段验证，确认原有 42 首不重写。
+- [ ] 重新预览《很爱》和《我很好,那么你呢？》。核验原始日期保留、其他确认字段回读及预览失效原因。没有其他可写字段时应留待复核。
 
 ## v0.4.40 · 115 目录级批量同步
 

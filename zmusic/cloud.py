@@ -143,8 +143,10 @@ async def _find(client, parent, name, file):
                     raise Failure(409, "ambiguous")
                 matches[key] = row
                 continue
-            if row["n"] != name or ("fid" in row) != file:
+            if row["n"].casefold() != name.casefold():
                 continue
+            if ("fid" in row) != file:
+                raise Failure(409, "ambiguous")
             if match is not None:
                 raise Failure(409, "ambiguous")
             if int(row["cid" if file else "pid"]) != parent:
@@ -185,7 +187,8 @@ async def _sign(client, row, size, uid):
     if (
         len(records) != 1
         or not isinstance(entry, dict)
-        or entry.get("file_name") != row["n"]
+        or not isinstance(entry.get("file_name"), str)
+        or entry["file_name"].casefold() != row["n"].casefold()
         or str(entry.get("file_size")) != str(size)
         or entry.get("pick_code") != row["pc"]
     ):
@@ -227,21 +230,29 @@ def _registered_size(store, path, size, uid, row):
         with closing(
             sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True, timeout=0.2)
         ) as db:
+            db.create_collation(
+                "MUSIC_NAME",
+                lambda a, b: (
+                    (a.casefold() > b.casefold()) - (a.casefold() < b.casefold())
+                ),
+            )
             for index in range(1, len(path)):
                 rel = "/".join(path[index:])
-                found = db.execute(
-                    "SELECT state FROM originals WHERE relative=?", (rel,)
-                ).fetchone()
-                if not found:
+                rows = db.execute(
+                    "SELECT state FROM originals WHERE relative=? COLLATE MUSIC_NAME LIMIT 2",
+                    (rel,),
+                ).fetchall()
+                if len(rows) != 1:
                     continue
-                state = json.loads(found[0])
+                state = json.loads(rows[0][0])
                 remote = state["cloud"]
                 audio = remote["audio"]
                 if (
                     not state.get("switching")
                     and size in state.get("previousSizes", [])
                     and remote["account"] == digest(uid)
-                    and remote["root"] == "/" + "/".join(path[:index])
+                    and remote["root"].casefold()
+                    == ("/" + "/".join(path[:index])).casefold()
                     and audio
                     and state["synced"]["audio"] == audio["sha"] == row["sha"].lower()
                     and audio["id"] == str(row["fid"])

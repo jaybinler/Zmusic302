@@ -10,6 +10,7 @@ from contextlib import closing
 from pathlib import Path
 
 from .drive_check import require
+from .original_store import sidecar
 
 
 def _mount(path):
@@ -116,12 +117,12 @@ def report(path, key, source, backup, record, *, probe):
     rows = [
         _describe("专辑目录", source.parent, True),
         _describe("音频", source),
-        _describe("独立歌词", source.with_suffix(".lrc")),
+        _describe("独立歌词", sidecar(source)),
         _describe(
             "备份目录" if parent == backup.parent else "备份上级目录", parent, True
         ),
         _describe("备份音频", backup),
-        _describe("备份歌词", backup.with_suffix(".lrc")),
+        _describe("备份歌词", sidecar(backup)),
     ]
     occupied = any(not r.get("missing") for r in rows[4:])
     state = (

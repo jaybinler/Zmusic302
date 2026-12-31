@@ -71,19 +71,20 @@ async def listing(client, parent):
     raise Failure(409, "115 列表不完整")
 
 
-def unique(rows, name, file=False):
-    """仅接受精确、无重名且类型正确的对象。"""
+def unique(rows, name, file=False, expected=None):
+    """忽略英文大小写。多个候选仅允许凭已登记的文件 ID 唯一定位。"""
     hits = [r for r in rows if r["n"].casefold() == name.casefold()]
     if not hits:
         return None
-    require(
-        len(hits) == 1 and hits[0]["n"] == name and ("fid" in hits[0]) == file,
-        "115 同名、大小写或类型冲突",
-    )
+    label = "文件" if file else "目录"
+    require(all(("fid" in r) == file for r in hits), f"115 文件与目录类型冲突 · {name}")
+    if len(hits) > 1 and file and expected and expected.get("id"):
+        hits = [r for r in hits if str(r["fid"]) == str(expected["id"])]
+    require(len(hits) == 1, f"115 {label}重名或登记身份不唯一 · {name}")
     return hits[0]
 
 
-async def _lookup(client, cache, path):
+async def _lookup(client, cache, path, expected=None):
     parent = 0
     segments = parts(path)
     guard = write_guard.current()
@@ -97,7 +98,7 @@ async def _lookup(client, cache, path):
         if parent not in cache:
             cache[parent] = await listing(client, parent)
         last = pos == len(segments) - 1
-        row = unique(cache[parent], name, last)
+        row = unique(cache[parent], name, last, expected if last else None)
         if not row:
             return None
         if last:
@@ -108,6 +109,7 @@ async def _lookup(client, cache, path):
                 and int(row["s"]) >= 0,
                 "115 原件证据不足",
             )
+            cache["spelling", str(path)] = row["n"]
             return {
                 "id": str(row["fid"]),
                 "pc": row["pc"],
@@ -132,7 +134,7 @@ def check_lyrics(cache, path):
             return
         parent = int(row["cid"])
     for row in cache[parent]:
-        if "fid" not in row or row["n"] == path.name:
+        if "fid" not in row or row["n"].casefold() == path.name.casefold():
             continue
         other = PurePosixPath(row["n"])
         if other.suffix.lower() in {
@@ -155,7 +157,9 @@ def check_lyrics(cache, path):
             )
 
 
-async def inspect(cfg, remote, relative, backups=None, original=None, lyrics=False):
+async def inspect(
+    cfg, remote, relative, backups=None, original=None, lyrics=False, known=None
+):
     """读取音频、歌词和对应备份，账号仅保留摘要。"""
     guard = write_guard.current()
     group = guard.album if guard else None
@@ -176,12 +180,19 @@ async def inspect(cfg, remote, relative, backups=None, original=None, lyrics=Fal
     ) as client:
         result = {"account": digest(uid), "root": remote}
         for key, path in (("audio", relative), ("lrc", relative.with_suffix(".lrc"))):
-            result[key] = await _lookup(client, cache, remote + "/" + path.as_posix())
+            result[key] = await _lookup(
+                client, cache, remote + "/" + path.as_posix(), (known or {}).get(key)
+            )
             saved = original or relative
             if key == "lrc":
                 saved = saved.with_suffix(".lrc")
             require(
-                await _lookup(client, cache, "/music_bak/" + saved.as_posix())
+                await _lookup(
+                    client,
+                    cache,
+                    "/music_bak/" + saved.as_posix(),
+                    (backups or {}).get(key),
+                )
                 == (backups or {}).get(key),
                 "115 备份路径已占用或登记对象变化，需人工复核",
             )

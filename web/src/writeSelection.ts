@@ -7,6 +7,7 @@ type Change = {
   source: string;
 };
 export type Row = {
+  skippedYear?: boolean;
   artist?: string;
   album?: string;
   origin?: string;

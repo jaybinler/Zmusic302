@@ -37,7 +37,9 @@ async def reconcile(task, cache=None):
             and item["id"] == entry["id"]
             and item["size"] == task.files[k].stat().st_size
             and re.fullmatch(
-                "z302-new-[a-f0-9]{32}" + re.escape(path.suffix), entry["name"]
+                "z302-new-[a-f0-9]{32}" + re.escape(path.suffix),
+                entry["name"],
+                re.IGNORECASE | re.ASCII,
             ),
             "临时文件登记不完整",
         )
@@ -58,7 +60,9 @@ async def reconcile(task, cache=None):
                 dst.parent == src.parent
                 and parent == item["parent"]
                 and re.fullmatch(
-                    "z302-old-[a-f0-9]{32}" + re.escape(src.suffix), dst.name
+                    "z302-old-[a-f0-9]{32}" + re.escape(src.suffix),
+                    dst.name,
+                    re.IGNORECASE | re.ASCII,
                 ),
                 "旧版临时路径异常",
             )

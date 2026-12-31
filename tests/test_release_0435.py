@@ -191,11 +191,12 @@ def test_flag_change_invalidates_ticket(disk, monkeypatch):
     assert not list(disk.out.iterdir()) and not disk.uploads
 
 
-def test_backup_lrc(disk):
-    side = disk.file.with_suffix(".lrc")
+@pytest.mark.parametrize("suffix", [".lrc", ".LRC"])
+def test_backup_lrc(disk, suffix):
+    side = disk.file.with_suffix(suffix)
     side.write_bytes(b"old")
     disk.add(1, disk.file.name, disk.file)
-    disk.add(1, side.name, side)
+    disk.add(1, side.name.lower(), side)
     from zmusic.storage import digest
 
     def add(conn):
@@ -215,7 +216,7 @@ def test_backup_lrc(disk):
     assert "双端已同步" in disk.run()
     assert {x["n"] for x in disk.rows[disk.rows[0][1]["cid"]]} == {
         disk.file.name,
-        side.name,
+        side.name.lower(),
     }
     assert side.read_text(encoding="utf8") == "[00:01.00]新歌词"
 

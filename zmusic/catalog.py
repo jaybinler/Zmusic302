@@ -154,6 +154,20 @@ def _put(db, scope, sid, source, value, identity=None, seen=None):
         "path"
     ):
         _index_dir(db, scope, tid, value)
+        path, size = value["path"], value.get("size")
+        if (
+            isinstance(path, str)
+            and type(size) is int
+            and size > 0
+            and digest(path, str(size)) == identity
+        ):
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS track_case_keys(track INTEGER PRIMARY KEY, identity TEXT NOT NULL, folded TEXT NOT NULL)"
+            )
+            db.execute(
+                "INSERT OR REPLACE INTO track_case_keys VALUES(?,?,?)",
+                (tid, identity, digest(path.casefold(), str(size))),
+            )
     if source == "原曲":
         db.execute("DELETE FROM assets WHERE track=?", (tid,))
         if value.get("preview"):

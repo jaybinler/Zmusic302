@@ -12,6 +12,7 @@ const results: Record<string, string> = {
   cancelled: "已取消",
 };
 type Item = {
+  partial?: number;
   id: number;
   state: string;
   counts: Record<string, number>;
@@ -45,7 +46,9 @@ function progress(item: Item) {
             ? done
               ? "部分失败"
               : "全部失败"
-            : "全部成功";
+            : item.partial
+              ? "部分字段已写入"
+              : "全部成功";
   const color: Record<string, string> = {
     已暂停: "#a47300",
     等待执行: "var(--sub)",
@@ -53,6 +56,7 @@ function progress(item: Item) {
     取消中: "var(--sub)",
     执行中: "#3978ce",
     部分失败: "#cc6614",
+    部分字段已写入: "#a47300",
     全部失败: "#cd3946",
     全部成功: "var(--accent)",
   };
@@ -84,6 +88,7 @@ export function WriteSummary({ item }: { item: Item }) {
         创建 {date(item.started)}　已处理 {p.processed} / {p.total} 首
         <small>
           成功 {p.done}　失败 {p.failed}　跳过 {item.skipped}　剩余 {p.left}
+          {!!item.partial && <> · 保留原年份 {item.partial} 首</>}
         </small>
         {item.reason && (
           <small>
@@ -271,6 +276,7 @@ export function WriteDetail({
             <div className="wr-line wr-counts">
               <strong>{p.percent}%</strong>成功 {p.done}　失败 {p.failed}　跳过{" "}
               {job.skipped}　
+              {!!job.partial && <>保留原年份 {job.partial} 首　</>}
               {reviewing
                 ? "待复核 " +
                   reviewing +
@@ -343,9 +349,18 @@ export function WriteDetail({
               <b className={r.state === "failed" ? "wr-alert" : ""}>
                 {job.review && r.state === "pending" && r.detail
                   ? "待复核"
-                  : results[r.state]}
+                  : r.state === "done" && r.detail.includes("部分字段已写入")
+                    ? "部分写入"
+                    : results[r.state]}
               </b>
-              <span>{r.detail}</span>
+              <span>
+                {r.detail}
+                {r.state === "failed" && r.detail.includes("重新预览") && (
+                  <Button variant="ghost" onClick={() => open("整理预览")}>
+                    前往原文件整理重新预览
+                  </Button>
+                )}
+              </span>
             </div>
           ))}
           {!job.total && <p>没有符合条件的曲目</p>}

@@ -28,6 +28,7 @@ type Plan = {
   tracks: number[];
 };
 export type Job = {
+  partial?: number;
   kind: Kind;
   target: Target;
   skipped: number;
@@ -219,6 +220,12 @@ export function WriteConfirm({
       ) : (
         <>
           <p>{summary(rows)}</p>
+          {affected.some((r) => r.skippedYear) && kind === "write" && (
+            <p>
+              其中 {affected.filter((r) => r.skippedYear).length}{" "}
+              首保留原年份，仅写入其他已确认字段。
+            </p>
+          )}
           <strong>
             将处理 {plan.count} 首 · 跳过 {plan.skipped} 首 ·{" "}
             {targets[plan.target]}

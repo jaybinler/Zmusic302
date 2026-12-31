@@ -272,7 +272,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
     const downloaded = page.waitForEvent("download");
     await page.getByRole("button", { name: "导出汇总" }).click();
     expect((await downloaded).suggestedFilename()).toBe(
-      "library-forecast-0.4.40.json",
+      "library-forecast-0.4.41.json",
     );
     await page.screenshot({
       path: info.outputPath("forecast.png"),

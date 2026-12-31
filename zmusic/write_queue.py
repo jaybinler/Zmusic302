@@ -135,7 +135,7 @@ class Queue:
                     )
                     continue
                 if c.kind != "write":
-                    if not record or record["relative"] != rel:
+                    if not record or record["relative"].casefold() != rel.casefold():
                         skipped_rows.append((track, title, "没有匹配的整理登记"))
                         continue
                     if c.kind in ("clean", "restore") and (
