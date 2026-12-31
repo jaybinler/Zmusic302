@@ -272,7 +272,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
     const downloaded = page.waitForEvent("download");
     await page.getByRole("button", { name: "导出汇总" }).click();
     expect((await downloaded).suggestedFilename()).toBe(
-      "library-forecast-0.4.38.json",
+      "library-forecast-0.4.40.json",
     );
     await page.screenshot({
       path: info.outputPath("forecast.png"),
@@ -963,6 +963,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await expect(page.getByText("现场核验")).toBeVisible();
     await page.getByRole("button", { name: "标记缺失" }).click();
     await expect(page.getByText("已记录现场结果")).toBeVisible();
+    let cooling = false;
     const oldWrite = {
       type: "writeJob",
       id: 35,
@@ -986,6 +987,19 @@ runpy.run_module("zmusic", run_name="__main__")`,
       return route.fulfill({
         json: {
           ...oldWrite,
+          ...(cooling
+            ? {
+                state: "paused",
+                automatic: true,
+                review: true,
+                parts: 3,
+                finishedParts: 1,
+                apiRequests: 89,
+                retryAt: Date.now() / 1000 + 600,
+                reason: "中断复核 · 115 目录查询 · HTTP 405",
+                counts: { done: 3, pending: 47 },
+              }
+            : {}),
           total: data.result === "done" ? 0 : 5,
           rows:
             data.result === "done"
@@ -1028,7 +1042,19 @@ runpy.run_module("zmusic", run_name="__main__")`,
       .toBeLessThanOrEqual(1);
     await page.screenshot({ path: info.outputPath("history-mobile.png") });
     await page.setViewportSize(regular);
+    cooling = true;
     await page.getByLabel("执行结果", { exact: true }).selectOption("done");
+    await expect(
+      page.getByText("中断复核 · 115 目录查询 · HTTP 405"),
+    ).toBeVisible();
+    await expect(page.getByText(/下次只读探测/)).toBeVisible();
+    await expect(button("暂停自动恢复")).toBeVisible();
+    await expect(page.getByText("目录批次已处理 1 / 3")).toBeVisible();
+    await expect(page.getByText("接口请求 89 次")).toBeVisible();
+    await expect(page.locator(".wr-counts").first()).toContainText(
+      "待复核 1　等待处理 46",
+    );
+    await expect(button("继续")).toBeHidden();
     await expect(page.getByText("没有符合条件的曲目")).toBeVisible();
     await button("返回任务记录").click();
     await expect(page.getByLabel("任务类型", { exact: true })).toHaveValue(

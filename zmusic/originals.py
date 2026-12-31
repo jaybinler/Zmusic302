@@ -183,7 +183,7 @@ def _locate(service, cmd):
     )
 
 
-def _prepare(service, cmd, *, staged=False):
+def _prepare(service, cmd, *, staged=False, resume=None):
     selected = _locate(service, cmd)
     key, source, backup = selected.key, selected.source, selected.backup
     info, row, values = selected.info, selected.row, selected.values
@@ -200,7 +200,11 @@ def _prepare(service, cmd, *, staged=False):
             cmd.action == "restore115" or not record.get("restorePending"),
             "115 恢复尚未完成，请重试恢复",
         )
-        require(not record.get("switching"), "上次云端切换未完成，需人工核对")
+        if record.get("switching"):
+            require(
+                resume and cmd.action == "sync" and record.get("activeTask") == resume,
+                "上次云端切换未完成，需人工核对或在原任务重试失败项",
+            )
         require(
             not record.get("staged")
             or cmd.action == "sync"
@@ -293,6 +297,27 @@ def _prepare(service, cmd, *, staged=False):
     )
 
 
+def resume_sync(service, cmd, task, account, deferred=None):
+    """仅供原队列在持有单曲锁时复核中断的同步，禁止再次写 NAS。"""
+    key, source, backup, _, plan = _prepare(service, cmd, resume=task)
+    record = plan["record"]
+    require(
+        record["switching"]
+        and record["cloud"]["account"] == account
+        and record["cloud"]["root"] == plan["remote"]
+        and record["identity"] == plan["identity"]
+        and not record.get("nasCleared"),
+        "中断任务账号、路径或首份备份变化",
+    )
+    plan.update(cloud=record["cloud"], task=task)
+    if deferred is not None:
+        deferred[cmd.track] = (key, source, backup, plan)
+        return None
+    return drive_sync.run(
+        service.library.rt, _journal(service), key, source, backup, plan
+    )
+
+
 def _remote(service, plan):
     record = plan["record"] or {}
 
@@ -307,7 +332,14 @@ def _remote(service, plan):
                 plan["checkLyrics"],
             )
 
-    cloud = asyncio.run(inspect())
+    try:
+        cloud = asyncio.run(inspect())
+    except TimeoutError:
+        from .write_guard import current
+
+        if guard := current():
+            guard.stop("115 目录查询", "请求超时")
+        raise
     if plan["record"]:
         require(
             cloud == plan["record"]["cloud"], "115 账号、路径或文件已变化，需人工复核"
@@ -332,7 +364,15 @@ def _remote(service, plan):
 
 
 def execute(
-    service, cmd, session, *, task=None, account=None, target="nas", expected=None
+    service,
+    cmd,
+    session,
+    *,
+    task=None,
+    account=None,
+    target="nas",
+    expected=None,
+    deferred=None,
 ):
     """无票据只读预检，持票时重新检查并串行执行单曲操作。"""
     require(service.guard.acquire(False), "整理任务进行中")
@@ -427,6 +467,9 @@ def execute(
                 _journal(service), key, source, backup, plan, values, recheck
             )
         service.session = ""
+        if plan["sync"] and deferred is not None:
+            deferred[cmd.track] = (key, source, backup, plan)
+            return result
         if plan["sync"]:
             outcome = drive_sync.run(
                 service.library.rt, _journal(service), key, source, backup, plan

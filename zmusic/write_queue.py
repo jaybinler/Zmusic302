@@ -12,7 +12,18 @@ from typing import Literal
 import httpx
 from pydantic import Field
 
-from . import cloud, original_store, originals, source_match, write_history, writeback
+from . import (
+    cloud,
+    drive_batch,
+    drive_check,
+    drive_sync,
+    original_store,
+    originals,
+    source_match,
+    write_guard,
+    write_history,
+    writeback,
+)
 from .drive_check import require
 from .settings import Failure, Model, sync_enabled
 from .storage import digest
@@ -60,6 +71,8 @@ class Queue:
         self.rt = service.library.rt
         self.path = service.library.catalog.path.resolve().with_name("write-queue.db")
         self.lock = threading.Lock()
+        self.delay = 3
+        self.directories = {}
         self.pending = None
         self.worker = None
         self.job = None
@@ -133,6 +146,11 @@ class Queue:
                         continue
                 rows.append((track, title, sid, token or "", digest(record)))
             require(rows, "没有符合条件的曲目，请检查变更、备份和复核状态")
+            groups = (
+                drive_batch.partition(rows, svc.selection)
+                if target != "nas" and c.kind in ("write", "sync")
+                else {}
+            )
             settings = self._settings()
             account = asyncio.run(_account(self.rt.cfg))
             code = secrets.token_hex(24)
@@ -152,10 +170,12 @@ class Queue:
                 ),
                 rows,
                 skipped_rows,
+                groups,
             )
             return {
                 "ticket": code,
                 "count": len(rows),
+                "parts": len(set(groups.values())),
                 "skipped": skipped,
                 "kind": c.kind,
                 "target": target,
@@ -176,6 +196,12 @@ class Queue:
             )
         )
         counts.pop("skipped", None)
+        reviews = 0
+        if job["state"] == "paused":
+            reviews = db.execute(
+                "SELECT count(*) FROM entries WHERE job=? AND state='pending' AND detail!=''",
+                (job["id"],),
+            ).fetchone()[0]
         info = (
             write_history.details(db, job, cmd)
             if cmd
@@ -205,6 +231,10 @@ class Queue:
                 )
             },
             "counts": counts,
+            "reviewCount": reviews,
+            "review": bool(reviews),
+            **write_history.wait_info(db, job["id"]),
+            **write_history.progress(db, job["id"]),
             **info,
             "error": "设置或挂载已变化，请恢复原设置后继续，或取消并重新预览"
             if job["state"] == "paused" and job["settings"] != self._settings()
@@ -228,7 +258,7 @@ class Queue:
                             and pending[1] > time.monotonic(),
                             "请重新预览批次",
                         )
-                        _, _, plan, rows, skipped_rows = pending
+                        _, _, plan, rows, skipped_rows, groups = pending
                         require(
                             plan[1] != "clean" or c.confirm == "清理备份",
                             "请输入清理备份",
@@ -249,6 +279,10 @@ class Queue:
                             plan,
                         ).lastrowid
                         write_history.record(db, job)
+                        db.executemany(
+                            "INSERT INTO directory_parts VALUES(?,?,?)",
+                            ((job, track, part) for track, part in groups.items()),
+                        )
                         db.executemany(
                             "INSERT INTO entries VALUES(?,?,?,NULL,NULL,NULL,'skipped',?)",
                             ((job, *r) for r in skipped_rows),
@@ -275,7 +309,22 @@ class Queue:
                                 "resume": "running",
                                 "cancel": "cancelled",
                             }[c.action]
+                            wait = write_history.wait_info(db, c.job)
+                            if wait and state == "running":
+                                db.execute(
+                                    "UPDATE write_wait SET automatic=1 WHERE job=?",
+                                    (c.job,),
+                                )
+                                return self._status(db, c.scope)
+                            if state == "paused":
+                                db.execute(
+                                    "UPDATE write_wait SET automatic=0 WHERE job=?",
+                                    (c.job,),
+                                )
                             if state == "cancelled":
+                                db.execute(
+                                    "DELETE FROM write_wait WHERE job=?", (c.job,)
+                                )
                                 db.execute(
                                     "UPDATE entries SET state='cancelled' WHERE job=? AND state='pending'",
                                     (c.job,),
@@ -307,12 +356,69 @@ class Queue:
                 409, "批量预检失败，请核对授权、挂载和队列 · " + type(exc).__name__
             ) from None
 
-    def _run(self, job, row):
+    def _legacy_groups(self, db):
+        """旧版历史任务仅在用户新建重试后按当前本地身份分组，原任务保持原样。"""
+        job = db.execute("""SELECT j.* FROM jobs j JOIN job_clock c ON c.job=j.id
+            WHERE j.state='running' AND c.parent IS NOT NULL AND j.kind IN ('write','sync')
+            AND j.target!='nas' AND c.started IS NULL
+            AND NOT EXISTS(SELECT 1 FROM directory_parts WHERE job=j.id) LIMIT 1""").fetchone()
+        if not job or job["settings"] != self._settings():
+            return
+        rows = db.execute(
+            "SELECT track,sid FROM entries WHERE job=? AND state='pending' ORDER BY track",
+            (job["id"],),
+        ).fetchall()
+        if len(rows) < 2:
+            return
+        with self.service.guard:
+            svc = writeback.Service(self.service.library)
+            try:
+                svc.execute(writeback.Request(action="scan", scope=job["scope"]))
+                selection = {}
+                with closing(
+                    sqlite3.connect(
+                        svc.library.catalog.path.resolve().as_uri() + "?mode=ro",
+                        uri=True,
+                        timeout=2,
+                    )
+                ) as catalog:
+                    for track, sid in rows:
+                        found = catalog.execute(
+                            "SELECT identity FROM tracks WHERE scope=? AND id=? AND sid=?",
+                            (job["scope"], track, sid),
+                        ).fetchone()
+                        files = svc.index.matches.get(found[0], ()) if found else ()
+                        if len(files) == 1:
+                            selection[track] = (
+                                sid,
+                                files[0].path.relative_to(svc.index.root).as_posix(),
+                            )
+                parts = drive_batch.partition(
+                    [(track,) for track in selection], selection
+                )
+            except (Failure, OSError, ValueError, sqlite3.Error):
+                return
+        with self.lock, db:
+            if (
+                parts
+                and db.execute(
+                    "SELECT 1 FROM jobs WHERE id=? AND state='running'", (job["id"],)
+                ).fetchone()
+            ):
+                db.executemany(
+                    "INSERT OR IGNORE INTO directory_parts VALUES(?,?,?)",
+                    ((job["id"], track, part) for track, part in parts.items()),
+                )
+                self.worker, self.job = svc, job["id"]
+                self.directories.clear()
+
+    def _run(self, job, row, deferred=None):
         require(job["settings"] == self._settings(), "设置或挂载已变化，请重新创建批次")
         svc = self.worker
         if not svc or job["id"] != self.job:
             svc = writeback.Service(self.service.library)
             svc.execute(writeback.Request(action="scan", scope=job["scope"]))
+            self.directories.clear()
             self.worker, self.job = svc, job["id"]
         svc.session = job["scan"]
         key = digest(job["scope"], row["sid"])
@@ -353,12 +459,32 @@ class Queue:
                 "target": target,
                 "expected": expected,
             }
-            check = originals.execute(svc, cmd, task, **kwargs)
+            guard = write_guard.current()
+            if record and record.get("switching") and action == "sync":
+                require(
+                    record.get("activeTask") == task, "中断任务身份变化，请人工复核"
+                )
+                guard.phase = "中断复核"
+                result = originals.resume_sync(svc, cmd, task, job["account"], deferred)
+                if deferred is not None:
+                    return "中断待核实"
+                require(result.startswith("双端已同步"), result)
+                return "中断复核 · " + result
+            guard.preview = action in ("write", "sync")
+            try:
+                check = originals.execute(svc, cmd, task, **kwargs)
+            finally:
+                guard.preview = False
+            guard.phase = "提交前复核"
             require(job["settings"] == self._settings(), "设置已变化")
             if action == "write":
                 require(check["sync"] == (target == "both"), "同步设置已变化")
             result = originals.execute(
-                svc, cmd.model_copy(update={"ticket": check["ticket"]}), task, **kwargs
+                svc,
+                cmd.model_copy(update={"ticket": check["ticket"]}),
+                task,
+                deferred=deferred,
+                **kwargs,
             )
             messages.append(result["message"])
             require(result.get("synced", True), " · ".join(messages))
@@ -377,11 +503,144 @@ class Queue:
         for key in old.origins:
             index.matches[key] = [new if f is old else f for f in index.matches[key]]
 
+    async def _probe(self, job):
+        cfg = self.rt.cfg
+        async with httpx.AsyncClient(timeout=12, trust_env=False) as auth:
+            cookie, uid = await cloud._authorize(auth, cfg.tgtodrive)
+        require(digest(uid) == job["account"], "115 账号已变化")
+        async with httpx.AsyncClient(
+            timeout=12,
+            trust_env=False,
+            headers={"Cookie": cookie, "User-Agent": drive_sync.UA},
+        ) as client:
+            await drive_check.listing(client, 0)
+
+    def _wake(self, db):
+        job = db.execute(
+            """SELECT j.* FROM jobs j JOIN write_wait w ON w.job=j.id
+            WHERE j.state='paused' AND w.automatic=1 AND w.until<=? LIMIT 1""",
+            (time.time(),),
+        ).fetchone()
+        if not job:
+            return
+        with self.service.guard, write_guard.batch(phase="恢复探测") as guard:
+            try:
+                require(job["settings"] == self._settings(), "设置或挂载已变化")
+                asyncio.run(self._probe(job))
+            except (
+                Failure,
+                httpx.HTTPError,
+                ValueError,
+                KeyError,
+                TypeError,
+                OSError,
+            ) as exc:
+                if not guard.reason:
+                    guard.reason = "恢复探测 · " + (
+                        exc.code if isinstance(exc, Failure) else type(exc).__name__
+                    )
+                    guard.delay = 600
+                    manual = True
+                else:
+                    manual = False
+            else:
+                manual = False
+        with self.lock, db:
+            wait = write_history.wait_info(db, job["id"])
+            if not wait.get("automatic"):
+                return
+            if guard.reason:
+                write_guard.postpone(db, job["id"], guard, automatic=not manual)
+                return
+            db.execute("DELETE FROM write_wait WHERE job=?", (job["id"],))
+            db.execute(
+                "UPDATE jobs SET state='running' WHERE id=? AND state='paused'",
+                (job["id"],),
+            )
+            self.worker = None
+
+    def _group(self, db, job, rows):
+        results = {}
+        deferred = {}
+
+        def running():
+            return job["settings"] == self._settings() and (
+                db.execute(
+                    "SELECT state FROM jobs WHERE id=?", (job["id"],)
+                ).fetchone()[0]
+                == "running"
+            )
+
+        with (
+            self.service.guard,
+            write_guard.batch(album={}, directories=self.directories) as guard,
+        ):
+            try:
+                for row in rows:
+                    if not running():
+                        break
+                    guard.phase = "双端预检"
+                    track = row["track"]
+                    try:
+                        msg = self._run(job, row, deferred)
+                        if track not in deferred:
+                            results[track] = ("done", msg)
+                    except Exception as exc:  # noqa: BLE001 - 单曲失败隔离并保存其余曲目
+                        if not guard.reason:
+                            results[track] = ("failed", drive_batch.reason(exc))
+                        if guard.reason or not deferred:
+                            break
+                        continue
+                if deferred and not guard.reason and running():
+                    drive_batch.run(
+                        self.rt,
+                        originals._journal(self.worker),
+                        deferred,
+                        results,
+                        running,
+                    )
+            except Exception as exc:  # noqa: BLE001 - 目录异常必须释放工作中的队列条目
+                if not guard.reason:
+                    for track in deferred:
+                        results.setdefault(track, ("failed", drive_batch.reason(exc)))
+            finally:
+                self.service.session = ""
+                self.worker = None
+        with self.lock, db:
+            current = db.execute(
+                "SELECT state FROM jobs WHERE id=?", (job["id"],)
+            ).fetchone()[0]
+            drive_batch.count(db, job["id"], guard.requests)
+            if guard.reason and current != "cancelled":
+                write_guard.postpone(
+                    db, job["id"], guard, automatic=current == "running"
+                )
+            for row in rows:
+                track = row["track"]
+                state, msg = results.get(
+                    track, ("pending", guard.reason if track in deferred else "")
+                )
+                if state == "pending" and current == "cancelled":
+                    state = "failed" if track in deferred else "cancelled"
+                    if track in deferred:
+                        msg = "NAS 已处理，115 状态待复核"
+                db.execute(
+                    "UPDATE entries SET state=?,detail=? WHERE job=? AND track=?",
+                    (state, msg, job["id"], track),
+                )
+            if current == "cancelled":
+                db.execute(
+                    "UPDATE job_clock SET ended=? WHERE job=?", (time.time(), job["id"])
+                )
+        return True
+
     def step(self):
-        """只领取一首。重启时先检查上次执行中条目，绝不重放完成项。"""
+        """优先逐曲复核中断项，再领取同一目录的子批次。"""
         if not self.path.exists():
             return False
         with closing(self._db()) as db:
+            self._wake(db)
+            self._legacy_groups(db)
             with self.lock, db:
                 job = db.execute(
                     "SELECT j.*,c.original FROM jobs j LEFT JOIN job_clock c ON j.id=c.job WHERE j.state='running' ORDER BY j.id LIMIT 1"
@@ -394,7 +653,9 @@ class Queue:
                     )
                     return False
                 row = db.execute(
-                    "SELECT * FROM entries WHERE job=? AND state IN ('pending','working') ORDER BY state DESC,track LIMIT 1",
+                    """SELECT e.*,p.part FROM entries e LEFT JOIN directory_parts p
+                    ON p.job=e.job AND p.track=e.track WHERE e.job=? AND e.state IN ('pending','working')
+                    ORDER BY e.state DESC,p.part,e.track LIMIT 1""",
                     (job["id"],),
                 ).fetchone()
                 if not row:
@@ -409,11 +670,31 @@ class Queue:
                     "UPDATE job_clock SET started=? WHERE job=? AND started IS NULL",
                     (time.time(), job["id"]),
                 )
+                group = []
+                if row["part"] and row["state"] == "pending":
+                    group = db.execute(
+                        """SELECT e.* FROM entries e JOIN directory_parts p
+                        ON p.job=e.job AND p.track=e.track WHERE e.job=? AND p.part=? AND e.state='pending'
+                        ORDER BY e.track LIMIT 20""",
+                        (job["id"], row["part"]),
+                    ).fetchall()
+                self.delay = 5 if row["part"] else 3
                 args = (job["id"], row["track"])
                 db.execute(
-                    "UPDATE entries SET state='working' WHERE job=? AND track=?", args
+                    "UPDATE entries SET state='working',detail='' WHERE job=? AND track=?",
+                    args,
                 )
-            with self.service.guard:
+                if len(group) > 1:
+                    db.executemany(
+                        "UPDATE entries SET state='working',detail='' WHERE job=? AND track=?",
+                        ((job["id"], r["track"]) for r in group),
+                    )
+            if len(group) > 1:
+                return self._group(db, job, group)
+            with (
+                self.service.guard,
+                write_guard.batch(directories=self.directories) as guard,
+            ):
                 try:
                     msg = self._run(job, row)
                     state = "done"
@@ -421,7 +702,21 @@ class Queue:
                     state = "failed"
                     msg = exc.code if isinstance(exc, Failure) else type(exc).__name__
                 self.service.session = ""
-            with db:
+            with self.lock, db:
+                drive_batch.count(db, job["id"], guard.requests)
+                if guard.reason:
+                    current = db.execute(
+                        "SELECT state FROM jobs WHERE id=?", (job["id"],)
+                    ).fetchone()[0]
+                    if current != "cancelled":
+                        if state == "failed" and job["kind"] in ("write", "sync"):
+                            state = "pending"
+                            if guard.reason not in msg:
+                                msg += " · " + guard.reason
+                        write_guard.postpone(
+                            db, job["id"], guard, automatic=current == "running"
+                        )
+                    self.worker = None
                 db.execute(
                     "UPDATE entries SET state=?,detail=? WHERE job=? AND track=?",
                     (state, msg, *args),
@@ -441,4 +736,4 @@ class Queue:
             except (sqlite3.Error, Failure, OSError, RuntimeError, ValueError) as exc:
                 self.error = "队列暂不可用 · " + type(exc).__name__
                 busy = False
-            await asyncio.sleep(0.25 if busy else 2)
+            await asyncio.sleep(self.delay if busy else 2)

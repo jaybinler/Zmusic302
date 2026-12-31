@@ -6,6 +6,13 @@ from pathlib import Path
 from .drive_check import require
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS directory_parts(
+ job INTEGER,track INTEGER,part INTEGER,PRIMARY KEY(job,track));
+CREATE INDEX IF NOT EXISTS directory_order ON directory_parts(job,part,track);
+CREATE TABLE IF NOT EXISTS directory_stats(
+ job INTEGER PRIMARY KEY,requests INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS write_wait(
+ job INTEGER PRIMARY KEY, until REAL, reason TEXT, attempts INTEGER, automatic INTEGER);
 CREATE TABLE IF NOT EXISTS job_clock(
  job INTEGER PRIMARY KEY, created REAL, started REAL, ended REAL,
  parent INTEGER, original INTEGER);
@@ -62,6 +69,32 @@ def retry(db, job, settings):
         FROM entries WHERE job=? AND state='failed'""",
         (new, source),
     )
+
+    db.execute(
+        """INSERT INTO directory_parts
+        SELECT ?,p.track,p.part FROM directory_parts p JOIN entries e ON e.job=? AND e.track=p.track
+        WHERE p.job=?""",
+        (new, new, source),
+    )
+
+
+def progress(db, job):
+    """只返回目录批次数和已结束批次数，隐藏真实目录。"""
+    total, finished = db.execute(
+        """SELECT COUNT(*), COALESCE(SUM(complete),0) FROM (
+        SELECT p.part, MIN(e.state NOT IN ('pending','working')) AS complete
+        FROM directory_parts p JOIN entries e ON e.job=p.job AND e.track=p.track
+        WHERE p.job=? GROUP BY p.part)""",
+        (job,),
+    ).fetchone()
+    row = db.execute(
+        "SELECT requests FROM directory_stats WHERE job=?", (job,)
+    ).fetchone()
+    return {
+        "parts": total,
+        "finishedParts": finished,
+        "apiRequests": row[0] if row else 0,
+    }
 
 
 def job_row(db, scope, job=0):
@@ -131,3 +164,21 @@ def summary(db, item):
     )
     counts.pop("skipped", None)
     item.update(target=target, skipped=skipped, counts=counts)
+    if (
+        item["state"] == "paused"
+        and db.execute(
+            "SELECT 1 FROM wr.sqlite_master WHERE type='table' AND name='write_wait'"
+        ).fetchone()
+    ):
+        item.update(wait_info(db, item["id"], attached=True))
+
+
+def wait_info(db, job, *, attached=False):
+    """兼容旧任务，冷却时间按服务器 Unix 秒返回。"""
+    table = "wr.write_wait" if attached else "write_wait"
+    row = db.execute(
+        f"SELECT until,reason,automatic FROM {table} WHERE job=?", (job,)
+    ).fetchone()
+    return (
+        {"retryAt": row[0], "reason": row[1], "automatic": bool(row[2])} if row else {}
+    )

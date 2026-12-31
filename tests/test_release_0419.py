@@ -29,7 +29,7 @@ def test_four_branches():
     report = result["report"]
     assert report["stats"]["peerConflict"] == 0
     assert report["writes"] == 0
-    assert report["algorithm"] == "0.4.38"
+    assert report["algorithm"] == "0.4.40"
     assert list(report["combinations"]) == ["原始", "仅目录", "仅同专", "联合"]
     assert report["combinations"]["联合"]["values"] == report["steps"][-1]["values"]
     assert (samples, albums) == frozen

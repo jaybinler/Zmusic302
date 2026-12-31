@@ -19,6 +19,7 @@ const states = {
 export type Kind = keyof typeof kinds;
 type Target = keyof typeof targets;
 type Plan = {
+  parts?: number;
   kind: Kind;
   target: Target;
   skipped: number;
@@ -34,6 +35,14 @@ export type Job = {
   state: keyof typeof states;
   counts: Record<string, number>;
   error?: string;
+  retryAt?: number;
+  review?: boolean;
+  reviewCount?: number;
+  parts?: number;
+  finishedParts?: number;
+  apiRequests?: number;
+  automatic?: boolean;
+  reason?: string;
   total: number;
   created: number | null;
   started: number | null;
@@ -213,6 +222,7 @@ export function WriteConfirm({
           <strong>
             将处理 {plan.count} 首 · 跳过 {plan.skipped} 首 ·{" "}
             {targets[plan.target]}
+            {!!plan.parts && " · 按目录分为 " + plan.parts + " 批"}
           </strong>
           <details>
             <summary>查看执行范围</summary>

@@ -19,6 +19,9 @@ type Item = {
   kind: string;
   target: string;
   started: number | null;
+  reason?: string;
+  retryAt?: number;
+  automatic?: boolean;
 };
 function progress(item: Item) {
   const { counts: c, state, skipped } = item;
@@ -82,6 +85,14 @@ export function WriteSummary({ item }: { item: Item }) {
         <small>
           成功 {p.done}　失败 {p.failed}　跳过 {item.skipped}　剩余 {p.left}
         </small>
+        {item.reason && (
+          <small>
+            {item.reason}{" "}
+            {item.automatic && item.retryAt
+              ? " · 下次探测 " + date(item.retryAt)
+              : ""}
+          </small>
+        )}
         <progress
           aria-label="整理进度"
           style={{ color: p.color, accentColor: p.color }}
@@ -169,6 +180,7 @@ export function WriteDetail({
     }
   }
   const p = job && progress(job);
+  const reviewing = job?.reviewCount ?? (job?.review ? 1 : 0);
   const finished =
     job && ["done", "cancelled"].includes(job.state) && !job.counts.working;
   const duration =
@@ -210,18 +222,18 @@ export function WriteDetail({
                 </Button>
               )}
               <div className="wr-line wr-push">
-                {job.state === "running" && (
+                {(job.state === "running" || job.automatic) && (
                   <Button
                     disabled={busy}
                     variant="outline"
                     job={() => control("pause")}
                   >
-                    暂停
+                    {job.automatic ? "暂停自动恢复" : "暂停"}
                   </Button>
                 )}
-                {job.state === "paused" && (
+                {job.state === "paused" && !job.automatic && (
                   <Button disabled={busy} job={() => control("resume")}>
-                    继续
+                    {job.retryAt ? "启用自动恢复" : "继续"}
                   </Button>
                 )}
                 {["running", "paused"].includes(job.state) && (
@@ -240,6 +252,16 @@ export function WriteDetail({
                 )}
               </div>
             </div>
+            {job.reason && (
+              <div role="status">
+                <strong>{job.reason}</strong>
+                <div>
+                  {job.automatic && job.retryAt
+                    ? "下次只读探测 " + date(job.retryAt) + "，通过后自动继续。"
+                    : "自动恢复已暂停。"}
+                </div>
+              </div>
+            )}
             <progress
               aria-label="任务进度"
               style={{ color: p.color, accentColor: p.color }}
@@ -248,9 +270,25 @@ export function WriteDetail({
             />
             <div className="wr-line wr-counts">
               <strong>{p.percent}%</strong>成功 {p.done}　失败 {p.failed}　跳过{" "}
-              {job.skipped}　剩余 {p.left}
+              {job.skipped}　
+              {reviewing
+                ? "待复核 " +
+                  reviewing +
+                  "　等待处理 " +
+                  Math.max(0, p.left - reviewing)
+                : "剩余 " + p.left}
               {!!job.counts.cancelled && "　已取消 " + job.counts.cancelled}
             </div>
+            {!!job.parts && (
+              <div className="wr-line wr-counts">
+                <span>
+                  目录批次已处理 {job.finishedParts ?? 0} / {job.parts}
+                </span>
+                <span title="队列执行时的授权及 115 接口请求，不含上传数据流、分段读取和恢复探测">
+                  接口请求 {job.apiRequests ?? 0} 次
+                </span>
+              </div>
+            )}
             <div className="wr-line wr-times">
               <span>创建 {date(job.created)}</span>
               <span>
@@ -269,7 +307,11 @@ export function WriteDetail({
               </span>
             </div>
             {!!job.counts.working && (
-              <p>暂停或取消将在当前曲目处理完毕后生效。</p>
+              <p>
+                {job.parts
+                  ? "暂停或取消将在当前上传或目录切换完成后生效。"
+                  : "暂停或取消将在当前曲目处理完毕后生效。"}
+              </p>
             )}
           </section>
           <div className="wr-line">
@@ -299,7 +341,9 @@ export function WriteDetail({
             <div key={r.track} className="wr-history-row">
               <strong>{r.title || "#" + r.track}</strong>
               <b className={r.state === "failed" ? "wr-alert" : ""}>
-                {results[r.state]}
+                {job.review && r.state === "pending" && r.detail
+                  ? "待复核"
+                  : results[r.state]}
               </b>
               <span>{r.detail}</span>
             </div>

@@ -5,7 +5,7 @@ from pathlib import PurePosixPath
 
 import httpx
 
-from . import cloud
+from . import cloud, write_guard
 from .settings import Failure, parts
 from .storage import digest
 
@@ -86,7 +86,14 @@ def unique(rows, name, file=False):
 async def _lookup(client, cache, path):
     parent = 0
     segments = parts(path)
+    guard = write_guard.current()
+    hints = guard.directories if guard and guard.preview else None
     for pos, name in enumerate(segments):
+        prefix = tuple(segments[: pos + 1])
+        if hints is not None and pos < len(segments) - 1 and prefix in hints:
+            cache["hint", parent, name] = hints[prefix]
+            parent = hints[prefix]
+            continue
         if parent not in cache:
             cache[parent] = await listing(client, parent)
         last = pos == len(segments) - 1
@@ -109,12 +116,17 @@ async def _lookup(client, cache, path):
                 "parent": parent,
             }
         parent = int(row["cid"])
+        if hints is not None and len(hints) < 4096:
+            hints[prefix] = parent
 
 
 def check_lyrics(cache, path):
     """拒绝为共享同名歌词的多个云端音频自动切换 LRC。"""
     parent = 0
     for segment in parts(str(path.parent)):
+        if ("hint", parent, segment) in cache:
+            parent = cache["hint", parent, segment]
+            continue
         row = unique(cache[parent], segment)
         if not row:
             return
@@ -145,9 +157,20 @@ def check_lyrics(cache, path):
 
 async def inspect(cfg, remote, relative, backups=None, original=None, lyrics=False):
     """读取音频、歌词和对应备份，账号仅保留摘要。"""
-    cache = {}
-    async with httpx.AsyncClient(timeout=12, trust_env=False) as auth:
-        cookie, uid = await cloud._authorize(auth, cfg.tgtodrive)
+    guard = write_guard.current()
+    group = guard.album if guard else None
+    cache = (
+        {}
+        if group is None
+        else group.setdefault("reads", {}).setdefault(guard.phase, {})
+    )
+    if group is not None and "auth" in group:
+        cookie, uid = group["auth"]
+    else:
+        async with httpx.AsyncClient(timeout=12, trust_env=False) as auth:
+            cookie, uid = await cloud._authorize(auth, cfg.tgtodrive)
+        if group is not None:
+            group["auth"] = cookie, uid
     async with httpx.AsyncClient(
         headers={"Cookie": cookie}, timeout=12, trust_env=False
     ) as client:

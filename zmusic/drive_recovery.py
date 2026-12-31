@@ -6,7 +6,7 @@ from pathlib import PurePosixPath
 
 import httpx
 
-from . import cloud, drive_check
+from . import cloud, drive_check, write_guard
 from .drive_check import BASE, require
 from .settings import Failure, parts
 
@@ -20,18 +20,24 @@ async def _post(client, endpoint, data):
         )
         await cloud._json(client, "POST", url, data=data)
     except (httpx.HTTPError, Failure, ValueError):
-        pass
+        if write_guard.current() and write_guard.current().reason:
+            raise
     await asyncio.sleep(0.7)
 
 
-async def directory(client, path, create=False):
+async def directory(client, path, create=False, *, cache=None):
     """逐级验证父子关系，建目录冲突后重新查询。"""
     parent = 0
+    if cache is None:
+        cache = {}
     for name in parts(str(path)):
-        row = drive_check.unique(await drive_check.listing(client, parent), name)
+        if parent not in cache:
+            cache[parent] = await drive_check.listing(client, parent)
+        row = drive_check.unique(cache[parent], name)
         if not row and create:
             await _post(client, "add", {"pid": parent, "cname": name})
-            row = drive_check.unique(await drive_check.listing(client, parent), name)
+            cache[parent] = await drive_check.listing(client, parent)
+            row = drive_check.unique(cache[parent], name)
         require(row, "115 目录缺失或创建失败")
         parent = int(row["cid"])
     return parent
@@ -44,11 +50,15 @@ async def lookup(client, path):
 
 async def transfer(client, src, dst, item, parent):
     """移动或改名，核验实际名称、源路径和目标身份。"""
+    cache = {}
     require(
-        await lookup(client, src) == item and await lookup(client, dst) is None,
+        await drive_check._lookup(client, cache, str(src)) == item
+        and await drive_check._lookup(client, cache, str(dst)) is None,
         "115 切换前路径冲突",
     )
-    require(await directory(client, dst.parent) == parent, "115 目标目录变化")
+    require(
+        await directory(client, dst.parent, cache=cache) == parent, "115 目标目录变化"
+    )
     if src.parent == dst.parent:
         require(parent == item["parent"], "115 父目录变化")
         await _post(client, "batch_rename", {f"files_new_name[{item['id']}]": dst.name})
@@ -56,8 +66,10 @@ async def transfer(client, src, dst, item, parent):
         require(src.name == dst.name and parent != item["parent"], "115 备份路径不匹配")
         await _post(client, "move", {"pid": parent, "fid[0]": item["id"]})
     expected = {**item, "parent": parent}
+    cache = {}
     require(
-        await lookup(client, src) is None and await lookup(client, dst) == expected,
+        await drive_check._lookup(client, cache, str(src)) is None
+        and await drive_check._lookup(client, cache, str(dst)) == expected,
         "115 未按预期切换，检查自动编号或占用",
     )
     return expected

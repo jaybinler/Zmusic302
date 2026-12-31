@@ -10,13 +10,13 @@ from pathlib import PurePosixPath
 
 import httpx
 
-from . import cloud, drive_check, original_store
+from . import cloud, drive_check, drive_resume, original_store, write_guard
 from .drive_check import require
 from .drive_recovery import directory, discard, lookup, reverse, transfer
 from .settings import Failure, sync_enabled
 from .storage import digest
 
-UA = "ZMusic302/0.4.38"
+UA = "ZMusic302/0.4.40"
 
 
 def preview(plan, remote, values):
@@ -74,6 +74,7 @@ async def _upload(client, path, parent, file, size):
                 data=data,
                 files={"file": (path.name, stream, "application/octet-stream")},
             )
+        write_guard.check(response, "115 上传")
         response.raise_for_status()
         reply = response.json()
         require(reply.get("state") is not False, "115 上传未确认")
@@ -109,6 +110,7 @@ async def _play(client, uid, cfg, path, item, file):
             },
         ) as r,
     ):
+        write_guard.check(r, "115 分段验证")
         require(
             r.status_code == 206
             and r.headers.get("content-range") == f"bytes {start}-{end}/{size}",
@@ -166,6 +168,8 @@ class _Task:
 
     def log(self, status):
         self.phase = status
+        if write_guard.current():
+            write_guard.current().phase = status
         self.state["status"] = "NAS 已核验 · " + status
         evidence = {
             "steps": [
@@ -193,8 +197,9 @@ class _Task:
             "NAS 或配置在同步中变化",
         )
 
-    async def verify(self, remote, backups):
-        cache = {}
+    async def verify(self, remote, backups, cache=None):
+        if cache is None:
+            cache = {}
         for k, path in self.paths.items():
             require(
                 await drive_check._lookup(self.client, cache, str(path)) == remote[k]
@@ -205,25 +210,37 @@ class _Task:
 
         if self.state["current"]["lrc"]:
             drive_check.check_lyrics(cache, self.paths["audio"])
+        return cache
 
-    async def stage(self, k):
+    async def stage(self, k, cache=None):
         path, file = self.paths[k], self.files[k]
-        parent = await directory(self.client, path.parent, True)
+        grouped = cache is not None
+        if cache is None:
+            cache = {}
+        parent = await directory(self.client, path.parent, True, cache=cache)
         size = file.stat().st_size
         retry = k in self.staged
         entry = self.staged.setdefault(
             k, {"name": "z302-new-" + secrets.token_hex(16) + file.suffix}
         )
         temp = path.with_name(entry["name"])
-        item = await lookup(self.client, temp)
+        item = await drive_check._lookup(self.client, cache, str(temp))
         require(retry or not item, "临时名意外占用")
         if not item:
             require(not entry.get("id"), "已登记的临时文件消失")
             self.log("115 上传中 · " + k)
             entry["id"] = await _upload(self.client, temp, parent, file, size)
             self.log("115 上传回读 · " + k)
-            await asyncio.sleep(0.7)
-            item = await lookup(self.client, temp)
+            if not grouped:
+                await asyncio.sleep(0.7)
+                item = await lookup(self.client, temp)
+        if grouped:
+            return temp, parent, size
+        return self.confirm_stage(k, temp, parent, size, item)
+
+    def confirm_stage(self, k, temp, parent, size, item):
+        """核实云端暂存对象后持久登记，批量和单曲使用相同规则。"""
+        entry = self.staged[k]
         require(
             item
             and item["parent"] == parent
@@ -237,34 +254,47 @@ class _Task:
         self.log("115 已校验 · " + k)
         return temp, item
 
-    async def switch(self, src, dst, item, parent):
+    def intent(self, src, dst, item, parent):
+        """切换请求发出前逐曲落盘，保留中断复核所需证据。"""
         self.steps.append((src, dst, item, parent))
         self.state["switching"] = True
         self.log("115 切换中 · " + dst.name)
+
+    async def switch(self, src, dst, item, parent):
+        self.intent(src, dst, item, parent)
         return await transfer(self.client, src, dst, item, parent)
 
     async def apply(self, uid):
         self.local()
-        await self.verify(self.old, self.backups)
+        new = dict(self.old)
+        if self.state.get("switching"):
+            new = await drive_resume.reconcile(self)
+            self.state["switching"] = bool(self.steps)
+        else:
+            await self.verify(self.old, self.backups)
         pending = {}
         for k, sha in self.target.items():
-            if sha != (self.old[k] or {}).get("sha"):
+            if sha != (new[k] or {}).get("sha"):
                 require(sha, "禁止自动删除云端歌词")
                 pending[k] = await self.stage(k)
         self.local()
-        new = dict(self.old)
         for k, (temp, item) in pending.items():
             path = self.paths[k]
-            old = self.old[k]
-            await self.verify(new, self.backups)
-            require(await lookup(self.client, temp) == item, "临时文件变化")
+            old = new[k]
+            cache = await self.verify(new, self.backups)
+            require(
+                await drive_check._lookup(self.client, cache, str(temp)) == item,
+                "临时文件变化",
+            )
             self.local()
             if old:
                 if not self.restoring and (
                     k not in self.synced or k in self.state.get("renew", [])
                 ):
                     saved = self.saved[k]
-                    parent = await directory(self.client, saved.parent, True)
+                    parent = await directory(
+                        self.client, saved.parent, True, cache=cache
+                    )
                     self.backups[k] = await self.switch(path, saved, old, parent)
                 else:
                     name = path.with_name(
@@ -277,6 +307,12 @@ class _Task:
             self.synced[k] = item["sha"]
         await self.verify(new, self.backups)
         self.local()
+        await self.play(uid, new, pending)
+        await self.verify(new, self.backups)
+        self.commit(new)
+
+    async def play(self, uid, new, pending):
+        """使用本曲正式文件的直链执行分段比对。"""
         self.log("115 播放核验中")
         _invalidate(self.rt, self.paths["audio"])
         await _play(
@@ -287,7 +323,9 @@ class _Task:
             new["audio"],
             self.files["audio"] if "audio" in pending or not self.restoring else None,
         )
-        await self.verify(new, self.backups)
+
+    def commit(self, new):
+        """确认本地未变化后提交单曲同步记录。"""
         self.local()
         prior = self.state
         self.state = {
@@ -324,15 +362,30 @@ class _Task:
                 await self.apply(uid)
             except Exception as exc:  # noqa: BLE001 - 单曲边界保留现场，禁止未处理异常触发重发
                 reason = exc.code if isinstance(exc, Failure) else type(exc).__name__
-                status = self.phase + " · " + reason
-                if self.steps:
+                guard = write_guard.current()
+                if guard and not guard.reason and isinstance(exc, httpx.TransportError):
+                    guard.reason = self.phase + " · 网络异常"
+                if self.state.get("switching") and not self.steps:
+                    return "中断复核 · " + reason
+                status = (
+                    guard.reason
+                    if guard and guard.reason
+                    else self.phase + " · " + reason
+                )
+                if self.steps and guard and guard.reason:
+                    status += " · 切换待复核"
+                    _invalidate(self.rt, self.paths["audio"])
+                elif self.steps:
                     try:
                         await reverse(self.client, self.steps)
                         await self.verify(self.old, self.state.get("backups", {}))
                         self.state["switching"] = False
                         status += " · 已回退"
                     except Exception:  # noqa: BLE001 - 补偿或清理异常必须保留任务记录
-                        status += " · 回退冲突，人工复核"
+                        if guard and guard.reason:
+                            status += " · 回退待复核 · " + guard.reason
+                        else:
+                            status += " · 回退冲突，人工复核"
                     finally:
                         _invalidate(self.rt, self.paths["audio"])
                     if not self.state["switching"] and self.old["audio"]:
@@ -376,14 +429,16 @@ def run(rt, path, key, source, backup, plan):
         with closing(sqlite3.connect(path, timeout=2)) as db:
             task = _Task(rt, db, key, source, backup, plan)
             require(sync_enabled(task.cfg), "115 同步已关闭，NAS 已完成，云端待重试")
-            task.log("115 待同步")
+            if not task.state.get("switching"):
+                task.log("115 待同步")
             try:
                 return asyncio.run(task.execute())
             except (Failure, httpx.HTTPError, ValueError, OSError, KeyError) as exc:
                 status = "115 状态待复核 · " + (
                     exc.code if isinstance(exc, Failure) else type(exc).__name__
                 )
-                task.log(status)
+                if not task.state.get("switching"):
+                    task.log(status)
                 return status
     except Exception as exc:  # noqa: BLE001 - 单曲边界保留现场，禁止未处理异常触发重发
         return "115 状态待复核 · " + (

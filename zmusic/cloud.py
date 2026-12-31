@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 import httpx
 from p115cipher import rsa_decrypt, rsa_encrypt
 
+from . import write_guard
 from .cdn import approved, valid_host
 from .settings import Failure
 from .sign_guard import Refused, sign_request
@@ -31,6 +32,8 @@ async def _json(client, method, url, **kwargs):
     async def send(first):
         return await _request_json(client, method, url, first, **kwargs)
 
+    if write_guard.current():
+        return await write_guard.request(send, method, url)
     if url != SIGN_URL:
         return await send(True)
     try:
@@ -42,6 +45,8 @@ async def _json(client, method, url, **kwargs):
 
 async def _request_json(client, method, url, first, **kwargs):
     async with client.stream(method, url, **kwargs) as response:
+        if write_guard.current():
+            write_guard.response_status(response, method, url, first)
         if url == SIGN_URL and response.status_code == 405:
             raise Refused(response.headers)
         if url == SIGN_URL and response.status_code in (502, 503, 504):
