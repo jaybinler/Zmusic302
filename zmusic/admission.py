@@ -6,6 +6,7 @@ from collections import Counter, deque
 from contextlib import asynccontextmanager
 
 from .settings import Failure
+from .sign_guard import SignGuard
 
 
 class Capacity:
@@ -72,6 +73,7 @@ class Admission:
         self.media = Capacity()
         self.metadata = Capacity()
         self.signing = Capacity()
+        self.sign_guard = SignGuard()
         self.groups = Counter()
         self.pending = {}
         self.extra = 0
@@ -131,7 +133,7 @@ class Admission:
                 self.pending.pop(key).set_result(False)
             stages.setdefault("queue", round((time.monotonic() - start) * 1000))
 
-    async def resolve(self, cfg, trace, factory):
+    async def resolve(self, cfg, trace, factory, ua):
         """仅取链任务所有者占一个位置，包含取消和配置切换期间的任务。"""
         p = cfg.playback
         start = time.monotonic()
@@ -144,7 +146,8 @@ class Admission:
                     trace["stages"]["signQueue"] = round(
                         (time.monotonic() - start) * 1000
                     )
-                return await factory()
+                with self.sign_guard.playback(cfg, ua):
+                    return await factory()
         finally:
             if "busyReason" in state:
                 trace["busyReason"] = "signing"

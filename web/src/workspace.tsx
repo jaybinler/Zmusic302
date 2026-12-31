@@ -1,4 +1,6 @@
 import { useEffect, useState, Fragment, type ReactNode } from "react";
+import { WriteSummary } from "./writeHistory";
+import { kinds as writeKinds } from "./writeQueue";
 import { Download } from "./audit";
 import { Progress } from "./reports";
 import { api, when, messages, size } from "./api";
@@ -26,6 +28,8 @@ type Row = {
   counts: Record<string, number>;
   type: string;
   kind: string;
+  target: string;
+  skipped: number;
   started: number;
   ended: number;
   state: string;
@@ -474,6 +478,12 @@ function List({
               <option value="">全部任务</option>
               <option value="scan">扫描与调查</option>
               <option value="batch">补全</option>
+              <option value="writeJob">全部原文件任务</option>
+              {Object.entries(writeKinds).map(([id, label]) => (
+                <option key={id} value={id}>
+                  {label}
+                </option>
+              ))}
             </select>
             <select
               aria-label="任务进度"
@@ -1000,7 +1010,9 @@ function List({
                         : open("album", 0, r.key)
                   }
                 >
-                  {action === "jobs" ? (
+                  {action === "jobs" && r.type === "writeJob" ? (
+                    <WriteSummary item={r} />
+                  ) : action === "jobs" ? (
                     <>
                       <strong>
                         {kinds[r.kind] || r.kind} #{r.id}

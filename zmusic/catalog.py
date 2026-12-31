@@ -310,7 +310,7 @@ class Catalog:
         with self.lock:
             if self.path.is_symlink():
                 raise Failure(409, "invalid_library")
-            with closing(sqlite3.connect(self.path, timeout=1)) as db, db:
+            with closing(sqlite3.connect(self.path, timeout=1, uri=True)) as db, db:
                 db.row_factory = sqlite3.Row
                 db.execute("PRAGMA foreign_keys=ON")
                 version = db.execute("PRAGMA user_version").fetchone()[0]

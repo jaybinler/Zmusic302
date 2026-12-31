@@ -32,6 +32,7 @@ jobs:
           ffmpeg -version
       - run: python -m pytest -q
       - run: docker compose config -q
+      - run: ZMUSIC_NAS_MUSIC=/tmp/music ZMUSIC_NAS_BACKUP=/tmp/backup docker compose -f compose.yaml -f compose.writeback.yaml -f compose.permissions.yaml config -q
       - run: docker compose -f compose.yaml -f compose.init.yaml --profile init config -q
       - name: Build and exercise the management console
         working-directory: web
@@ -72,7 +73,7 @@ jobs:
             sudo apt-get install -y --no-install-recommends ffmpeg
           fi
           python3 tests/fingerprint_smoke.py encode "$probe_dir/fixtures"
-          docker run --rm --read-only --network none --cap-drop ALL \
+          docker run --rm --read-only --network none --cap-drop ALL --user 10001:10001 \
             -v "$probe_dir/fixtures:/fixtures:ro" \
             -v "$PWD/tests/fingerprint_smoke.py:/app/fingerprint_smoke.py:ro" \
             "$IMAGE:sha-$GITHUB_SHA" python -m fingerprint_smoke verify /fixtures
@@ -98,7 +99,8 @@ jobs:
           docker start -a recovery
           docker logs recovery | grep BATCH_RECOVERED
           docker rm recovery
-          docker run --rm -d --name smoke --read-only --cap-drop ALL \
+          bash tests/container_permissions_smoke.sh "$IMAGE:sha-$GITHUB_SHA" "$probe_dir"
+          docker run --rm -d --name smoke --read-only --cap-drop ALL --user 10001:10001 \
             --tmpfs /data:rw,uid=10001,gid=10001,mode=0700 \
             -v "$PWD/config.example.yaml:/config/config.yaml:ro" "$IMAGE:sha-$GITHUB_SHA"
           trap 'docker stop smoke || true' EXIT

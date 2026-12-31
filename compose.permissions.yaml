@@ -1,0 +1,9 @@
+# 与 compose.yaml 和 compose.writeback.yaml 一起显式启用。主服务启动前降权。
+services:
+  zmusic302:
+    user: "0:0"
+    cap_add: [CHOWN, FOWNER, SETUID, SETGID]
+    environment:
+      PUID: ${PUID:-10001}
+      PGID: ${PGID:-10001}
+      ZMUSIC_AUTO_PERMISSIONS: "1"

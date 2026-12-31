@@ -272,7 +272,7 @@ runpy.run_module("zmusic", run_name="__main__")`,
     const downloaded = page.waitForEvent("download");
     await page.getByRole("button", { name: "导出汇总" }).click();
     expect((await downloaded).suggestedFilename()).toBe(
-      "library-forecast-0.4.37.json",
+      "library-forecast-0.4.38.json",
     );
     await page.screenshot({
       path: info.outputPath("forecast.png"),
@@ -589,7 +589,9 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await expect(button("确认清理备份")).toBeDisabled();
     await page.getByLabel(/请输入「清理备份」/).fill("清理备份");
     await button("确认清理备份").click();
-    await expect(page.getByText(/任务 #35/)).toBeVisible();
+    await expect(page.getByText(/已创建任务 #35/)).toBeVisible();
+    await expect(wr.locator(".wr-progress")).toHaveCount(0);
+    await expect(wr.getByRole("button", { name: "查看任务" })).toBeVisible();
     await page.unroute("**/api/writeback/queue");
     await page.unroute("**/api/writeback/original");
     await page.unroute("**/api/writeback");
@@ -961,7 +963,78 @@ runpy.run_module("zmusic", run_name="__main__")`,
     await expect(page.getByText("现场核验")).toBeVisible();
     await page.getByRole("button", { name: "标记缺失" }).click();
     await expect(page.getByText("已记录现场结果")).toBeVisible();
+    const oldWrite = {
+      type: "writeJob",
+      id: 35,
+      kind: "write",
+      state: "done",
+      counts: { failed: 5 },
+      skipped: 0,
+      target: "both",
+      started: null,
+    };
+    await page.route("**/api/library", async (route) => {
+      const data = route.request().postDataJSON();
+      if (data.action !== "jobs" || data.source !== "write")
+        return route.fallback();
+      return route.fulfill({ json: { items: [oldWrite], total: 1 } });
+    });
+    await page.route("**/api/writeback/queue", async (route) => {
+      const data = route.request().postDataJSON();
+      if (data.action !== "detail") return route.fallback();
+      expect(data.job).toBe(35);
+      return route.fulfill({
+        json: {
+          ...oldWrite,
+          total: data.result === "done" ? 0 : 5,
+          rows:
+            data.result === "done"
+              ? []
+              : Array.from({ length: 5 }, (_, i) => ({
+                  track: i,
+                  title: "测试曲 " + i,
+                  detail: "专辑目录不可写",
+                  state: "failed",
+                })),
+        },
+      });
+    });
     await button("任务记录").click();
+    await page.getByLabel("任务类型", { exact: true }).selectOption("write");
+    const history = page
+      .locator(".lib-entry")
+      .filter({ hasText: "正式写入 #35" });
+    await expect(history).toContainText("全部失败");
+    await expect(page.getByText("已记录现场结果")).toBeHidden({
+      timeout: 10000,
+    });
+    await expect(history.locator("progress")).toHaveCSS(
+      "color",
+      "rgb(205, 57, 70)",
+    );
+    await page.screenshot({ path: info.outputPath("history-list.png") });
+    await history.click();
+    await expect(button("重试失败项")).toBeVisible();
+    await expect(page.locator(".wr-history-row")).toHaveCount(5);
+    await page.screenshot({ path: info.outputPath("history-detail.png") });
+    const regular = page.viewportSize()!;
+    await page.setViewportSize({ width: 360, height: 820 });
+    await expect
+      .poll(() =>
+        page
+          .locator(".wr-progress")
+          .evaluate((el) => el.scrollWidth - el.clientWidth),
+      )
+      .toBeLessThanOrEqual(1);
+    await page.screenshot({ path: info.outputPath("history-mobile.png") });
+    await page.setViewportSize(regular);
+    await page.getByLabel("执行结果", { exact: true }).selectOption("done");
+    await expect(page.getByText("没有符合条件的曲目")).toBeVisible();
+    await button("返回任务记录").click();
+    await expect(page.getByLabel("任务类型", { exact: true })).toHaveValue(
+      "write",
+    );
+    await page.getByLabel("任务类型", { exact: true }).selectOption("");
     await page
       .locator(".lib-entry")
       .filter({ hasText: "对照调查" })
@@ -1382,7 +1455,42 @@ runpy.run_module("zmusic", run_name="__main__")`,
       { headers: { "User-Agent": "Android test", Range: "bytes=0-" } },
     );
     expect(probe.status()).toBe(404);
+    const signingLogs = "**/api/logs?kind=&query=*";
+    await page.route(signingLogs, async (route) => {
+      const end = Date.now();
+      await route.fulfill({
+        json: ["sign_rejected", "sign_cooling", "ok"].map((code, i) => ({
+          seq: i + 1,
+          rid: "sample" + i,
+          ts: Math.floor(end / 1000),
+          media: 1,
+          route: "stream",
+          status: i === 2 ? 302 : 503,
+          code,
+          ms: 17,
+          trace: {
+            start: end - 17,
+            end,
+            stages: {},
+            method: "GET",
+            ranged: true,
+            client: "okhttp",
+            providerStatus: i === 1 ? undefined : { sign: i === 2 ? 200 : 405 },
+            signRetry: i === 2 ? 405 : undefined,
+            signWait: i === 2 ? undefined : 4,
+          },
+        })),
+      });
+    });
     await page.getByText("运行日志", { exact: true }).click();
+    await expect(page.getByText("115 拒绝签发直链（HTTP 405）")).toBeVisible();
+    await expect(page.getByText("115 签发暂停，等待恢复")).toBeVisible();
+    const signs = page.locator("summary").filter({ hasText: "okhttp" });
+    await signs.nth(1).click();
+    await expect(page.getByText("建议等待 4 秒再播放").nth(1)).toBeVisible();
+    await signs.nth(2).click();
+    await expect(page.getByText(/115 签发 HTTP 405，重试后 200/)).toBeVisible();
+    await page.unroute(signingLogs);
     await page.getByRole("combobox").selectOption("switch");
     await expect(page.locator("tbody")).toContainText("unsupportedCall.view");
     await page.locator("summary").filter({ hasText: "android" }).click();

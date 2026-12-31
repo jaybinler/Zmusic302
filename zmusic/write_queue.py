@@ -12,7 +12,7 @@ from typing import Literal
 import httpx
 from pydantic import Field
 
-from . import cloud, original_store, originals, source_match, writeback
+from . import cloud, original_store, originals, source_match, write_history, writeback
 from .drive_check import require
 from .settings import Failure, Model, sync_enabled
 from .storage import digest
@@ -21,7 +21,9 @@ from .storage import digest
 class Request(Model):
     """管理端只传分区、已扫描曲目和短时确认票据。"""
 
-    action: Literal["preview", "start", "status", "pause", "resume", "cancel", "retry"]
+    action: Literal[
+        "preview", "start", "status", "detail", "pause", "resume", "cancel", "retry"
+    ]
     scope: str = Field(pattern=r"^[a-f0-9]{64}$")
     session: str = Field(default="", max_length=48)
     kind: Literal["write", "sync", "restore", "clean"] = "write"
@@ -30,6 +32,10 @@ class Request(Model):
     whole: bool = False
     ticket: str = Field(default="", max_length=48)
     job: int = Field(default=0, ge=0, le=2**63 - 1)
+    page: int = Field(default=0, ge=0, le=1000000)
+    result: Literal[
+        "", "pending", "working", "done", "failed", "cancelled", "skipped"
+    ] = ""
     confirm: str = Field(default="", max_length=24)
 
 
@@ -64,7 +70,7 @@ class Queue:
         require(not self.path.is_symlink(), "队列路径异常")
         db = sqlite3.connect(self.path, timeout=3)
         db.row_factory = sqlite3.Row
-        db.executescript(_SCHEMA)
+        db.executescript(_SCHEMA + write_history.SCHEMA)
         return db
 
     def _settings(self):
@@ -102,6 +108,7 @@ class Queue:
             )
             records = original_store.registry(originals._journal(svc))
             rows = []
+            skipped_rows = []
             for track in ids:
                 sid, rel, token, title, _ = svc.selection[track]
                 record = records.get(digest(c.scope, sid))
@@ -110,14 +117,19 @@ class Queue:
                     or (c.kind == "write" and not token)
                     or (record and record.get("switching"))
                 ):
+                    skipped_rows.append(
+                        (track, title, "未匹配、无可写变更或切换未完成")
+                    )
                     continue
                 if c.kind != "write":
                     if not record or record["relative"] != rel:
+                        skipped_rows.append((track, title, "没有匹配的整理登记"))
                         continue
                     if c.kind in ("clean", "restore") and (
                         (target != "cloud" and record.get("nasCleared"))
                         or (target != "nas" and not record.get("backups"))
                     ):
+                        skipped_rows.append((track, title, "所选端缺少备份登记"))
                         continue
                 rows.append((track, title, sid, token or "", digest(record)))
             require(rows, "没有符合条件的曲目，请检查变更、备份和复核状态")
@@ -139,6 +151,7 @@ class Queue:
                     skipped,
                 ),
                 rows,
+                skipped_rows,
             )
             return {
                 "ticket": code,
@@ -152,10 +165,8 @@ class Queue:
         finally:
             svc.guard.release()
 
-    def _status(self, db, scope):
-        job = db.execute(
-            "SELECT * FROM jobs WHERE scope=? ORDER BY id DESC LIMIT 1", (scope,)
-        ).fetchone()
+    def _status(self, db, scope, cmd=None):
+        job = write_history.job_row(db, scope, cmd.job if cmd else 0)
         if not job:
             return {"error": self.error}
         counts = dict(
@@ -164,21 +175,37 @@ class Queue:
                 (job["id"],),
             )
         )
-        rows = db.execute(
-            "SELECT track,title,state,detail FROM entries WHERE job=? AND state IN ('failed','working') ORDER BY state DESC,track LIMIT 50",
-            (job["id"],),
+        counts.pop("skipped", None)
+        info = (
+            write_history.details(db, job, cmd)
+            if cmd
+            else {
+                "rows": [
+                    dict(r)
+                    for r in db.execute(
+                        "SELECT track,title,state,detail FROM entries WHERE job=? AND state IN ('failed','working') ORDER BY state DESC,track LIMIT 50",
+                        (job["id"],),
+                    )
+                ]
+            }
         )
         return {
-            **{k: job[k] for k in ("id", "kind", "target", "state", "skipped")},
-            "counts": counts,
-            "failedTracks": [
-                r[0]
-                for r in db.execute(
-                    "SELECT track FROM entries WHERE job=? AND state='failed' ORDER BY track",
-                    (job["id"],),
+            **{
+                k: job[k]
+                for k in (
+                    "id",
+                    "kind",
+                    "target",
+                    "state",
+                    "skipped",
+                    "created",
+                    "started",
+                    "ended",
+                    "parent",
                 )
-            ],
-            "rows": [dict(r) for r in rows],
+            },
+            "counts": counts,
+            **info,
             "error": "设置或挂载已变化，请恢复原设置后继续，或取消并重新预览"
             if job["state"] == "paused" and job["settings"] != self._settings()
             else self.error,
@@ -201,7 +228,7 @@ class Queue:
                             and pending[1] > time.monotonic(),
                             "请重新预览批次",
                         )
-                        _, _, plan, rows = pending
+                        _, _, plan, rows, skipped_rows = pending
                         require(
                             plan[1] != "clean" or c.confirm == "清理备份",
                             "请输入清理备份",
@@ -221,27 +248,24 @@ class Queue:
                             "INSERT INTO jobs(scope,kind,target,state,settings,account,scan,skipped) VALUES(?,?,?,?,?,?,?,?)",
                             plan,
                         ).lastrowid
+                        write_history.record(db, job)
+                        db.executemany(
+                            "INSERT INTO entries VALUES(?,?,?,NULL,NULL,NULL,'skipped',?)",
+                            ((job, *r) for r in skipped_rows),
+                        )
                         db.executemany(
                             "INSERT INTO entries VALUES(?,?,?,?,?,?,'pending','')",
                             ((job, *row) for row in rows),
                         )
+                    elif c.action == "detail":
+                        require(c.job, "请选择任务")
+                        return self._status(db, c.scope, c)
                     elif c.action != "status":
-                        current = self._status(db, c.scope)
-                        require(c.job and current.get("id") == c.job, "任务已变化")
+                        require(c.job, "请选择任务")
+                        current = write_history.job_row(db, c.scope, c.job)
                         if c.action == "retry":
-                            require(
-                                current["state"] == "done"
-                                and current["kind"] != "clean"
-                                and not db.execute(
-                                    "SELECT 1 FROM jobs WHERE state IN ('running','paused')"
-                                ).fetchone(),
-                                "请重新预览",
-                            )
-                            db.execute(
-                                "UPDATE entries SET state='pending' WHERE job=? AND state='failed'",
-                                (c.job,),
-                            )
-                            state = "running"
+                            write_history.retry(db, current, self._settings())
+                            return self._status(db, c.scope)
                         else:
                             require(
                                 current["state"] in ("running", "paused"), "任务已结束"
@@ -256,6 +280,17 @@ class Queue:
                                     "UPDATE entries SET state='cancelled' WHERE job=? AND state='pending'",
                                     (c.job,),
                                 )
+                        if (
+                            state == "cancelled"
+                            and not db.execute(
+                                "SELECT 1 FROM entries WHERE job=? AND state='working'",
+                                (c.job,),
+                            ).fetchone()
+                        ):
+                            db.execute(
+                                "UPDATE job_clock SET ended=? WHERE job=?",
+                                (time.time(), c.job),
+                            )
                         db.execute("UPDATE jobs SET state=? WHERE id=?", (state, c.job))
                     return self._status(db, c.scope)
         except Failure:
@@ -282,7 +317,7 @@ class Queue:
         svc.session = job["scan"]
         key = digest(job["scope"], row["sid"])
         record = original_store.registry(originals._journal(svc)).get(key)
-        task = f"{job['id']}/{row['track']}/{job['scan']}"
+        task = f"{job['original'] or job['id']}/{row['track']}/{job['scan']}"
         committed = record and record.get("lastTask") == task
         kind, target = job["kind"], job["target"]
         actions = [kind]
@@ -349,7 +384,7 @@ class Queue:
         with closing(self._db()) as db:
             with self.lock, db:
                 job = db.execute(
-                    "SELECT * FROM jobs WHERE state='running' ORDER BY id LIMIT 1"
+                    "SELECT j.*,c.original FROM jobs j LEFT JOIN job_clock c ON j.id=c.job WHERE j.state='running' ORDER BY j.id LIMIT 1"
                 ).fetchone()
                 if not job:
                     return False
@@ -364,8 +399,16 @@ class Queue:
                 ).fetchone()
                 if not row:
                     db.execute("UPDATE jobs SET state='done' WHERE id=?", (job["id"],))
+                    db.execute(
+                        "UPDATE job_clock SET ended=? WHERE job=?",
+                        (time.time(), job["id"]),
+                    )
                     self.worker = None
                     return False
+                db.execute(
+                    "UPDATE job_clock SET started=? WHERE job=? AND started IS NULL",
+                    (time.time(), job["id"]),
+                )
                 args = (job["id"], row["track"])
                 db.execute(
                     "UPDATE entries SET state='working' WHERE job=? AND track=?", args
@@ -382,6 +425,10 @@ class Queue:
                 db.execute(
                     "UPDATE entries SET state=?,detail=? WHERE job=? AND track=?",
                     (state, msg, *args),
+                )
+                db.execute(
+                    "UPDATE job_clock SET ended=? WHERE job=? AND EXISTS(SELECT 1 FROM jobs WHERE id=? AND state='cancelled')",
+                    (time.time(), job["id"], job["id"]),
                 )
             return True
 

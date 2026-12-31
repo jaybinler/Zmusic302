@@ -54,6 +54,7 @@ export type Entry = {
     artFallback?: string;
     providerStatus?: Partial<Record<"auth" | "find" | "sign", number>>;
     signRetry?: number;
+    signWait?: number;
     ranged: boolean;
     joined?: boolean;
     track?: {
@@ -223,6 +224,8 @@ export const messages: Record<string, string> = {
   busy: "请求繁忙",
   upstream_error: "请检查网络和上游响应",
   missing_auth: "请填写媒体库账号、密码和查询内容",
+  sign_rejected: "115 拒绝签发直链（HTTP 405）",
+  sign_cooling: "115 签发暂停，等待恢复",
   sign_failed: "签发直链失败",
   list_failed: "115 目录读取失败",
   cache_error: "缓存数据库不可用",

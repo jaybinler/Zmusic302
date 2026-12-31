@@ -3,13 +3,13 @@ import { api } from "./api";
 import { Button } from "./ui";
 import { summary, type Row, type Page } from "./writeSelection";
 
-const kinds = {
+export const kinds = {
   write: "正式写入",
   sync: "同步至 115",
   restore: "恢复原件",
   clean: "清理备份",
 };
-const targets = { nas: "NAS", cloud: "115", both: "NAS 和 115" };
+export const targets = { nas: "NAS", cloud: "115", both: "NAS 和 115" };
 const states = {
   running: "执行中",
   paused: "已暂停",
@@ -26,7 +26,7 @@ type Plan = {
   count: number;
   tracks: number[];
 };
-type Job = {
+export type Job = {
   kind: Kind;
   target: Target;
   skipped: number;
@@ -34,7 +34,11 @@ type Job = {
   state: keyof typeof states;
   counts: Record<string, number>;
   error?: string;
-  failedTracks: number[];
+  total: number;
+  created: number | null;
+  started: number | null;
+  ended: number | null;
+  parent?: number;
   rows: { track: number; title: string; detail: string; state: string }[];
 };
 
@@ -59,6 +63,7 @@ export function useWriteJob(scope: string, visible: boolean) {
         setJob(result);
         setError(result.error || "");
       }
+      return result;
     } catch (e) {
       if (version.current === id) setError(String(e));
       throw e;
@@ -84,90 +89,6 @@ export function useWriteJob(scope: string, visible: boolean) {
     };
   }, [scope, active, visible]);
   return { job, error, active, request };
-}
-
-/** 展示跨刷新任务状态，失败记录默认折叠。 */
-export function WriteProgress({
-  queue,
-  filter,
-}: {
-  queue: ReturnType<typeof useWriteJob>;
-  filter: () => void;
-}) {
-  const { job, request, error } = queue;
-  if (!job?.id) return error ? <p role="alert">{error}</p> : null;
-  const c = job.counts,
-    completed = (c.done || 0) + (c.failed || 0) + job.skipped,
-    remaining = (c.pending || 0) + (c.working || 0),
-    total = completed + remaining + (c.cancelled || 0);
-  const control = (action: string) => request(action, { job: job.id });
-  return (
-    <section className="wr-progress">
-      <div className="wr-line">
-        <strong>
-          任务 #{job.id} · {kinds[job.kind]} · {targets[job.target]}
-        </strong>
-        <span>{states[job.state]}</span>
-        <div className="wr-line wr-push">
-          {job.state === "running" && (
-            <Button variant="outline" job={() => control("pause")}>
-              暂停
-            </Button>
-          )}
-          {job.state === "paused" && (
-            <Button job={() => control("resume")}>继续</Button>
-          )}
-          {["running", "paused"].includes(job.state) && (
-            <Button variant="outline" job={() => control("cancel")}>
-              取消任务
-            </Button>
-          )}
-          {!!c.failed && (
-            <Button variant="outline" onClick={filter}>
-              筛选失败项
-            </Button>
-          )}
-          {job.state === "done" && job.kind !== "clean" && !!c.failed && (
-            <Button variant="outline" job={() => control("retry")}>
-              重试失败项
-            </Button>
-          )}
-        </div>
-      </div>
-      <progress aria-label="任务进度" value={completed} max={total || 1} />
-      <div className="wr-line wr-counts">
-        <strong>{Math.floor((completed * 100) / (total || 1))}%</strong>
-        <span>完成 {c.done || 0}</span>
-        <span>失败 {c.failed || 0}</span>
-        <span>跳过 {job.skipped}</span>
-        <span>剩余 {remaining}</span>
-        {!!c.cancelled && <span>已取消 {c.cancelled}</span>}
-      </div>
-      {job.rows
-        .filter((r) => r.state === "working")
-        .map((r) => (
-          <p key={r.track}>
-            正在处理 {r.title}，暂停或取消将在本曲结束后生效。
-          </p>
-        ))}
-      {!!c.failed && (
-        <details>
-          <summary>失败记录（{c.failed}）</summary>
-          {job.rows
-            .filter((r) => r.state === "failed")
-            .map((r) => (
-              <p key={r.track}>
-                {r.title} · {r.detail}
-              </p>
-            ))}
-          {c.failed > 50 && (
-            <small>此处最多显示 50 条，筛选可查看全部失败曲目。</small>
-          )}
-        </details>
-      )}
-      {error && <p role="alert">{error}</p>}
-    </section>
-  );
 }
 
 /** 提交只使用当前范围的服务器票据；切换操作端必须重新预览。 */

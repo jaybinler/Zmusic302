@@ -108,6 +108,8 @@ async def _run(cfg, path):
 
 def main():
     """校验配置后监听指定端口，仅记录脱敏请求结果。"""
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        raise SystemExit("禁止以 root 身份启动主服务，请使用镜像默认入口")
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(message)s")
     logging.getLogger("zmusic").setLevel(logging.INFO)
     logging.getLogger("httpx").disabled = True

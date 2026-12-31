@@ -6,12 +6,7 @@ import { DriveTrial } from "./driveTrial";
 import { WriteTable, WritePager } from "./writeTable";
 import { WriteToolbar, type Diagnostic } from "./writeToolbar";
 import { selectRows, type Page, type Row } from "./writeSelection";
-import {
-  WriteProgress,
-  WriteConfirm,
-  useWriteJob,
-  type Kind,
-} from "./writeQueue";
+import { WriteConfirm, useWriteJob, type Kind } from "./writeQueue";
 import {
   diagnoseRows,
   WriteDiagnostics,
@@ -28,7 +23,9 @@ export function Writeback({
   scope,
   saved,
   active,
+  openJob,
 }: {
+  openJob: (id: number) => void;
   scope: string;
   saved: string;
   active: boolean;
@@ -49,6 +46,12 @@ export function Writeback({
   const [report, show] = useState<Report>();
   const [action, start] = useState<Kind>();
   const queue = useWriteJob(scope, active);
+  const [receipt, setReceipt] = useState<number>();
+  useEffect(() => {
+    if (!receipt) return;
+    const timer = window.setTimeout(() => setReceipt(undefined), 5000);
+    return () => window.clearTimeout(timer);
+  }, [receipt]);
   const stop = useRef(false);
   const top = useRef<HTMLDivElement>(null);
   const table = useRef<HTMLDivElement>(null);
@@ -114,10 +117,6 @@ export function Writeback({
     () => records.filter((r) => checked.has(r.id)),
     [records, checked],
   );
-  const failures = useMemo(
-    () => new Set(queue.job?.failedTracks || []),
-    [queue.job],
-  );
   const key = (r: Row) =>
     group === "artist"
       ? r.artist
@@ -141,8 +140,7 @@ export function Writeback({
     const text = query.trim().toLowerCase();
     return records.filter(
       (r) =>
-        (!state ||
-          (state === "failed" ? failures.has(r.id) : r.status === state)) &&
+        (!state || r.status === state) &&
         (!value || key(r) === value) &&
         (!reason || r.reason === reason) &&
         (!text ||
@@ -150,7 +148,7 @@ export function Writeback({
             part?.toLowerCase().includes(text),
           )),
     );
-  }, [records, query, state, group, value, reason, failures]);
+  }, [records, query, state, group, value, reason]);
   const current = Math.min(
     page,
     Math.max(0, Math.ceil(visible.length / limit) - 1),
@@ -197,7 +195,8 @@ export function Writeback({
     }
   }
   async function submit(ticket: string, confirm: string) {
-    await queue.request("start", { ticket, confirm });
+    const created = await queue.request("start", { ticket, confirm });
+    setReceipt(created.id);
     start(undefined);
     clear();
     setStale(true);
@@ -274,13 +273,28 @@ export function Writeback({
           locked={locked || stale}
         />
       )}
-      <WriteProgress
-        queue={queue}
-        filter={() => {
-          reset();
-          filter("failed");
-        }}
-      />
+      {queue.error && <p role="alert">{queue.error}</p>}
+      {((queue.active && queue.job) || receipt) && (
+        <div className="wr-line wr-notice" role="status">
+          {queue.active && queue.job ? (
+            <>
+              任务 #{queue.job.id} ·{" "}
+              {queue.job.state === "paused" ? "已暂停" : "正在处理"} · 共{" "}
+              {Object.values(queue.job.counts).reduce((a, b) => a + b, 0)} 首
+            </>
+          ) : (
+            <>已创建任务 #{receipt}</>
+          )}
+          <Button
+            variant="ghost"
+            onClick={() =>
+              openJob(queue.active && queue.job ? queue.job.id : receipt!)
+            }
+          >
+            查看任务
+          </Button>
+        </div>
+      )}
       <div className="wr-info">
         {session && (
           <details>
@@ -351,9 +365,6 @@ export function Writeback({
               {Array.from(new Set(records.map((r) => r.status)), (s) => (
                 <option key={s}>{s}</option>
               ))}
-              {(failures.size > 0 || state === "failed") && (
-                <option value="failed">任务失败</option>
-              )}
             </select>
             <select
               aria-label="分组方式"

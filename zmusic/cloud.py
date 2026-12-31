@@ -16,6 +16,7 @@ from p115cipher import rsa_decrypt, rsa_encrypt
 
 from .cdn import approved, valid_host
 from .settings import Failure
+from .sign_guard import Refused, sign_request
 from .storage import digest
 from .trace import timed
 
@@ -27,15 +28,22 @@ class _RetrySign(Exception):
 
 
 async def _json(client, method, url, **kwargs):
+    async def send(first):
+        return await _request_json(client, method, url, first, **kwargs)
+
+    if url != SIGN_URL:
+        return await send(True)
     try:
-        return await _request_json(client, method, url, True, **kwargs)
+        return await sign_request(send, True)
     except _RetrySign:
         await asyncio.sleep(0.25)
-        return await _request_json(client, method, url, False, **kwargs)
+        return await sign_request(send, False)
 
 
 async def _request_json(client, method, url, first, **kwargs):
     async with client.stream(method, url, **kwargs) as response:
+        if url == SIGN_URL and response.status_code == 405:
+            raise Refused(response.headers)
         if url == SIGN_URL and response.status_code in (502, 503, 504):
             if first and "retry-after" not in response.headers:
                 raise _RetrySign
@@ -314,7 +322,7 @@ async def resolve(
                 else ("find" if path == "/files" else "auth")
             )
             statuses = trace.setdefault("providerStatus", {})
-            if stage == "sign" and statuses.get(stage) in (502, 503, 504):
+            if stage == "sign" and statuses.get(stage) in (405, 502, 503, 504):
                 trace["signRetry"] = statuses[stage]
             statuses[stage] = response.status_code
 

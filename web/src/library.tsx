@@ -18,6 +18,7 @@ import {
   type Entry,
   type InvestigationOptions,
 } from "./investigation";
+import { WriteDetail } from "./writeHistory";
 import { ValidationCenter } from "./validation-center";
 const fields: Record<string, string> = {
   title: "曲名",
@@ -357,7 +358,9 @@ export function Library({
           const state = JSON.parse(saved);
           if (
             state.scope === scope &&
-            ["scan", "jobs", "batch", "inbox"].includes(state.tab) &&
+            ["scan", "jobs", "batch", "inbox", "writeJob"].includes(
+              state.tab,
+            ) &&
             Number.isSafeInteger(state.id)
           ) {
             if (state.filters) memory.current.set(state.key, state.filters);
@@ -370,7 +373,7 @@ export function Library({
       }
     }
     function persist() {
-      if (!["scan", "jobs", "batch", "inbox"].includes(tab)) return;
+      if (!["scan", "jobs", "batch", "inbox", "writeJob"].includes(tab)) return;
       const key =
         scope + ":" + (tab === "scan" ? "scanDetail" : tab) + ":" + target;
       sessionStorage.setItem(
@@ -694,7 +697,7 @@ export function Library({
             variant={
               tab === key ||
               (key === "inbox" && reviewing) ||
-              (key === "jobs" && ["scan", "batch"].includes(tab))
+              (key === "jobs" && ["scan", "batch", "writeJob"].includes(tab))
                 ? "primary"
                 : "outline"
             }
@@ -1017,8 +1020,17 @@ export function Library({
           memory={memory.current}
         />
       )}
+      {tab === "writeJob" && (
+        <WriteDetail
+          key={scope + ":" + target}
+          scope={scope}
+          id={target}
+          open={open}
+        />
+      )}
       {tab === "validation" && (
         <ValidationCenter
+          openJob={(id) => open("writeJob", id)}
           key={scope + ":" + target + ":" + entry}
           saved={account.state === "ready" ? account.version : ""}
           scope={scope}

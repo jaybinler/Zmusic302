@@ -4,7 +4,7 @@ import json
 import time
 import unicodedata
 
-from . import enrichment, matching, field_policy
+from . import enrichment, field_policy, matching, write_history
 from .fill import ITEMS
 from .settings import Failure
 from .storage import digest
@@ -397,10 +397,15 @@ def query(db, cmd):
     if cmd.action == "compareScan":
         return compare_scan(db, cmd)
     if cmd.action == "jobs":
-        sql = """SELECT *, (state IN ('运行中','暂停','中断') OR coalesce(dispatch,'') IN ('等待','等待来源')) active FROM (
+        extra = write_history.attach(db) if cmd.source not in ("scan", "batch") else ""
+        sql = (
+            """SELECT *, (state IN ('运行中','暂停','中断','running','paused') OR coalesce(dispatch,'') IN ('等待','等待来源')) active FROM (
         SELECT 'scan' type,j.id,j.kind,j.status state,j.started,j.ended,j.done,d.state dispatch FROM tasks j LEFT JOIN scan_dispatch d ON d.scan=j.id WHERE scope=?
-        UNION ALL SELECT 'batch',b.id,'补全',b.state,b.stamp,b.ended,(SELECT count(*) FROM batch_items WHERE batch=b.id AND state NOT IN ('待执行','已取消')),NULL FROM batches b WHERE scope=?)
-        WHERE (?='' OR type=?) AND (?='' OR active=?)"""
+        UNION ALL SELECT 'batch',b.id,'补全',b.state,b.stamp,b.ended,(SELECT count(*) FROM batch_items WHERE batch=b.id AND state NOT IN ('待执行','已取消')),NULL FROM batches b WHERE scope=?"""
+            + extra
+            + """)
+        WHERE (?='' OR type=? OR (type='writeJob' AND kind=?)) AND (?='' OR active=?)"""
+        )
         page = _page(
             db,
             cmd,
@@ -408,6 +413,8 @@ def query(db, cmd):
             (
                 scope,
                 scope,
+                *((scope,) if extra else ()),
+                cmd.source,
                 cmd.source,
                 cmd.source,
                 cmd.stage,
@@ -417,6 +424,9 @@ def query(db, cmd):
         )
         queue = _queue(db)
         for item in page["items"]:
+            if item["type"] == "writeJob":
+                write_history.summary(db, item)
+                continue
             task_summary(db, item)
             if item["type"] == "scan" and item["id"] in queue:
                 item["position"], item["missingSources"] = queue[item["id"]]

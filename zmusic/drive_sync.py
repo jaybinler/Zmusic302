@@ -16,7 +16,7 @@ from .drive_recovery import directory, discard, lookup, reverse, transfer
 from .settings import Failure, sync_enabled
 from .storage import digest
 
-UA = "ZMusic302/0.4.37"
+UA = "ZMusic302/0.4.38"
 
 
 def preview(plan, remote, values):

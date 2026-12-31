@@ -19,6 +19,7 @@ export function ValidationCenter({
   fields,
   seed,
   openBatch,
+  openJob,
   investigate,
   leaveInvestigation,
   children,
@@ -30,6 +31,7 @@ export function ValidationCenter({
   investigate: boolean;
   leaveInvestigation: () => void;
   children: ReactNode;
+  openJob: (id: number) => void;
   openBatch: (id: number) => void;
 }) {
   const [view, setView] = useState(
@@ -108,6 +110,7 @@ export function ValidationCenter({
       <div hidden={view !== "资料调查"}>{visited && children}</div>
       <div hidden={view !== "原文件整理"}>
         <Writeback
+          openJob={openJob}
           active={view === "原文件整理"}
           key={scope + saved}
           scope={scope}

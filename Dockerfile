@@ -22,6 +22,7 @@ ARG ZMUSIC_BUILD_COMMIT
 ENV ZMUSIC_BUILD_COMMIT=${ZMUSIC_BUILD_COMMIT}
 COPY zmusic/ zmusic/
 COPY --from=console /ui/dist/ web/dist/
-USER 10001:10001
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD ["python", "-c", "from zmusic.settings import load; from urllib.request import urlopen; p=load('/config/config.yaml').server.proxy_port; urlopen(f'http://127.0.0.1:{p}/healthz',timeout=3).close()"]
+USER 0:0
+ENTRYPOINT ["/usr/local/bin/python", "-I", "-S", "/app/zmusic/container_start.py"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 CMD ["/usr/local/bin/python", "-I", "-S", "/app/zmusic/container_start.py", "python", "-c", "from zmusic.settings import load; from urllib.request import urlopen; p=load('/config/config.yaml').server.proxy_port; urlopen(f'http://127.0.0.1:{p}/healthz',timeout=3).close()"]
 CMD ["python", "-m", "zmusic"]

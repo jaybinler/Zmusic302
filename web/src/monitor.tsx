@@ -123,6 +123,7 @@ function Trace({ entry: e }: { entry: Entry }) {
           {t.providerStatus.sign}
         </small>
       )}
+      {t.signWait != null && <small>建议等待 {t.signWait} 秒再播放</small>}
       {t.cover && (
         <>
           <small>

@@ -309,6 +309,7 @@ async def _dispatch(
             cfg,
             details["trace"],
             lambda: _resolve_checked(cfg, path, size, ua, resolver, runtime, details),
+            ua,
         ),
         details["trace"],
     )
@@ -406,6 +407,8 @@ def create_app(cfg, transport=None, resolver=cloud.resolve, runtime=None):
                     )
         except Failure as exc:
             status, code = exc.status, exc.code
+            if getattr(exc, "retry_after", 0):
+                details["trace"]["signWait"] = exc.retry_after
         except (httpx.TimeoutException, TimeoutError):
             status, code = 504, "timeout"
         except Exception:  # noqa: BLE001 - 网关边界统一脱敏，避免回传上游异常中的凭据。
@@ -414,6 +417,8 @@ def create_app(cfg, transport=None, resolver=cloud.resolve, runtime=None):
             response = JSONResponse(
                 {"error": code, "request_id": rid}, status_code=status
             )
+        if details["trace"].get("signWait"):
+            response.headers["Retry-After"] = str(details["trace"]["signWait"])
         response.headers["X-Request-ID"] = rid
         response.headers["Cache-Control"] = "private, no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
